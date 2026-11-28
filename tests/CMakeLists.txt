@@ -167,6 +167,11 @@ llama_test(test-amx-attn)
 llama_build(test-prompt-store.cpp)
 llama_test(test-prompt-store)
 
+# the mark of the tokens of a sequence, which a checkpoint without its compressed rows is checked against
+# (LLAMA_STATE_SEQ_FLAGS_PREFIX_IN_PLACE): no model needed
+llama_build(test-prefix-mark.cpp)
+llama_test(test-prefix-mark)
+
 llama_build(test-serial-nodes.cpp)
 llama_test(test-serial-nodes)
 

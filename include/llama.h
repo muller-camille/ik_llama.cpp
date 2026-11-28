@@ -822,6 +822,18 @@ extern "C" {
     // size, read one that does not match what it computes.
     LLAMA_API bool llama_state_seq_any_n_ctx(const struct llama_context * ctx);
 
+    // Returns whether partial states of this context can be made with LLAMA_STATE_SEQ_FLAGS_PREFIX_IN_PLACE:
+    // DeepSeek-V4.1 with its separate graph builder and the compacted sliding window. LLAMA_CKPT_FULL=1 in the
+    // environment makes it false (such states already made are still read).
+    LLAMA_API bool llama_state_seq_prefix_in_place(const struct llama_context * ctx);
+
+    // Whether a partial state can be restored into the sequence as it is now, without restoring it:
+    //    1: it was made with PREFIX_IN_PLACE and the sequence still holds the tokens it was made on
+    //    0: it was not made with PREFIX_IN_PLACE (it carries all it needs)
+    //   -1: it was made with PREFIX_IN_PLACE and the sequence no longer holds those tokens, or this context
+    //       cannot read such a state: llama_state_seq_set_data() would refuse it
+    LLAMA_API int32_t llama_state_seq_prefix_check(struct llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id);
+
     LLAMA_API llama_pos llama_kv_cache_swa_rewind_floor(const struct llama_context * ctx);
 
     LLAMA_API llama_pos llama_kv_cache_n_swa(const struct llama_context * ctx);
@@ -944,6 +956,14 @@ extern "C" {
 
     // work only with partial states, such as recurrent cache (e.g. Mamba)
 #define LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY 1
+
+    // With PARTIAL_ONLY, where llama_state_seq_prefix_in_place() says so: leave out of the partial state the rows
+    // that only depend on the tokens before it (the compressed rows of DeepSeek-V4.1, most of such a state).
+    // The state then counts on the rows that are in the context, and can be restored only into a sequence
+    // that still holds, at every position up to where it was made, the tokens it was made on:
+    // llama_state_seq_set_data() checks that first and refuses, changing nothing, when it is not so.
+    // Elsewhere the flag is ignored and the state is an ordinary partial one.
+#define LLAMA_STATE_SEQ_FLAGS_PREFIX_IN_PLACE 2
 
     typedef uint32_t llama_state_seq_flags;
 

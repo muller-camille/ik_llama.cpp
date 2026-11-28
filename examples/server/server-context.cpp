@@ -65,10 +65,16 @@ static void server_prompt_checkpoint_update(server_prompt_checkpoint & ckpt, lla
     ckpt.pos_max = pos_max;
     ckpt.n_tokens = n_tokens;
 
-    const size_t checkpoint_size = llama_state_seq_get_size(ctx, id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    // Where the engine allows it, a checkpoint leaves out the rows that only depend on the tokens before it
+    // (the compressed rows of DeepSeek-V4.1): it is then a small part of the state of the sequence, not a second
+    // copy of it. Such a checkpoint is good as long as the sequence holds the tokens it was made on, which the
+    // engine checks before it restores one; apply_checkpoint() drops those that are not.
+    const llama_state_seq_flags flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY |
+        (llama_state_seq_prefix_in_place(ctx) ? LLAMA_STATE_SEQ_FLAGS_PREFIX_IN_PLACE : 0);
+    const size_t checkpoint_size = llama_state_seq_get_size(ctx, id, flags);
     ckpt.data.resize(checkpoint_size);
 
-    const size_t n = llama_state_seq_get_data(ctx, ckpt.data.data(), ckpt.data.size(), id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    const size_t n = llama_state_seq_get_data(ctx, ckpt.data.data(), ckpt.data.size(), id, flags);
     if (n != checkpoint_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", checkpoint_size, n);
     }
@@ -4038,13 +4044,27 @@ void server_context::apply_checkpoint(server_slot & slot) {
                 }
             }
 
-            const auto it = std::find_if(
+            const auto usable = [&](const auto & cur) {
+                return cur.pos_max <= pos_next && (cur.pos_min < pos_min_thold || cur.pos_min == 0);
+            };
+            auto it = std::find_if(
                 slot.server_cached_prompt.checkpoints.rbegin(),
                 slot.server_cached_prompt.checkpoints.rend(),
-                [&](const auto & cur) {
-                    return cur.pos_max <= pos_next && (cur.pos_min < pos_min_thold || cur.pos_min == 0);
-                }
+                usable
             );
+            // A checkpoint that left its compressed rows in the context is good only while the sequence holds
+            // the tokens it was made on. The engine says so without touching the sequence: one that is not is
+            // dropped, and the one before it is tried.
+            while (it != slot.server_cached_prompt.checkpoints.rend() && !it->data.empty() &&
+                   llama_state_seq_prefix_check(ctx, it->data.data(), it->data.size(), slot.id) < 0) {
+                SLT_WRN(slot, "dropping context checkpoint (pos_min = %d, pos_max = %d): the sequence no longer holds the tokens it was made on\n", it->pos_min, it->pos_max);
+                drop_checkpoint_entry(slot.server_cached_prompt.checkpoints, std::next(it).base());
+                it = std::find_if(
+                    slot.server_cached_prompt.checkpoints.rbegin(),
+                    slot.server_cached_prompt.checkpoints.rend(),
+                    usable
+                );
+            }
 
             bool do_reset = it == slot.server_cached_prompt.checkpoints.rend();
 
