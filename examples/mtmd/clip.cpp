@@ -3942,7 +3942,9 @@ struct clip_model_loader {
                         if (model.proj_type == PROJECTOR_TYPE_DEEPSEEK41) {
                             hparams.dsv4_max_n_token  = 1024;
                             hparams.dsv4_max_wh_ratio = 0;
-                            get_u32("clip.vision.dsv4_max_n_token", hparams.dsv4_max_n_token);
+                            // not in the files made with llama.cpp's converter, which reads the model as
+                            // 1024 tokens at most for an image (vision_max_n_token) and no limit on its shape
+                            get_u32("clip.vision.dsv4_max_n_token", hparams.dsv4_max_n_token, false);
                         }
                         const int patch_area = hparams.patch_size * hparams.patch_size * hparams.n_merge * hparams.n_merge;
                         // handle min/max token counts from CLI

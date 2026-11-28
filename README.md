@@ -29,9 +29,9 @@ What it takes: a machine with two sockets and about 780 GiB of free memory for t
 1. Take the package of the [latest release](https://github.com/muller-camille/ik_llama.cpp/releases/latest). Nothing has to be installed:
 
    ```
-   curl -L -O https://github.com/muller-camille/ik_llama.cpp/releases/download/rhel8-b5406/ik_llama-rhel8-b5406-bin-rhel8-x64.tar.gz
-   tar xzf ik_llama-rhel8-b5406-bin-rhel8-x64.tar.gz
-   cd ik_llama-rhel8-b5406
+   curl -L -O https://github.com/muller-camille/ik_llama.cpp/releases/download/rhel8-b5408/ik_llama-rhel8-b5408-bin-rhel8-x64.tar.gz
+   tar xzf ik_llama-rhel8-b5408-bin-rhel8-x64.tar.gz
+   cd ik_llama-rhel8-b5408
    ```
 
 2. Repack the model files once, and the drafter. The repacked files are the ones the server maps from the RAM disks:
@@ -122,7 +122,7 @@ What each change does, how it was checked and what else was measured: [docs/deep
 ## Not measured yet
 
 - What the attention through Intel AMX (`GGML_AMX_ATTN=1`) does to the answers. Its speed is measured: a prompt is read 26% faster. It rounds queries, cache rows and attention weights to 8 significant bits, 0.26% from the exact result on random numbers, and the text generated after the same prompt is another one. Whether the answers are as good has not been compared, which is why it is not the default.
-- Images (`MMPROJ=mmproj-F16.gguf`). The engine has the encoder of DeepSeek-V4.1 and routes image tokens through the experts in its own way, the server keeps the draft with it, and a saved conversation keeps what it needs of its images; all of that is read in the code, none of it was run on this server: neither that an image is read right, nor how long it takes, nor the draft and the saved conversations with images.
+- Images (`MMPROJ=mmproj-F16.gguf`). With `rhel8-b5406` the server did not start with that file: `unknown projector type: deepseek41v`. Since `rhel8-b5408` the name is known and a setting the file does not carry is no longer required; whether the file then loads is not tried yet. The rest is read in the code and was never run on this server: that an image is read right, how long it takes, the draft and the saved conversations with images.
 - The non-expert tensors in `Q6_K` instead of `Q8_0` (`recompresser.sh`): fewer bytes to read per token, estimated at 8 to 12% for the generation, and it changes the model.
 
 ## More
