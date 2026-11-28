@@ -8,8 +8,9 @@
 # Le script lance deux fois son propre serveur, sur 127.0.0.1 et sur un autre port que le serveur habituel,
 # avec le même modèle : une fois tel quel (petits points de reprise), une fois avec LLAMA_CKPT_FULL=1 (points
 # de reprise entiers, comme avant). Il lui fait à chaque fois la même suite de requêtes, à température 0 :
-#   1. un texte long puis une question, avec une réponse longue (la fenêtre glissante dépasse la fin du texte) ;
-#   2. le même texte et une autre question : le serveur revient à un point de reprise ;
+#   1. un texte long puis une question, avec une réponse plus longue que les autres ;
+#   2. le même texte et une autre question : le serveur revient à un point de reprise (avec ce modèle il
+#      n'a pas d'autre moyen de revenir en arrière dans une conversation) ;
 #   3. une autre conversation : la première part dans un fichier du cache, avec ses points de reprise ;
 #   4. le texte et une troisième question : la conversation revient du fichier ;
 #   5. les trois quarts du texte et une question : retour à un point de reprise venu du fichier ;
@@ -20,13 +21,13 @@
 # combien de retours à un point de reprise ont eu lieu (s'il n'y en a eu aucun, l'essai ne prouve rien).
 #
 # Le serveur habituel peut rester en marche : l'essai se fait à côté, et les deux sont plus lents pendant
-# ce temps (un quart d'heure environ). Le résultat est écrit dans reprises-resultat.txt, dans le dossier
+# ce temps (dix minutes environ). Le résultat est écrit dans reprises-resultat.txt, dans le dossier
 # où vous lancez le script : c'est ce fichier qu'il faut envoyer. Il ne contient ni nom de machine ni nom
 # d'utilisateur.
 #
 #   CONTEXTE     tokens du texte long, 12000 par défaut
 #   N_PREDICT    tokens des réponses courtes, 96 par défaut
-#   N_LONG       tokens de la réponse longue de la requête 1, 2600 par défaut (plus que la fenêtre glissante)
+#   N_LONG       tokens de la réponse de la requête 1, 400 par défaut
 #   CTX, UBATCH  contexte et lots du serveur d'essai, 65536 et 2048 par défaut
 #   T            threads, un par cœur physique par défaut
 #   PORT_ESSAI   port du serveur d'essai, 8081 par défaut
@@ -62,7 +63,7 @@ CTX_ESSAI=${CTX_ESSAI:-65536}
 UBATCH=${UBATCH:-2048}
 CONTEXTE=${CONTEXTE:-12000}
 N_PREDICT=${N_PREDICT:-96}
-N_LONG=${N_LONG:-2600}
+N_LONG=${N_LONG:-400}
 PORT=${PORT_ESSAI:-8081}
 API_KEY=essai          # clé du serveur que ce script lance pour lui seul, sur 127.0.0.1
 OUT=$PWD/reprises-resultat.txt
@@ -283,7 +284,7 @@ dire ""
 if [ "$MANQUANTS" -gt 0 ]; then
     dire "CONCLUSION : $MANQUANTS requête(s) sans réponse, l'essai est à refaire."
 elif [ "$PETITS_RETOURS" -eq 0 ] || [ "$RETOURS" -eq 0 ]; then
-    dire "CONCLUSION : aucun retour à un point de reprise n'a eu lieu, l'essai ne prouve rien (N_LONG plus grand ?)."
+    dire "CONCLUSION : aucun retour à un point de reprise n'a eu lieu, l'essai ne prouve rien."
 elif [ "$DIFFERENTS" -eq 0 ] && [ "$PETITS_REFUS" -eq 0 ]; then
     dire "CONCLUSION : les mêmes textes dans les deux cas, après $PETITS_RETOURS retours à un petit point de reprise."
 elif [ "$DIFFERENTS" -eq 0 ]; then

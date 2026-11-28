@@ -1,10 +1,12 @@
-since: rhel8-b5408
+since: rhel8-b5410
 
-**The saved conversations no longer depend on the image encoder being loaded.**
+**A checkpoint of a conversation no longer copies everything before it.**
 
-- Until now the image encoder (`MMPROJ`, `--mmproj`) was part of what names the files of the prompt cache. Once it was loaded, the conversations saved without it were left in the folder: unused, not counted in the size of the cache, and never removed. On the 2-socket server that was 51 GB of the 120 GB of the RAM disk.
-- Now, for DeepSeek-V4, a conversation without images is taken back with the encoder loaded and without it. It is the same saved state either way.
-- A conversation that holds images is taken back only by a server with the encoder that wrote it. A server without it leaves the file and says so at its start.
-- The files already in the folder are found: those written without the encoder by any version since `rhel8-b5390`, and those written with it by `rhel8-b5406` and `rhel8-b5408` (these only while that encoder is loaded).
-- All of them count in the size of the cache again (100000 MiB with `deepseek.sh`), so the oldest are removed first when the limit or the room of the RAM disk is reached, at the start of the server too.
-- Not run with the model: `test-prompt-store` checks that files of several earlier names are found, put in order of age and removed like the others; the way through the server is for the first restart to show.
+- To go back in a conversation the server restores a checkpoint, and with DeepSeek-V4.1 it has no other way. A checkpoint was a second copy of nearly the whole state of the conversation, and there are up to 32.
+- Measured on the 2-socket server with `rhel8-b5408`, a conversation of 424,147 tokens: state 1543 MiB, each checkpoint as large, a file of 24972 MiB when it is set aside. The cache had no room for it, the conversation was not kept, and it was read again from token 8192.
+- Now a checkpoint leaves in the context the compressed rows of what came before it, which never change while the text before them stays the same. Computed from those sizes, not measured: 30 to 90 MiB per checkpoint, about 4 GB for the file of that conversation, about 2.5 GB of memory for its checkpoints instead of 40.
+- The safeguard: a checkpoint carries a mark of the tokens of the conversation it was made on, and is restored only into a conversation that still holds exactly those tokens up to that point. One that is refused is dropped, the one before it is tried, and nothing is changed by the refusal.
+- **To run on the server before relying on it:** `./reprises.sh`. It starts a server of its own twice, next to the usual one, makes the same seven requests with small and with whole checkpoints, and says whether the texts are the same. About ten minutes; the result is in `reprises-resultat.txt`.
+- `LLAMA_CKPT_FULL=1` in `~/.deepseek.conf` keeps whole checkpoints, as before.
+- The files already in the cache are read as before, with their whole checkpoints.
+- How it was checked: the engine code read through and reviewed independently (the rows, what a restore leaves behind, every path that changes the rows or the tokens of a conversation); `test-prefix-mark` for the mark. Not run with the model.

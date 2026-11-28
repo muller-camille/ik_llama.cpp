@@ -13497,6 +13497,11 @@ struct llama_data_read {
             const bool dsv4_ver2 = (dsv4_magic_or_n_layer == DSV4_STATE_MAGIC);
             uint32_t dsv4_ver = 1;
             uint32_t dsv4_n_layer = 0;
+            // behind the mark of a state without its compressed rows there is no layout of before the versions
+            if (prefix_in_place && !dsv4_ver2) {
+                LLAMA_LOG_ERROR("%s: DSV4 state without its compressed rows in a layout that has no version\n", __func__);
+                return false;
+            }
             if (dsv4_ver2) {
                 read_to(&dsv4_ver, sizeof(dsv4_ver));
                 if (dsv4_ver != DSV4_STATE_VER && dsv4_ver != DSV4_STATE_VER_SHARED &&

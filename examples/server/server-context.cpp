@@ -4055,8 +4055,14 @@ void server_context::apply_checkpoint(server_slot & slot) {
             // A checkpoint that left its compressed rows in the context is good only while the sequence holds
             // the tokens it was made on. The engine says so without touching the sequence: one that is not is
             // dropped, and the one before it is tried.
-            while (it != slot.server_cached_prompt.checkpoints.rend() && !it->data.empty() &&
-                   llama_state_seq_prefix_check(ctx, it->data.data(), it->data.size(), slot.id) < 0) {
+            while (it != slot.server_cached_prompt.checkpoints.rend()) {
+                // a spilled one is read back first; one that cannot be is left to the code below, as before
+                if (it->data.empty() && !load_spilled_checkpoint(*it)) {
+                    break;
+                }
+                if (llama_state_seq_prefix_check(ctx, it->data.data(), it->data.size(), slot.id) >= 0) {
+                    break;
+                }
                 SLT_WRN(slot, "dropping context checkpoint (pos_min = %d, pos_max = %d): the sequence no longer holds the tokens it was made on\n", it->pos_min, it->pos_max);
                 drop_checkpoint_entry(slot.server_cached_prompt.checkpoints, std::next(it).base());
                 it = std::find_if(

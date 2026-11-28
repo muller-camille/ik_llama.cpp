@@ -58,6 +58,11 @@
 #            Rien ne survit à un redémarrage de la machine.
 #   CACHE_DISK taille du RAM disk /mnt/dscache, 120G par défaut (il n'occupe que ce qu'on y écrit). Quand
 #            il est plein, le serveur retire les conversations les plus anciennes.
+#   LLAMA_CKPT_FULL  1 = des points de reprise entiers, comme avant rhel8-b5412. Par défaut un point de reprise
+#            d'une conversation ne recopie plus les lignes compressées de tout ce qui le précède : 30 à
+#            90 Mio au lieu de 1543 à 424 147 tokens (mesuré avec rhel8-b5408), où les 32 points de reprise
+#            faisaient un fichier de 25 Go. reprises.sh compare les deux sur votre machine. Comme
+#            GGML_AMX_ATTN, c'est une variable du serveur, passée telle quelle depuis ~/.deepseek.conf.
 #   GGML_AMX_ATTN  1 = l'attention d'un prompt passe elle aussi par les tuiles AMX du processeur. Mesuré avec
 #            rhel8-b5390 : un prompt de 12 616 tokens lu à 452 tokens/s au lieu de 359, la production de
 #            texte inchangée. Ce n'est pas le réglage par défaut : le calcul y est arrondi à 8 bits
