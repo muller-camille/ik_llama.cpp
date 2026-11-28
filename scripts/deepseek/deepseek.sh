@@ -20,7 +20,8 @@
 #            texte, et le serveur refuse une image (« image input is not supported »). DeepSeek-V4.1-Flash
 #            lit les images avec son encodeur, un fichier à part du dépôt du modèle : mmproj-F16.gguf
 #            (926 Mio), à mettre tel quel dans NFS, sans conversion. Avec MMPROJ=mmproj-F16.gguf le script
-#            le copie en RAM avec les poids et le serveur le charge (option --mmproj). Pas encore essayé
+#            le copie en RAM avec les poids et le serveur le charge (option --mmproj), à partir de
+#            rhel8-b5408 : avant, il refusait ce fichier (« unknown projector type »). Pas encore essayé
 #            sur ce serveur, ni mesuré. D'après le code du serveur, le drafter reste en service. Les
 #            conversations gardées dans CACHE_DIR sans l'encodeur ne sont pas reprises avec lui, ni
 #            l'inverse : elles restent dans le dossier, où elles prennent de la place.

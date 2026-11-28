@@ -1,9 +1,9 @@
-since: rhel8-b5404
+since: rhel8-b5406
 
-**Images: `deepseek.sh` can load the image encoder of the model.**
+**The server takes the image encoder file of the model.**
 
-- DeepSeek-V4.1-Flash reads images, with an encoder that is a file of its own in the repository of the model: `mmproj-F16.gguf` (926 MiB). The script never gave it to the server, which refused every image (`image input is not supported`).
-- With `MMPROJ=mmproj-F16.gguf` in `~/.deepseek.conf`, and that file in the folder of the model files (as it is, no repacking), the script copies it to the RAM disk with the weights and starts the server with `--mmproj`. Without the setting nothing changes.
-- Nothing changes in the binaries: the encoder, the routing of image tokens and the draft with images are code of upstream ik_llama.cpp.
-- Not tried on the 2-socket server: that an image is read right, how long it takes, the draft and the saved conversations with images.
-- A conversation saved in `CACHE_DIR` without the encoder is not taken back once it is loaded, nor the other way round: those files stay in the folder and take room there until they are removed.
+- With `rhel8-b5406` and `MMPROJ=mmproj-F16.gguf` the server did not start: `unknown projector type: deepseek41v`.
+- The image encoder of this code was written for a file that calls itself `deepseek41` and carries a setting `clip.vision.dsv4_max_n_token`. The files converted for llama.cpp, Unsloth's `mmproj-F16.gguf` among them, call themselves `deepseek41v` and have no such setting.
+- Both are accepted now: the name, and the file without the setting (1024 tokens at most for an image, as llama.cpp reads the model).
+- What was compared with llama.cpp's own `deepseek41v`, by reading both: the tensors and settings of the file (read from its header), the graph of the encoder, the resizing of the image, the number and the order of the tokens of an image. They are the same.
+- Not run: the encoder is not loaded or run in the build container. Whether the file loads and an image is read right is for the first try on the server to show.

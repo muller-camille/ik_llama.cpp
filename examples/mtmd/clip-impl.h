@@ -244,6 +244,11 @@ static projector_type clip_projector_type_from_string(const std::string & str) {
             return pair.first;
         }
     }
+    // llama.cpp's converter calls the image encoder of DeepSeek-V4.1 "deepseek41v". The mmproj files made with
+    // it (those of Unsloth among them) hold the same tensors and settings as the "deepseek41" of this code.
+    if (str == "deepseek41v") {
+        return PROJECTOR_TYPE_DEEPSEEK41;
+    }
     return PROJECTOR_TYPE_UNKNOWN;
 }
 
