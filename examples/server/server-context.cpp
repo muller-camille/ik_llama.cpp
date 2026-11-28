@@ -476,34 +476,56 @@ void server_context::init() {
                 std::to_string(llama_model_n_params(model)) + "|" + std::to_string(llama_n_vocab(model)) + "|";
             // the file of the model, as it is now, and what is loaded with it: another file under the same
             // name, a projector or an adapter make another model
-            std::string loaded_part = "|" + std::to_string(LLAMA_STATE_SEQ_VERSION) + "|" + params_base.model;
             std::error_code ec;
             const auto model_size = std::filesystem::file_size(params_base.model, ec);
-            loaded_part += "|" + std::to_string(ec ? 0 : (uint64_t)model_size);
+            const std::string model_file = "|" + std::to_string(LLAMA_STATE_SEQ_VERSION) + "|" + params_base.model +
+                "|" + std::to_string(ec ? 0 : (uint64_t)model_size);
             const auto model_time = std::filesystem::last_write_time(params_base.model, ec);
-            loaded_part += "|" + std::to_string(ec ? 0 : (long long)model_time.time_since_epoch().count());
-            loaded_part += "|" + params_base.mmproj.path;
+            const std::string model_date = "|" + std::to_string(ec ? 0 : (long long)model_time.time_since_epoch().count());
+            std::string adapters;
             for (const auto & lora : params_base.lora_adapters) {
-                loaded_part += "|" + lora.path + ":" + std::to_string(lora.scale);
+                adapters += "|" + lora.path + ":" + std::to_string(lora.scale);
             }
-            loaded_part += "|" + std::to_string(params_base.control_vectors.size());
+            adapters += "|" + std::to_string(params_base.control_vectors.size());
+            const auto loaded_with = [&] (const std::string & mmproj) {
+                return model_file + model_date + "|" + mmproj + adapters;
+            };
+            // The image encoder is part of the fingerprint, as it always was, except for DeepSeek-V4: there a
+            // prompt without images is the same state with an encoder loaded and without one (the graph of a
+            // batch of tokens does not look at it), so its files carry the fingerprint of a server without
+            // encoder and both kinds of server take them. A prompt that holds images is taken with an encoder
+            // only (open_store looks at each file).
+            const std::string & mmproj = params_base.mmproj.path;
+            const bool any_encoder = llama_model_is_deepseek4(model);
+            const std::string loaded_part = loaded_with(any_encoder ? std::string() : mmproj);
             // The context size is part of the fingerprint, as it always was, except where the engine says that
             // the state of a prompt does not depend on it (DeepSeek-V4.1 as deepseek.sh runs it): there a
             // prompt comes back in any context it fits in.
             const uint32_t n_ctx = llama_n_ctx(ctx);
             const bool any_ctx = llama_state_seq_any_n_ctx(ctx);
-            const std::string fingerprint = model_part + (any_ctx ? std::string("any context") : std::to_string(n_ctx)) + loaded_part;
-            // Up to rhel8-b5399 the context size was in every fingerprint. Where it no longer is, the files of
-            // those versions are found for every size a context could have: the multiples of 256 (what the
-            // engine rounds it up to; of 32 without flash attention) up to 4194304 tokens.
+            const std::string ctx_part = any_ctx ? std::string("any context") : std::to_string(n_ctx);
+            const std::string fingerprint = model_part + ctx_part + loaded_part;
+            // The fingerprints of earlier versions, whose files are this model's too:
+            // - up to rhel8-b5399 the context size was in every fingerprint. Where it no longer is, those files
+            //   are found for every size a context could have: the multiples of 256 (what the engine rounds
+            //   it up to; of 32 without flash attention) up to 4194304 tokens;
+            // - up to rhel8-b5408 the image encoder was in every fingerprint. Where it no longer is, the files
+            //   written with this encoder are found under the fingerprint that held its path.
             std::vector<std::pair<uint64_t, uint32_t>> earlier;
+            std::vector<std::string> earlier_loaded = { loaded_part };
+            if (any_encoder && !mmproj.empty()) {
+                earlier_loaded.push_back(loaded_with(mmproj));
+                earlier.emplace_back(server_prompt_store::hash(model_part + ctx_part + earlier_loaded.back()), 0);
+            }
             if (any_ctx) {
                 const uint32_t step = params_base.flash_attn ? 256 : 32;
-                for (uint32_t n = step; n <= 4194304; n += step) {
-                    earlier.emplace_back(server_prompt_store::hash(model_part + std::to_string(n) + loaded_part), n);
-                }
-                if (n_ctx % step != 0 || n_ctx > 4194304) {
-                    earlier.emplace_back(server_prompt_store::hash(model_part + std::to_string(n_ctx) + loaded_part), n_ctx);
+                for (const auto & loaded : earlier_loaded) {
+                    for (uint32_t n = step; n <= 4194304; n += step) {
+                        earlier.emplace_back(server_prompt_store::hash(model_part + std::to_string(n) + loaded), n);
+                    }
+                    if (n_ctx % step != 0 || n_ctx > 4194304) {
+                        earlier.emplace_back(server_prompt_store::hash(model_part + std::to_string(n_ctx) + loaded), n_ctx);
+                    }
                 }
             }
             server_prompt_settings settings;
@@ -514,6 +536,11 @@ void server_context::init() {
             // of compressed rows per slot
             settings.batch_in_state = llama_kv_cache_is_compacted(ctx);
             settings.slots_in_state = llama_model_is_deepseek4(model);
+            // the image encoder that is loaded: a prompt with images comes back with that one only
+            if (mctx != nullptr) {
+                const auto mmproj_size = std::filesystem::file_size(mmproj, ec);
+                settings.encoder = mmproj + "|" + std::to_string(ec ? 0 : (uint64_t)mmproj_size);
+            }
             if (prompt_cache->open_store(params_base.cache_ram_dir, fingerprint, earlier, settings)) {
                 if (any_ctx) {
                     LLAMA_LOG_INFO("%s", "prompt cache: a prompt of this model comes back whatever the context size it was written with, if it fits\n");

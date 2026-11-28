@@ -425,6 +425,10 @@ struct server_prompt_settings {
     // written with another one is then known not to come back here.
     bool batch_in_state = false;
     bool slots_in_state = false;
+    // Of this server too: the image encoder it has loaded (its file and size), empty without one. It is written
+    // with a prompt that holds images, which comes back with that encoder only; a prompt without images is the
+    // same with an encoder loaded and without.
+    std::string encoder;
 
     uint32_t n_ctx_slot() const {
         return n_ctx / (n_parallel > 0 ? n_parallel : 1);

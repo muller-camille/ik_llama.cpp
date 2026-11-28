@@ -23,8 +23,8 @@
 #            le copie en RAM avec les poids et le serveur le charge (option --mmproj), à partir de
 #            rhel8-b5408 : avant, il refusait ce fichier (« unknown projector type »). Pas encore essayé
 #            sur ce serveur, ni mesuré. D'après le code du serveur, le drafter reste en service. Les
-#            conversations gardées dans CACHE_DIR sans l'encodeur ne sont pas reprises avec lui, ni
-#            l'inverse : elles restent dans le dossier, où elles prennent de la place.
+#            conversations sans image gardées dans CACHE_DIR sont reprises avec ou sans l'encodeur
+#            (rhel8-b5410) ; celles qui contiennent des images, seulement avec l'encodeur qui les a lues.
 #   T        threads. Par défaut un par cœur physique, avec ou sans drafter : c'est ce que profil.sh a mesuré
 #            de plus rapide sur 2 x 16 cœurs à hyperthreading (rhel8-b5379, moyenne de cinq sujets). Sans
 #            drafter, 22,9 tokens/s à 32 threads contre 21,5 à 64 ; avec, 29,6 contre 28,3, et après un prompt
