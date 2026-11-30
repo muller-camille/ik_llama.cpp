@@ -57,7 +57,11 @@ fi
 COEURS=$(lscpu -p=core,socket 2>/dev/null | grep -v '^#' | sort -u | wc -l)
 [ "$COEURS" -gt 0 ] 2>/dev/null || COEURS=$(nproc)
 MODEL=${MODEL:-/mnt/ds0/DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-R8-00001-of-00009.gguf}
-MIRROR=${MIRROR-/mnt/ds1}
+# la copie des poids pour l'autre socket : /mnt/ds1 si le modèle y est (deux copies), sinon aucune
+if [ -z "${MIRROR+x}" ]; then
+    MIRROR=/mnt/ds1
+    [ -f "$MIRROR/$(basename "$MODEL")" ] || MIRROR=
+fi
 T=${T:-$COEURS}
 CTX_ESSAI=${CTX_ESSAI:-65536}
 UBATCH=${UBATCH:-2048}

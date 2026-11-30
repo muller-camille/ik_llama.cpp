@@ -4,7 +4,9 @@
 #
 # Réglages, dans ~/.deepseek.conf ou en variables : NFS (dossier des fichiers, obligatoire), P (préfixe du
 # modèle), DRAFT (fichier du drafter dans NFS, vide = aucun ; par défaut le drafter converti ...-Q8_0-R8.gguf
-# s'il est dans NFS, sinon l'original).
+# s'il est dans NFS, sinon l'original), COPIES (copies des poids : 2 sur une machine à deux nœuds de mémoire ou
+# plus, 1 sinon ; COPIES=1 n'en charge qu'une). deepseek.sh fait le même chargement, et vérifie d'abord que
+# tout tient en mémoire.
 set -euo pipefail
 
 # --- réglages --------------------------------------------------------------
@@ -41,6 +43,17 @@ if [ -z "${DRAFT+x}" ]; then
     [ ! -f "$NFS/${DRAFT%.gguf}-R8.gguf" ] || DRAFT=${DRAFT%.gguf}-R8.gguf
 fi
 
+NOEUDS=$(ls -d /sys/devices/system/node/node[0-9]* 2>/dev/null | wc -l || true)
+[ "$NOEUDS" -gt 0 ] 2>/dev/null || NOEUDS=1
+if [ -z "${COPIES:-}" ]; then
+    if [ "$NOEUDS" -ge 2 ]; then COPIES=2; else COPIES=1; fi
+fi
+case $COPIES in
+    1) ;;
+    2) [ "$NOEUDS" -ge 2 ] || { echo "COPIES=2 demande deux nœuds de mémoire, cette machine en a $NOEUDS."; exit 1; } ;;
+    *) echo "COPIES vaut 1 ou 2."; exit 1 ;;
+esac
+
 [ "$(id -u)" -eq 0 ] || { echo "À lancer en root (sudo)."; exit 1; }
 for f in "$NFS/$P-00001-of-00009.gguf" "$NFS/$P-00008-of-00009.gguf" ${DRAFT:+"$NFS/$DRAFT"}; do
     [ -f "$f" ] || { echo "Fichier introuvable : $f (le NFS est-il monté ?)"; exit 1; }
@@ -56,14 +69,20 @@ monter() {
     fi
 }
 monter /mnt/ramdisk size=200G,huge=always,mpol=interleave
-monter /mnt/ds0     size=300G,huge=always,mpol=bind:0
-monter /mnt/ds1     size=300G,huge=always,mpol=bind:1
+if [ "$COPIES" = 2 ]; then
+    monter /mnt/ds0 size=300G,huge=always,mpol=bind:0
+    monter /mnt/ds1 size=300G,huge=always,mpol=bind:1
+else
+    monter /mnt/ds0 size=300G,huge=always,mpol=interleave
+fi
 mkdir -p /mnt/ramdisk/model
 
 echo "== Poids et drafter vers le socket 0"
 rsync -a --size-only --inplace --info=progress2 "$NFS"/$P-0000[1-79]-of-00009.gguf ${DRAFT:+"$NFS/$DRAFT"} /mnt/ds0/
-echo "== Copie vers le socket 1"
-rsync -a --size-only --inplace --info=progress2 /mnt/ds0/$P-0000[1-79]-of-00009.gguf ${DRAFT:+"/mnt/ds0/$DRAFT"} /mnt/ds1/
+if [ "$COPIES" = 2 ]; then
+    echo "== Copie vers le socket 1"
+    rsync -a --size-only --inplace --info=progress2 /mnt/ds0/$P-0000[1-79]-of-00009.gguf ${DRAFT:+"/mnt/ds0/$DRAFT"} /mnt/ds1/
+fi
 echo "== Table engram"
 rsync -a --size-only --inplace --info=progress2 "$NFS/$P-00008-of-00009.gguf" /mnt/ramdisk/model/
 ln -sfn "/mnt/ramdisk/model/$P-00008-of-00009.gguf" "/mnt/ds0/$P-00008-of-00009.gguf"
