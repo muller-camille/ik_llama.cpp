@@ -28,6 +28,7 @@
 #include "llama-cparams.h"
 #include "llama-hparams.h"
 #include "llama-context.h"
+#include "llama-prefix-mark.h"
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-policy.h"
 #include "llama-spec-features.h"
@@ -1241,6 +1242,9 @@ static llama_pos llama_kv_openpangu_state_pos(const llama_kv_cache & cache, llam
 static constexpr uint32_t LLAMA_OPENPANGU_PARTIAL_LAYOUT_MAGIC = 0x50414732u; // "PAG2"
 static constexpr uint32_t LLAMA_OPENPANGU_PARTIAL_STATE_MAGIC  = 0x50414731u; // "PAG1"
 static constexpr uint32_t LLAMA_SWA_COMPACT_LAYOUT_MAGIC       = 0x53574143u; // "SWAC"
+// the first word of a partial state that leaves its compressed rows in place (PREFIX_IN_PLACE), followed by the
+// mark of the sequence it was made on: a reader that does not know it stops at this word
+static constexpr uint32_t LLAMA_PREFIX_IN_PLACE_MAGIC          = 0x49584650u; // "PFXI"
 
 static inline bool llama_kv_qnext_seq_id_in_range(const llama_kv_cache & cache, llama_seq_id seq_id) {
     const uint32_t n_slots = llama_kv_qnext_state_slots(cache);
@@ -12014,6 +12018,32 @@ static constexpr uint32_t DSV4_STATE_VER_SHARED = 5;
 // the same layouts without the cell tokens; still read, the restored cells keep tok = -1
 static constexpr uint32_t DSV4_STATE_VER_NO_TOK = 2;
 static constexpr uint32_t DSV4_STATE_VER_SHARED_NO_TOK = 3;
+// the shared layout without the compressed K rows (LLAMA_STATE_SEQ_FLAGS_PREFIX_IN_PLACE): the counts of the rows
+// it relies on, the pooling states, the cell tokens. A row is written once, when the last token of its block is
+// decoded, and is the same as long as the tokens up to there are: a partial state made at position p has no
+// need to carry the rows of the blocks that end at or before p, if the sequence it is restored into still holds
+// the tokens it was made on. That is what the mark at the head of such a state is checked against.
+static constexpr uint32_t DSV4_STATE_VER_SHARED_IN_PLACE = 6;
+
+// Whether a partial state of a sequence of this context may leave its compressed rows in place: DeepSeek-V4.1
+// with its separate builder, the compacted sliding window (one sequence), and the current state layout.
+static bool llama_prefix_in_place_supported(const struct llama_context * ctx) {
+    return ctx != nullptr && ctx->kv_self.any_compacted() &&
+        llm_arch_is_dsv4(ctx->model.arch) && ctx->model.hparams.dsv4_shared_streams && llama_hparams::is_v41_separate() &&
+        ctx->dsv4.cache.cache_ctx != nullptr && ctx->dsv4.cache.n_stream <= 1 && !ctx->cparams.dsv4_legacy_state;
+}
+
+// the mark of what a sequence holds at the positions up to pos_limit
+static llama_prefix_mark llama_kv_prefix_mark(const struct llama_kv_cache & kv, llama_seq_id seq_id, llama_pos pos_limit) {
+    llama_prefix_mark mark;
+    for (uint32_t i = 0; i < kv.size; ++i) {
+        const auto & cell = kv.cells[i];
+        if (cell.pos <= pos_limit && cell.has_seq_id(seq_id)) {
+            mark.add(cell.pos, cell.tok);
+        }
+    }
+    return mark;
+}
 
 static uint32_t dsv4_state_n_used_k_rows(llama_pos pos_max, uint32_t ratio, uint32_t kv_rows) {
     const uint64_t n_rows = ((uint64_t) std::max<llama_pos>(0, pos_max) + 1) / (ratio ? ratio : 1);
@@ -12444,8 +12474,10 @@ struct llama_data_write {
             // ratios or row counts), byte-identical to main and readable by old builds
             const bool dsv4_legacy_state = ctx->cparams.dsv4_legacy_state;
             const bool dsv4_shared        = ctx->model.hparams.dsv4_shared_streams;
+            // the compressed K rows stay where they are: write_kv_cache() passes the flag on only where it holds
+            const bool dsv4_in_place      = (flags & LLAMA_STATE_SEQ_FLAGS_PREFIX_IN_PLACE) != 0 && dsv4_shared && !dsv4_legacy_state && seq_id != -1;
             if (!dsv4_legacy_state) {
-                const uint32_t dsv4_ver_out = dsv4_shared ? DSV4_STATE_VER_SHARED : DSV4_STATE_VER;
+                const uint32_t dsv4_ver_out = dsv4_in_place ? DSV4_STATE_VER_SHARED_IN_PLACE : dsv4_shared ? DSV4_STATE_VER_SHARED : DSV4_STATE_VER;
                 write(&DSV4_STATE_MAGIC, sizeof(DSV4_STATE_MAGIC));
                 write(&dsv4_ver_out, sizeof(dsv4_ver_out));
             }
@@ -12514,7 +12546,11 @@ struct llama_data_write {
                     }
                     write(&layer_type, sizeof(layer_type));
                     if (layer_type != 0) {
-                        write_dsv4_cache_shared(ctx, il, layer_type, dsv4_stream_idx, dsv4_n_rows_csa, dsv4_n_rows_hca, dsv4_n_rows_lid);
+                        if (dsv4_in_place) {
+                            write_dsv4_cache_shared(ctx, il, layer_type, dsv4_stream_idx, 0, 0, 0);
+                        } else {
+                            write_dsv4_cache_shared(ctx, il, layer_type, dsv4_stream_idx, dsv4_n_rows_csa, dsv4_n_rows_hca, dsv4_n_rows_lid);
+                        }
                     }
                     continue;
                 }
@@ -12656,6 +12692,26 @@ struct llama_data_write {
         }
         GGML_ASSERT(cell_count == cell_count_check);
 
+        // A partial state that leaves the compressed rows in place starts with the mark of the sequence as it is
+        // now. Where that cannot be done the flag is dropped, and the state is an ordinary partial one.
+        const bool in_place = (flags & LLAMA_STATE_SEQ_FLAGS_PREFIX_IN_PLACE) != 0 &&
+            (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 && seq_id != -1 && llama_prefix_in_place_supported(ctx);
+        if (in_place) {
+            llama_prefix_mark mark;
+            for (const auto & range : cell_ranges) {
+                for (uint32_t i = range.first; i < range.second; ++i) {
+                    mark.add(kv_self.cells[i].pos, kv_self.cells[i].tok);
+                }
+            }
+            write(&LLAMA_PREFIX_IN_PLACE_MAGIC, sizeof(LLAMA_PREFIX_IN_PLACE_MAGIC));
+            write(&mark.pos_max, sizeof(mark.pos_max));
+            write(&mark.n,       sizeof(mark.n));
+            write(&mark.h1,      sizeof(mark.h1));
+            write(&mark.h2,      sizeof(mark.h2));
+        } else {
+            flags &= ~(llama_state_seq_flags) LLAMA_STATE_SEQ_FLAGS_PREFIX_IN_PLACE;
+        }
+
         if (kv_self.any_compacted()) {
             const uint32_t live_rows = kv_self.live_swa();
             write(&LLAMA_SWA_COMPACT_LAYOUT_MAGIC, sizeof(LLAMA_SWA_COMPACT_LAYOUT_MAGIC));
@@ -12677,6 +12733,9 @@ struct llama_data_read {
     virtual void read_to(void * dst, size_t size) = 0;
     virtual size_t get_size_read() = 0;
     virtual ~llama_data_read() = default;
+
+    // the state being read started with LLAMA_PREFIX_IN_PLACE_MAGIC and its mark was that of the sequence
+    bool prefix_in_place = false;
 
     void read_string(std::string & str) {
         uint32_t str_size;
@@ -13438,11 +13497,23 @@ struct llama_data_read {
             const bool dsv4_ver2 = (dsv4_magic_or_n_layer == DSV4_STATE_MAGIC);
             uint32_t dsv4_ver = 1;
             uint32_t dsv4_n_layer = 0;
+            // behind the mark of a state without its compressed rows there is no layout of before the versions
+            if (prefix_in_place && !dsv4_ver2) {
+                LLAMA_LOG_ERROR("%s: DSV4 state without its compressed rows in a layout that has no version\n", __func__);
+                return false;
+            }
             if (dsv4_ver2) {
                 read_to(&dsv4_ver, sizeof(dsv4_ver));
                 if (dsv4_ver != DSV4_STATE_VER && dsv4_ver != DSV4_STATE_VER_SHARED &&
-                    dsv4_ver != DSV4_STATE_VER_NO_TOK && dsv4_ver != DSV4_STATE_VER_SHARED_NO_TOK) {
+                    dsv4_ver != DSV4_STATE_VER_NO_TOK && dsv4_ver != DSV4_STATE_VER_SHARED_NO_TOK &&
+                    dsv4_ver != DSV4_STATE_VER_SHARED_IN_PLACE) {
                     LLAMA_LOG_ERROR("%s: DSV4 state version mismatch (%u)\n", __func__, dsv4_ver);
+                    return false;
+                }
+                // the layout without rows comes only behind the mark that read_kv_cache() checked, and that
+                // mark only before this layout
+                if ((dsv4_ver == DSV4_STATE_VER_SHARED_IN_PLACE) != prefix_in_place) {
+                    LLAMA_LOG_ERROR("%s: DSV4 state without its compressed rows and the mark of its sequence do not come together\n", __func__);
                     return false;
                 }
                 read_to(&dsv4_n_layer, sizeof(dsv4_n_layer));
@@ -13511,10 +13582,16 @@ struct llama_data_read {
             // Destination stream: when restoring per-stream, write to seq_id's slot
             const int32_t dsv4_dst_stream = dsv4_single_stream ? (int32_t)seq_id : -1;
 
-            const bool dsv4_shared_layout = dsv4_ver == DSV4_STATE_VER_SHARED || dsv4_ver == DSV4_STATE_VER_SHARED_NO_TOK;
+            const bool dsv4_in_place = dsv4_ver == DSV4_STATE_VER_SHARED_IN_PLACE;
+            const bool dsv4_shared_layout = dsv4_ver == DSV4_STATE_VER_SHARED || dsv4_ver == DSV4_STATE_VER_SHARED_NO_TOK || dsv4_in_place;
             const bool dsv4_restores_streams = !ctx->model.hparams.dsv4_shared_streams || dsv4_shared_layout;
-            if (dsv4_ver2 && dsv4_restores_streams) {
+            // without rows in the state, those of the cache are the state: they are not cleared, and every
+            // pooling state is written over below
+            if (dsv4_ver2 && dsv4_restores_streams && !dsv4_in_place) {
                 llama_reset_dsv4_state(ctx, dsv4_dst_stream);
+            }
+            if (dsv4_in_place) {
+                dsv4_n_rows_csa = dsv4_n_rows_hca = dsv4_n_rows_lid = 0; // none to read
             }
 
             for (uint32_t il = 0; il < n_layer; ++il) {
@@ -13575,7 +13652,7 @@ struct llama_data_read {
                 }
             }
 
-            if (dsv4_ver == DSV4_STATE_VER || dsv4_ver == DSV4_STATE_VER_SHARED) {
+            if (dsv4_ver == DSV4_STATE_VER || dsv4_ver == DSV4_STATE_VER_SHARED || dsv4_ver == DSV4_STATE_VER_SHARED_IN_PLACE) {
                 for (uint32_t i = 0; i < cell_count; ++i) {
                     read_to(&kv_self.cells[kv_self.head + i].tok, sizeof(llama_token));
                 }
@@ -13587,6 +13664,26 @@ struct llama_data_read {
     void read_kv_cache(struct llama_context * ctx, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) {
         uint32_t cell_count;
         read_to(&cell_count, sizeof(cell_count));
+
+        // A partial state that left its compressed rows in place: it is read only into a sequence that still
+        // holds, at the positions it was made on, the tokens it was made on. Checked before anything is changed,
+        // so a state that is refused here leaves the sequence as it was.
+        prefix_in_place = false;
+        if (cell_count == LLAMA_PREFIX_IN_PLACE_MAGIC) {
+            llama_prefix_mark mark;
+            read_to(&mark.pos_max, sizeof(mark.pos_max));
+            read_to(&mark.n,       sizeof(mark.n));
+            read_to(&mark.h1,      sizeof(mark.h1));
+            read_to(&mark.h2,      sizeof(mark.h2));
+            if (seq_id < 0 || (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0 || !llama_prefix_in_place_supported(ctx)) {
+                throw std::runtime_error("failed to restore kv cache: a partial state without its compressed rows cannot be read by this context");
+            }
+            if (llama_kv_prefix_mark(ctx->kv_self, seq_id, mark.pos_max) != mark) {
+                throw std::runtime_error("failed to restore kv cache: the sequence no longer holds the tokens this partial state was made on (nothing was changed)");
+            }
+            prefix_in_place = true;
+            read_to(&cell_count, sizeof(cell_count));
+        }
 
         const bool openpangu_partial = llama_kv_has_openpangu_partial_state(ctx->kv_self, ctx->model.arch, flags);
         const bool skip_meta_layout = cell_count == LLAMA_OPENPANGU_PARTIAL_LAYOUT_MAGIC;
@@ -14147,6 +14244,38 @@ size_t llama_state_seq_set_data(struct llama_context * ctx, const uint8_t * src,
         LLAMA_LOG_ERROR("%s: error loading sequence state: %s\n", __func__, err.what());
         return 0;
     }
+}
+
+bool llama_state_seq_prefix_in_place(const struct llama_context * ctx) {
+    // LLAMA_CKPT_FULL=1: partial states carry their compressed rows, as they always did
+    static const bool full = [] () -> bool {
+        const char * env = std::getenv("LLAMA_CKPT_FULL");
+        return env != nullptr && env[0] != '\0' && env[0] != '0';
+    }();
+    return !full && llama_prefix_in_place_supported(ctx);
+}
+
+int32_t llama_state_seq_prefix_check(struct llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id) {
+    uint32_t magic = 0;
+    llama_prefix_mark mark;
+    const size_t head = sizeof(magic) + sizeof(mark.pos_max) + sizeof(mark.n) + sizeof(mark.h1) + sizeof(mark.h2);
+    if (ctx == nullptr || src == nullptr || size < sizeof(magic)) {
+        return 0;
+    }
+    memcpy(&magic, src, sizeof(magic));
+    if (magic != LLAMA_PREFIX_IN_PLACE_MAGIC) {
+        return 0;
+    }
+    if (size < head || seq_id < 0 || !llama_prefix_in_place_supported(ctx)) {
+        return -1;
+    }
+    src += sizeof(magic);
+    memcpy(&mark.pos_max, src, sizeof(mark.pos_max)); src += sizeof(mark.pos_max);
+    memcpy(&mark.n,       src, sizeof(mark.n));       src += sizeof(mark.n);
+    memcpy(&mark.h1,      src, sizeof(mark.h1));      src += sizeof(mark.h1);
+    memcpy(&mark.h2,      src, sizeof(mark.h2));
+    llama_synchronize(ctx);
+    return llama_kv_prefix_mark(ctx->kv_self, seq_id, mark.pos_max) == mark ? 1 : -1;
 }
 
 static size_t llama_state_seq_save_file_internal(struct llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {

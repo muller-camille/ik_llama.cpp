@@ -10,6 +10,15 @@
 #   PORT     8080
 #   P        préfixe du modèle à charger, DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-R8 par défaut
 #   M        préfixe du modèle à lancer, P par défaut ; ...-R8Q6 pour le modèle de recompresser.sh
+#   COPIES   copies des poids en RAM : 2 par défaut sur une machine à deux nœuds de mémoire ou plus (une par
+#            socket, chaque thread lit celle de son socket), 1 sur une machine à un seul nœud. COPIES=1 n'en
+#            charge qu'une sur une machine à deux sockets, répartie sur les deux : il faut alors 277 Gio de
+#            moins, et la vitesse n'est plus celle qui a été mesurée. Avec ce modèle : 277 Gio par copie,
+#            plus 189 Gio pour la table engram, qui n'est chargée qu'une fois, et le drafter.
+#   RESERVE  mémoire en Gio à laisser libre après le chargement, pour le serveur et le système : 16 par
+#            défaut. Le script compte ce qui reste à charger et s'arrête avant de commencer si cela ne
+#            tient pas dans la mémoire disponible moins cette réserve (FORCER=1 charge quand même). Le
+#            serveur lui-même occupe davantage quand CTX est grand et que les conversations sont longues.
 #   DRAFT    fichier du drafter dans NFS, vide = sans drafter ; par défaut dspark-...-Q8_0-R8.gguf s'il y
 #            est (le drafter converti, lu plus vite), sinon dspark-...-Q8_0.gguf
 #   SPEC     réglage du drafter, dspark:n_max=4 par défaut : 4 tokens au plus par brouillon, coupé au premier
@@ -23,8 +32,8 @@
 #            le copie en RAM avec les poids et le serveur le charge (option --mmproj), à partir de
 #            rhel8-b5408 : avant, il refusait ce fichier (« unknown projector type »). Pas encore essayé
 #            sur ce serveur, ni mesuré. D'après le code du serveur, le drafter reste en service. Les
-#            conversations gardées dans CACHE_DIR sans l'encodeur ne sont pas reprises avec lui, ni
-#            l'inverse : elles restent dans le dossier, où elles prennent de la place.
+#            conversations sans image gardées dans CACHE_DIR sont reprises avec ou sans l'encodeur
+#            (rhel8-b5410) ; celles qui contiennent des images, seulement avec l'encodeur qui les a lues.
 #   T        threads. Par défaut un par cœur physique, avec ou sans drafter : c'est ce que profil.sh a mesuré
 #            de plus rapide sur 2 x 16 cœurs à hyperthreading (rhel8-b5379, moyenne de cinq sujets). Sans
 #            drafter, 22,9 tokens/s à 32 threads contre 21,5 à 64 ; avec, 29,6 contre 28,3, et après un prompt
@@ -58,6 +67,11 @@
 #            Rien ne survit à un redémarrage de la machine.
 #   CACHE_DISK taille du RAM disk /mnt/dscache, 120G par défaut (il n'occupe que ce qu'on y écrit). Quand
 #            il est plein, le serveur retire les conversations les plus anciennes.
+#   LLAMA_CKPT_FULL  1 = des points de reprise entiers, comme avant rhel8-b5412. Par défaut un point de reprise
+#            d'une conversation ne recopie plus les lignes compressées de tout ce qui le précède : 30 à
+#            90 Mio au lieu de 1543 à 424 147 tokens (mesuré avec rhel8-b5408), où les 32 points de reprise
+#            faisaient un fichier de 25 Go. reprises.sh compare les deux sur votre machine. Comme
+#            GGML_AMX_ATTN, c'est une variable du serveur, passée telle quelle depuis ~/.deepseek.conf.
 #   GGML_AMX_ATTN  1 = l'attention d'un prompt passe elle aussi par les tuiles AMX du processeur. Mesuré avec
 #            rhel8-b5390 : un prompt de 12 616 tokens lu à 452 tokens/s au lieu de 359, la production de
 #            texte inchangée. Ce n'est pas le réglage par défaut : le calcul y est arrondi à 8 bits
@@ -98,6 +112,14 @@ COEURS=$(lscpu -p=core,socket 2>/dev/null | grep -v '^#' | sort -u | wc -l)
 NFS=${NFS:?"Indiquez le dossier des fichiers convertis : NFS=... dans ~/.deepseek.conf ou devant la commande"}
 P=${P:-DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-R8}
 M=${M:-$P}
+# les nœuds de mémoire de la machine : une copie des poids par socket s'il y en a deux, sinon une seule
+NOEUDS=$(ls -d /sys/devices/system/node/node[0-9]* 2>/dev/null | wc -l || true)
+[ "$NOEUDS" -gt 0 ] 2>/dev/null || NOEUDS=1
+if [ -z "${COPIES:-}" ]; then
+    if [ "$NOEUDS" -ge 2 ]; then COPIES=2; else COPIES=1; fi
+fi
+RESERVE=${RESERVE:-16}
+FORCER=${FORCER:-0}
 # le drafter : sa conversion (llama-quantize --repack ... Q8_0_R8) si elle est dans NFS, sinon l'original
 if [ -z "${DRAFT+x}" ]; then
     DRAFT=dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf
@@ -122,6 +144,12 @@ CACHE_DISK=${CACHE_DISK:-120G}
 # --- vérifications ---------------------------------------------------------
 [ "$(id -u)" -ne 0 ] || { echo "Lancez ce script avec votre compte habituel, pas en root."; exit 1; }
 [ -x "$IK_DIR/llama-server" ] || { echo "llama-server introuvable dans $IK_DIR"; exit 1; }
+case $COPIES in
+    1) ;;
+    2) [ "$NOEUDS" -ge 2 ] || { echo "COPIES=2 demande deux nœuds de mémoire, cette machine en a $NOEUDS."; exit 1; } ;;
+    *) echo "COPIES vaut 1 ou 2."; exit 1 ;;
+esac
+[[ $RESERVE =~ ^[0-9]+$ ]] || { echo "RESERVE est un nombre de Gio."; exit 1; }
 case $HOST in
     127.0.0.1|localhost|::1) ;;
     *) [ -n "$API_KEY" ] || { echo "HOST=$HOST ouvre le serveur au réseau : indiquez API_KEY (dans ~/.deepseek.conf ou devant la commande)."; exit 1; } ;;
@@ -145,19 +173,66 @@ monter() {
     fi
 }
 monter /mnt/ramdisk size=200G,huge=always,mpol=interleave
-monter /mnt/ds0     size=300G,huge=always,mpol=bind:0
-monter /mnt/ds1     size=300G,huge=always,mpol=bind:1
+if [ "$COPIES" = 2 ]; then
+    monter /mnt/ds0 size=300G,huge=always,mpol=bind:0
+    monter /mnt/ds1 size=300G,huge=always,mpol=bind:1
+else
+    # une seule copie : sur tous les nœuds de la machine, s'il y en a plusieurs
+    monter /mnt/ds0 size=300G,huge=always,mpol=interleave
+fi
 mkdir -p /mnt/ramdisk/model
 # le cache de prompts du serveur, s'il est demandé sur son RAM disk (le serveur crée le dossier lui-même)
 case $CACHE_DIR in
     /mnt/dscache|/mnt/dscache/*) monter /mnt/dscache "size=$CACHE_DISK,mpol=interleave,mode=0700,uid=$(id -u),gid=$(id -g)" ;;
 esac
 
+# --- la place en mémoire ---------------------------------------------------
+# manque <fichier> <dossier> : les octets à écrire pour que ce fichier soit dans ce dossier (0 s'il y est déjà)
+manque() {
+    local source cible
+    source=$(stat -Lc %s "$1" 2>/dev/null || echo 0)
+    cible=$(stat -Lc %s "$2/$(basename "$1")" 2>/dev/null || echo -1)
+    if [ "$source" = "$cible" ]; then echo 0; else echo "$source"; fi
+}
+A_CHARGER=0
+for f in "$NFS"/$P-0000[1-79]-of-00009.gguf ${DRAFT:+"$NFS/$DRAFT"}; do
+    A_CHARGER=$((A_CHARGER + $(manque "$f" /mnt/ds0)))
+    [ "$COPIES" = 1 ] || A_CHARGER=$((A_CHARGER + $(manque "$f" /mnt/ds1)))
+done
+[ -z "$MMPROJ" ] || A_CHARGER=$((A_CHARGER + $(manque "$NFS/$MMPROJ" /mnt/ds0)))
+A_CHARGER=$((A_CHARGER + $(manque "$NFS/$P-00008-of-00009.gguf" /mnt/ramdisk/model)))
+DISPONIBLE=$(awk '/^MemAvailable:/ { printf "%d", $2*1024 }' /proc/meminfo)
+if [ "$A_CHARGER" -gt 0 ]; then
+    echo "== À charger en RAM : $((A_CHARGER >> 30)) Gio ; mémoire disponible : $((DISPONIBLE >> 30)) Gio ; réserve demandée : $RESERVE Gio"
+    if [ $((A_CHARGER + (RESERVE << 30))) -gt "$DISPONIBLE" ]; then
+        if [ "$A_CHARGER" -gt "$DISPONIBLE" ]; then
+            echo "Cela ne tient pas : il manque $(( (A_CHARGER - DISPONIBLE) >> 30 )) Gio, sans compter le serveur et le système."
+        else
+            echo "Cela ne tient pas : il resterait $(( (DISPONIBLE - A_CHARGER) >> 30 )) Gio pour le serveur et le système."
+        fi
+        echo "Le serveur occupe plusieurs dizaines de Gio quand CTX est grand, et Linux l'arrête quand la mémoire manque."
+        if [ "$COPIES" = 2 ]; then
+            echo "COPIES=1 ne charge les poids qu'une fois (277 Gio de moins avec ce modèle)."
+        fi
+        if [ "$FORCER" != 1 ]; then
+            echo "Rien n'a été chargé. RESERVE=<Gio> change la réserve, FORCER=1 charge quand même."
+            exit 1
+        fi
+        echo "FORCER=1 : le chargement se fait quand même."
+    fi
+fi
+
 # --- chargement (ne recopie que ce qui manque) -----------------------------
-echo "== Poids et drafter vers le socket 0"
+if [ "$COPIES" = 2 ]; then
+    echo "== Poids et drafter vers le socket 0"
+else
+    echo "== Poids et drafter en RAM, une seule copie"
+fi
 rsync -a --size-only --inplace --info=progress2 "$NFS"/$P-0000[1-79]-of-00009.gguf ${DRAFT:+"$NFS/$DRAFT"} ${MMPROJ:+"$NFS/$MMPROJ"} /mnt/ds0/
-echo "== Copie vers le socket 1"
-rsync -a --size-only --inplace --info=progress2 /mnt/ds0/$P-0000[1-79]-of-00009.gguf ${DRAFT:+"/mnt/ds0/$DRAFT"} /mnt/ds1/
+if [ "$COPIES" = 2 ]; then
+    echo "== Copie vers le socket 1"
+    rsync -a --size-only --inplace --info=progress2 /mnt/ds0/$P-0000[1-79]-of-00009.gguf ${DRAFT:+"/mnt/ds0/$DRAFT"} /mnt/ds1/
+fi
 echo "== Table engram"
 rsync -a --size-only --inplace --info=progress2 "$NFS/$P-00008-of-00009.gguf" /mnt/ramdisk/model/
 ln -sfn "/mnt/ramdisk/model/$P-00008-of-00009.gguf" "/mnt/ds0/$P-00008-of-00009.gguf"
@@ -174,8 +249,9 @@ if [ ! -e "/mnt/ds0/$M-00001-of-00009.gguf" ]; then
 fi
 
 # --- serveur ---------------------------------------------------------------
-ARGS=(-m "/mnt/ds0/$M-00001-of-00009.gguf" --numa-mirror /mnt/ds1
+ARGS=(-m "/mnt/ds0/$M-00001-of-00009.gguf"
       -t "$T" -c "$CTX" -cram 100000 --jinja --swa-compress --host "$HOST" --port "$PORT" --webui "$WEBUI")
+[ "$COPIES" = 1 ] || ARGS+=(--numa-mirror /mnt/ds1)
 [ -z "$TB" ]      || ARGS+=(-tb "$TB")
 [ -z "$API_KEY" ] || ARGS+=(--api-key "$API_KEY")
 [ -z "$DRAFT" ]   || ARGS+=(-md "/mnt/ds0/$DRAFT" --spec-type "$SPEC")

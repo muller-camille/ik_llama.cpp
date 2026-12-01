@@ -24,14 +24,14 @@ Everything is measured on that one server. The build and the conditions of each 
 
 ## Run it
 
-What it takes: a machine with two sockets and about 780 GiB of free memory for this model (two copies of the weights of 277 GiB, one per socket, the engram table of 189 GiB, the drafter), Linux x64 with glibc 2.28 or newer, and a processor with AVX2. AVX-512 and Intel AMX are used where the processor has them.
+What it takes: a machine with two sockets and about 780 GiB of free memory for this model (two copies of the weights of 277 GiB, one per socket, the engram table of 189 GiB, the drafter), Linux x64 with glibc 2.28 or newer, and a processor with AVX2. AVX-512 and Intel AMX are used where the processor has them. On a machine with one socket the scripts load the weights once (`rhel8-b5413`): about 475 GiB with the drafter, before the server's own memory, which is why 512 GB is the least it can be tried with. That setup is not measured.
 
 1. Take the package of the [latest release](https://github.com/muller-camille/ik_llama.cpp/releases/latest). Nothing has to be installed:
 
    ```
-   curl -L -O https://github.com/muller-camille/ik_llama.cpp/releases/download/rhel8-b5408/ik_llama-rhel8-b5408-bin-rhel8-x64.tar.gz
-   tar xzf ik_llama-rhel8-b5408-bin-rhel8-x64.tar.gz
-   cd ik_llama-rhel8-b5408
+   curl -L -O https://github.com/muller-camille/ik_llama.cpp/releases/download/rhel8-b5413/ik_llama-rhel8-b5413-bin-rhel8-x64.tar.gz
+   tar xzf ik_llama-rhel8-b5413-bin-rhel8-x64.tar.gz
+   cd ik_llama-rhel8-b5413
    ```
 
 2. Repack the model files once, and the drafter. The repacked files are the ones the server maps from the RAM disks:
@@ -67,12 +67,14 @@ What it takes: a machine with two sockets and about 780 GiB of free memory for t
 | `API_KEY` | none | key the clients send; required when `HOST` is not this machine only |
 | `HOST`, `PORT` | `127.0.0.1`, `8080` | where the server listens; `0.0.0.0` is every network interface |
 | `P`, `M` | `DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-R8` | model to load, and model to run if it is another one |
+| `COPIES`, `RESERVE` | 2 with two memory nodes or more, else 1; `16` | copies of the weights in RAM (one per socket, or a single one), and the GiB to leave free after loading: the script stops before loading anything when the files do not fit (`FORCER=1` loads anyway) |
 | `DRAFT`, `SPEC` | the repacked drafter if it is in `NFS`, `dspark:n_max=4` | drafter file (empty: none) and its setting |
 | `MMPROJ` | empty | file of the image encoder in `NFS` (`mmproj-F16.gguf` from the repository of the model): with it the server accepts images, without it it refuses them. Not tried on this server yet, see [Not measured yet](#not-measured-yet) |
 | `T`, `TB` | one thread per physical core | threads, and threads for batches of tokens if they differ |
 | `CTX` | `131072` | context size in tokens |
 | `UBATCH` | `2048` | tokens of a prompt read together |
 | `GGML_AMX_ATTN` | off | `1` sends the attention of a prompt through Intel AMX too: a prompt of 12,616 tokens read at 452 tokens/s instead of 359. The answer to a request is then another text, see [Not measured yet](#not-measured-yet) |
+| `LLAMA_CKPT_FULL` | off | `1` keeps whole checkpoints of a conversation, as before `rhel8-b5412`, instead of the small ones (see [Not measured yet](#not-measured-yet)) |
 | `CACHE_DIR`, `CACHE_DISK` | empty, `120G` | folder of the saved conversations on a RAM disk (`/mnt/dscache/cache`), and the size of that RAM disk. The conversations are found again after a restart of the server, with another `CTX` too if they fit in it and `UBATCH` is the same; not after a reboot of the machine |
 | `WEBUI` | `llamacpp` | web page of the server: `llamacpp`, `auto` or `none` |
 
@@ -109,6 +111,7 @@ One line per change. The figures are tokens per second with `rhel8-b5379` after 
 | Prompt | The indexer of DeepSeek-V4 in AVX-512 | 347 read | `GGML_INDEXER_512=0` |
 | Prompt | The attention of a batch through Intel AMX, on request | 359 read, 452 with it (`rhel8-b5390`) | `GGML_AMX_ATTN=1` turns it on |
 | Server | The conversations it sets aside are files on a RAM disk: still there after a restart or a crash, and after a change of the context size | read again from the first token | `--cache-ram-dir DIR`, `CACHE_DIR` |
+| Server | A checkpoint of a conversation no longer copies the rows of everything before it (`rhel8-b5412`) | at 424,147 tokens: 1543 MiB each, 32 of them, a file of 25 GB | `LLAMA_CKPT_FULL=1` |
 | Server | A request larger than the context is refused without being read | read for 6 to 7 minutes | |
 | Clients | Images, on request: `deepseek.sh` loads the image encoder of the model | an image is refused (`image input is not supported`) | `MMPROJ=mmproj-F16.gguf` |
 | Clients | The fields of DeepSeek's API, tool arguments as JSON Schema means them, Unsloth's chat template recognized | a model could not write a Metabase query | |
@@ -122,6 +125,7 @@ What each change does, how it was checked and what else was measured: [docs/deep
 ## Not measured yet
 
 - What the attention through Intel AMX (`GGML_AMX_ATTN=1`) does to the answers. Its speed is measured: a prompt is read 26% faster. It rounds queries, cache rows and attention weights to 8 significant bits, 0.26% from the exact result on random numbers, and the text generated after the same prompt is another one. Whether the answers are as good has not been compared, which is why it is not the default.
+- The small checkpoints (`rhel8-b5412`): read through and reviewed, not run with the model. `./reprises.sh` on the server makes the same seven requests with small and with whole checkpoints and says whether the texts are the same; `LLAMA_CKPT_FULL=1` in `~/.deepseek.conf` goes back to whole ones.
 - Images (`MMPROJ=mmproj-F16.gguf`). With `rhel8-b5406` the server did not start with that file: `unknown projector type: deepseek41v`. Since `rhel8-b5408` the name is known and a setting the file does not carry is no longer required; whether the file then loads is not tried yet. The rest is read in the code and was never run on this server: that an image is read right, how long it takes, the draft and the saved conversations with images.
 - The non-expert tensors in `Q6_K` instead of `Q8_0` (`recompresser.sh`): fewer bytes to read per token, estimated at 8 to 12% for the generation, and it changes the model.
 

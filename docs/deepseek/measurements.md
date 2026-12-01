@@ -155,6 +155,27 @@ The output matrix (0.7 GB) is read twice in a step, for the logits of the model 
 
 **The threads held up in the run of `rhel8-b5397`.** In the 337 to 415 graphs of several tokens of each pass, every thread is busy 95 to 97% of the two nodes of the routed experts: none is held up there. The same pattern, one thread at work and the others waiting, does show in other nodes of some passes: the matrix through which the drafter takes the state of the model (`fc.weight`, busy 63 and 70% in two passes instead of 91 to 95), `attn_q_b` in the small graphs of one pass (60% instead of 95), the shared expert in one pass (84% instead of 92). One thread each time, the same one in two passes. So something on the machine takes a core away for some tens of ms now and then, whatever node the thread is in; it costs about half a percent of a pass at most.
 
+## A conversation of 424,147 tokens (`rhel8-b5408`)
+
+From the log of the server in use, not from a run of `profil.sh`: 32 threads, the DSpark draft, the image encoder loaded, `GGML_AMX_ATTN=1`, a context of 1,048,576 tokens, one conversation read up to 424,147 tokens. Single observations, with other requests on the machine.
+
+| | |
+|---|---|
+| Prompt read, tokens 372,736 to 421,052 | 220 tokens/s |
+| Prompt read, tokens 124,928 to 210,944 | 321 tokens/s (86,016 tokens in 268 s) |
+| Prompt read, tokens 8,192 to 122,880 | 390 tokens/s (114,688 tokens in 294 s) |
+| Text after 422,000 tokens, with the draft | 27.3, 26.0 and 28.9 tokens/s (91%, 83% and 96% of the draft tokens accepted) |
+| State of the conversation at 424,147 tokens | 1543 MiB |
+| A checkpoint at 2,048, 65,536, 301,056 and 424,147 tokens | 87, 310, 1117 and 1543 MiB |
+| Time to make a checkpoint of 87, 310, 1117 and 1543 MiB | 41, 94, 281 and 387 ms |
+| File of the conversation, with its 32 checkpoints | 24972 MiB (not written: no room on the RAM disk of 120 GB) |
+| A conversation of 13,787 tokens: state, file with 8 checkpoints | 101 MiB, 929 MiB, written in 344 ms, read back in 662 ms |
+| An image of 212 tokens | encoder 811 ms, read by the model in 898 ms |
+
+- **A prompt is read slower as the conversation grows**: about 390 tokens/s in the first 120,000 tokens, 220 after 370,000. Where that time goes at this length is not profiled.
+- **A checkpoint is the whole state**: 3.43 MiB more per 1000 tokens, the compressed rows of the conversation, over a part of 30 to 90 MiB. This is what `rhel8-b5412` takes out of a checkpoint.
+- **The file had no room**, the conversation was not kept when its owner went to another one, and it was read again from token 8192 on the way back.
+
 ## Where the time goes
 
 ```

@@ -1275,17 +1275,19 @@ bool server_prompt_cache::open_store(const std::string & dir, const std::string 
         LLAMA_LOG_WARN("prompt cache: %s: it stays in the memory of the server\n", s->error.c_str());
         return false;
     }
-    size_t n_other = 0, n_bad = 0, n_unread = 0, n_long = 0, n_setup = 0, n_other_ctx = 0;
-    uint64_t size_long = 0, size_setup = 0;
+    size_t n_other = 0, n_bad = 0, n_unread = 0, n_long = 0, n_setup = 0, n_media = 0, n_other_ctx = 0;
+    uint64_t size_long = 0, size_setup = 0, size_media = 0;
     auto found = s->scan(n_other, n_bad);
     store = std::move(s);
     store_settings = settings;
     const uint32_t n_ctx = settings.n_ctx, n_ctx_slot = settings.n_ctx_slot();
     for (auto & e : found) {
         server_prompt cur;
+        std::string file_encoder;
         try {
             const json meta = json::parse(e.meta);
             cur.from_json(meta);
+            file_encoder = meta.value("encoder", std::string());
             const json think = meta.value("think", json::object());
             cur.think_tokens.exclude = think.value("exclude", cur.think_tokens.exclude);
             cur.think_tokens.begin   = think.value("begin",   cur.think_tokens.begin);
@@ -1319,6 +1321,15 @@ bool server_prompt_cache::open_store(const std::string & dir, const std::string 
             size_setup += file_size;
             continue;
         }
+        // nor one that holds images, without an image encoder or with another one than wrote it (a file that
+        // does not say which was found under the fingerprint that held the path of this one)
+        if (cur.tokens.has_mtmd_data() && (settings.encoder.empty() || (!file_encoder.empty() && file_encoder != settings.encoder))) {
+            ++n_media;
+            size_media += file_size;
+            continue;
+        }
+        // a prompt without images is the same with an encoder loaded and without: it is this server's now
+        cur.tokens.has_mtmd = !settings.encoder.empty();
         if (cur.file_settings.n_ctx != 0 && cur.file_settings.n_ctx != n_ctx) {
             ++n_other_ctx;
         }
@@ -1341,6 +1352,10 @@ bool server_prompt_cache::open_store(const std::string & dir, const std::string 
     if (n_setup > 0) {
         LLAMA_LOG_WARN("prompt cache: %zu prompt(s) of this model (%.3f MiB) were written with other batches (-ub, here %u) or slots (-np, here %u), which this server cannot read, and are left in %s: remove them if they are not wanted\n",
             n_setup, size_setup / (1024.0 * 1024.0), settings.n_ubatch, settings.n_parallel, store->dir.c_str());
+    }
+    if (n_media > 0) {
+        LLAMA_LOG_WARN("prompt cache: %zu prompt(s) of this model (%.3f MiB) hold images and need the image encoder that wrote them (--mmproj), and are left in %s: remove them if they are not wanted\n",
+            n_media, size_media / (1024.0 * 1024.0), store->dir.c_str());
     }
     if (n_other + n_bad + n_unread > 0) {
         LLAMA_LOG_WARN("prompt cache: %zu file(s) of another model and %zu that cannot be read are left in %s: remove them if they are not wanted\n",
@@ -1410,6 +1425,11 @@ bool server_prompt_cache::save_to_store(const server_prompt & prompt, size_t sta
     meta["n_ctx"]      = store_settings.n_ctx;
     meta["n_ubatch"]   = store_settings.n_ubatch;
     meta["n_parallel"] = store_settings.n_parallel;
+    // a prompt that holds images says which image encoder made them
+    if (meta.contains("tokens") && meta["tokens"].is_object() && meta["tokens"].contains("map_idx_to_media") &&
+            !meta["tokens"]["map_idx_to_media"].empty()) {
+        meta["encoder"] = store_settings.encoder;
+    }
     const std::string meta_text = meta.dump();
 
     const int64_t t_start = ggml_time_us();
