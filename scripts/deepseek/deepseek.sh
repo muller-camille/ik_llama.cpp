@@ -67,6 +67,15 @@
 #            Rien ne survit à un redémarrage de la machine.
 #   CACHE_DISK taille du RAM disk /mnt/dscache, 120G par défaut (il n'occupe que ce qu'on y écrit). Quand
 #            il est plein, le serveur retire les conversations les plus anciennes.
+#            CACHE_DIR peut aussi être un dossier sur un disque local (SSD), pas sur le NFS : les
+#            conversations n'y prennent alors pas de mémoire. Pas encore essayé.
+#   CACHE_RAM  taille du cache de prompts en Mio (option -cram du serveur) : au-delà, le serveur retire les
+#            conversations les plus anciennes. 100000 par défaut. Quand ce cache est en mémoire (sans
+#            CACHE_DIR, ou avec CACHE_DIR sur le RAM disk) et que CACHE_RAM n'est pas réglé, le script le
+#            limite à la moitié de ce qui reste disponible après le chargement, moins RESERVE, et le dit :
+#            sur une machine où le modèle prend presque toute la mémoire, 100000 Mio de conversations
+#            mises de côté feraient arrêter le serveur par Linux. La moitié est un choix, pas une mesure :
+#            le reste va au serveur, dont la mémoire n'est pas mesurée sur une telle machine.
 #   LLAMA_CKPT_FULL  1 = des points de reprise entiers, comme avant rhel8-b5412. Par défaut un point de reprise
 #            d'une conversation ne recopie plus les lignes compressées de tout ce qui le précède : 30 à
 #            90 Mio au lieu de 1543 à 424 147 tokens (mesuré avec rhel8-b5408), où les 32 points de reprise
@@ -139,6 +148,8 @@ CTX=${CTX:-131072}
 UBATCH=${UBATCH:-2048}
 WEBUI=${WEBUI:-llamacpp}
 CACHE_DIR=${CACHE_DIR:-}
+CACHE_RAM_REGLE=${CACHE_RAM:-}
+CACHE_RAM=${CACHE_RAM:-100000}
 CACHE_DISK=${CACHE_DISK:-120G}
 
 # --- vérifications ---------------------------------------------------------
@@ -150,6 +161,7 @@ case $COPIES in
     *) echo "COPIES vaut 1 ou 2."; exit 1 ;;
 esac
 [[ $RESERVE =~ ^[0-9]+$ ]] || { echo "RESERVE est un nombre de Gio."; exit 1; }
+[[ $CACHE_RAM =~ ^[0-9]+$ ]] || { echo "CACHE_RAM est un nombre de Mio."; exit 1; }
 case $HOST in
     127.0.0.1|localhost|::1) ;;
     *) [ -n "$API_KEY" ] || { echo "HOST=$HOST ouvre le serveur au réseau : indiquez API_KEY (dans ~/.deepseek.conf ou devant la commande)."; exit 1; } ;;
@@ -248,9 +260,32 @@ if [ ! -e "/mnt/ds0/$M-00001-of-00009.gguf" ]; then
     exit 1
 fi
 
+# Le cache de prompts : en mémoire sans CACHE_DIR ou avec CACHE_DIR sur le RAM disk. Dans ce cas, et si
+# CACHE_RAM n'est pas réglé, il ne peut pas dépasser la moitié de ce qui reste disponible moins RESERVE.
+CACHE_EN_RAM=1
+case $CACHE_DIR in
+    "") ;;
+    /mnt/dscache|/mnt/dscache/*) ;;
+    *) CACHE_EN_RAM=0 ;;
+esac
+if [ "$CACHE_EN_RAM" = 1 ] && [ -z "$CACHE_RAM_REGLE" ]; then
+    RESTE=$(awk '/^MemAvailable:/ { printf "%d", $2/1024 }' /proc/meminfo)
+    # les conversations déjà sur le RAM disk font partie du cache : elles ne lui retirent pas de place
+    if [ -n "$CACHE_DIR" ] && [ -d "$CACHE_DIR" ]; then
+        RESTE=$(( RESTE + $(du -sk "$CACHE_DIR" 2>/dev/null | cut -f1 || echo 0) / 1024 ))
+    fi
+    PLAFOND=$(( (RESTE - RESERVE*1024) / 2 ))
+    [ "$PLAFOND" -gt 0 ] || PLAFOND=0
+    if [ "$PLAFOND" -lt "$CACHE_RAM" ]; then
+        CACHE_RAM=$PLAFOND
+        echo "== Cache de prompts limité à $CACHE_RAM Mio : il est en mémoire et il reste $RESTE Mio disponibles (CACHE_RAM=<Mio> le règle, CACHE_DIR sur un disque local le sort de la mémoire)"
+        [ "$CACHE_RAM" -gt 0 ] || echo "   Sans cache : une conversation quittée se relit depuis le début quand on y revient."
+    fi
+fi
+
 # --- serveur ---------------------------------------------------------------
 ARGS=(-m "/mnt/ds0/$M-00001-of-00009.gguf"
-      -t "$T" -c "$CTX" -cram 100000 --jinja --swa-compress --host "$HOST" --port "$PORT" --webui "$WEBUI")
+      -t "$T" -c "$CTX" -cram "$CACHE_RAM" --jinja --swa-compress --host "$HOST" --port "$PORT" --webui "$WEBUI")
 [ "$COPIES" = 1 ] || ARGS+=(--numa-mirror /mnt/ds1)
 [ -z "$TB" ]      || ARGS+=(-tb "$TB")
 [ -z "$API_KEY" ] || ARGS+=(--api-key "$API_KEY")

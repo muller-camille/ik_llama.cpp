@@ -1,9 +1,10 @@
-since: rhel8-b5412
+since: rhel8-b5413
 
-**The scripts run on a machine with one socket.**
+**The saved conversations no longer take more memory than a machine has left.**
 
-- `deepseek.sh` and `charger-deepseek.sh` loaded the weights twice, one copy per socket, and failed on a machine with a single memory node. They now load them once there. `COPIES=1` does the same on a machine with two sockets, to save 277 GiB.
-- With this model one copy is 277 GiB of weights, the engram table of 189 GiB (loaded once in every case) and the drafter: about 475 GiB before the server's own memory.
-- Before loading, `deepseek.sh` counts what is left to load and compares it with the memory that is available: it stops, with nothing loaded, when less than `RESERVE` GiB (16 by default) would be left for the server and the system. `FORCER=1` loads anyway.
-- `profil.sh`, `mesure.sh`, `drafter.sh` and `reprises.sh` give the server the copy for the other socket only when it is there.
-- Nothing changes on a machine with two sockets, and nothing in the binaries. Not tried on a one-socket machine: the scripts are checked for syntax only.
+- `deepseek.sh` always gave the server 100000 MiB for the conversations it sets aside (`-cram`). Without `CACHE_DIR`, or with it on the RAM disk, those are in memory.
+- On a machine with one socket and 512 GB, one copy of the model leaves about 25 GiB: 100000 MiB of conversations would have had the server killed by Linux.
+- `CACHE_RAM` (MiB) now sets that size. When the conversations are kept in memory and `CACHE_RAM` is not set, the script lowers it to half of what is available after loading, less `RESERVE`, and says so. The other half is for the server, whose memory on such a machine is not measured.
+- Computed from the sizes of the model, not measured: unchanged (100000 MiB) on the 2-socket server, about 3900 MiB on a 1-socket machine of 500 GiB.
+- `CACHE_DIR` can also be a folder on a local disk (not the NFS): the conversations then take no memory, and the limit stays at 100000 MiB. Not tried yet.
+- Nothing changes in the binaries. The script is checked for syntax only.
