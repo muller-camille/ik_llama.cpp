@@ -664,6 +664,7 @@ void server_slot::reset() {
     stopped_eos = false;
     stopped_word = false;
     stopped_limit = false;
+    progress_error = false;
     stopping_word = "";
     n_past = 0;
     n_past_prompt = 0;
@@ -2669,6 +2670,7 @@ void server_context::send_error(const server_task& task, const std::string& erro
 }
 
 void server_context::send_error(const server_slot& slot, const std::string& error, const enum error_type type) {
+    slot.progress_error = true;
     send_error(slot.id_task, slot.id_multi, error, type, slot.n_prompt_tokens, slot.n_ctx);
 }
 
@@ -4529,6 +4531,8 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                     apply_checkpoint(slot);
                     slot.n_prompt_tokens_cache = slot.n_past_prompt;
                     slot.n_prompt_tokens_processed = 0;
+                    // GET /progress: the size of the prompt and what was reused, before the first batch is read
+                    publish_progress();
                 }
 
                 if (slot.embedding) {
@@ -5695,4 +5699,50 @@ json server_context::model_meta() const {
         {"n_params",    llama_model_n_params(model)},
         {"size",        llama_model_size(model)},
     };
+}
+
+void server_context::publish_progress() {
+    const int64_t now_us = ggml_time_us();
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    std::lock_guard<std::mutex> lock(progress_mutex);
+    if (progress.size() != slots.size()) {
+        progress.assign(slots.size(), server_progress_slot());
+        for (size_t i = 0; i < slots.size(); ++i) {
+            progress[i].id = slots[i].id;
+        }
+    }
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const server_slot & slot = slots[i];
+        server_progress_facts f;
+        f.running     = slot.is_processing();
+        f.id_task     = slot.id_task;
+        f.n_prompt    = slot.n_prompt_tokens;
+        f.n_cached    = slot.n_prompt_tokens_cache;
+        f.n_processed = slot.n_prompt_tokens_processed;
+        f.n_decoded   = std::max(0, slot.n_decoded);
+        // the times of the slot are set when it gets there: before, they belong to its previous request
+        f.t_reading_us     = slot.n_prompt_tokens > 0 ? slot.t_start_process_prompt : 0;
+        f.t_first_token_us = slot.n_decoded > 0 ? slot.t_start_generation : 0;
+        f.stop = slot.progress_error ? "error"
+               : slot.stopped_eos    ? "eos"
+               : slot.stopped_word   ? "word"
+               : slot.truncated      ? "context"
+               : slot.stopped_limit  ? "limit"
+               :                       "aborted";
+        server_progress_step(progress[i], f, now_ms, now_us);
+    }
+}
+
+nlohmann::ordered_json server_context::progress_json() {
+    std::vector<server_progress_slot> copy;
+    int64_t now_us, now_ms;
+    {
+        std::lock_guard<std::mutex> lock(progress_mutex);
+        copy = progress;
+        now_us = ggml_time_us();
+        now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    }
+    return server_progress_json(copy, now_ms, now_us, n_ctx, queue_tasks.n_waiting());
 }

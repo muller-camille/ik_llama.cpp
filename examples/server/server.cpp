@@ -676,6 +676,7 @@ int main(int argc, char ** argv) {
             state.store(SERVER_STATE_ERROR);
             return 1;
         }
+        ctx_server.publish_progress(); // GET /progress has the slots, idle, from the start
         state.store(SERVER_STATE_READY);
     }
 
@@ -876,6 +877,24 @@ int main(int argc, char ** argv) {
                 {
                     res_err(res, format_error_response("Model failed to load", ERROR_TYPE_SERVER));
                 } break;
+        }
+    };
+
+    // How far the running requests have got: the counts the main loop published after its last batch. It does not
+    // go through the task queue, so it answers at once while a long prompt is read (when /health waits for the
+    // end of the batch). Counts and times only, no text of a request.
+    const auto handle_progress = [&](const httplib::Request &, httplib::Response & res) {
+        switch (state.load()) {
+            case SERVER_STATE_READY:
+                res.status = 200;
+                res.set_content(ctx_server.progress_json().dump(), MIMETYPE_JSON);
+                break;
+            case SERVER_STATE_LOADING_MODEL:
+                res_err(res, format_error_response("Loading model", ERROR_TYPE_UNAVAILABLE));
+                break;
+            case SERVER_STATE_ERROR:
+                res_err(res, format_error_response("Model failed to load", ERROR_TYPE_SERVER));
+                break;
         }
     };
 
@@ -2374,6 +2393,7 @@ self.addEventListener('activate', (e) => e.waitUntil((async () => {
     }
     // register API routes
     svr->Get ("/health",              handle_health);
+    svr->Get ("/progress",            handle_progress);
     svr->Get ("/metrics",             handle_metrics);
     svr->Get ("/memory",              handle_memory);
     svr->Get ("/props",               handle_props);
@@ -2486,11 +2506,14 @@ self.addEventListener('activate', (e) => e.waitUntil((async () => {
 
     ctx_server.queue_tasks.on_new_task([&ctx_server](server_task && task) {
         ctx_server.process_single_task(std::move(task));
+        ctx_server.publish_progress();
         });
     ctx_server.queue_tasks.on_finish_multitask(std::bind(
         &server_context::on_finish_multitask, &ctx_server, std::placeholders::_1));
-    ctx_server.queue_tasks.on_update_slots(std::bind(
-        &server_context::update_slots, &ctx_server));
+    ctx_server.queue_tasks.on_update_slots([&ctx_server]() {
+        ctx_server.update_slots();
+        ctx_server.publish_progress();
+        });
     ctx_server.queue_results.on_multitask_update(std::bind(
         &server_queue::update_multitask,
         &ctx_server.queue_tasks,

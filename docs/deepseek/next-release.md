@@ -1,10 +1,10 @@
-since: rhel8-b5413
+since: rhel8-b5415
 
-**The saved conversations no longer take more memory than a machine has left.**
+**`GET /progress`: how far a request has got.**
 
-- `deepseek.sh` always gave the server 100000 MiB for the conversations it sets aside (`-cram`). Without `CACHE_DIR`, or with it on the RAM disk, those are in memory.
-- On a machine with one socket and 512 GB, one copy of the model leaves about 25 GiB: 100000 MiB of conversations would have had the server killed by Linux.
-- `CACHE_RAM` (MiB) now sets that size. When the conversations are kept in memory and `CACHE_RAM` is not set, the script lowers it to half of what is available after loading, less `RESERVE`, and says so. The other half is for the server, whose memory on such a machine is not measured.
-- Computed from the sizes of the model, not measured: unchanged (100000 MiB) on the 2-socket server, about 3900 MiB on a 1-socket machine of 500 GiB.
-- `CACHE_DIR` can also be a folder on a local disk (not the NFS): the conversations then take no memory, and the limit stays at 100000 MiB. Not tried yet.
-- Nothing changes in the binaries. The script is checked for syntax only.
+- While the server reads a long prompt it sends nothing: on a cache miss at 100,000 tokens, 4 to 5 minutes of silence. DeepSeek Harness gave up on its summaries of long conversations after 5 minutes without data.
+- `GET /progress` answers at once, while a request runs, with the same key as the other endpoints. For each slot: `state` (`idle`, `reading`, `writing`), when the request got the slot, the tokens of its prompt (`total_tokens`, `cached_tokens`, `processed_tokens`), the reading rate and the time left (`eta_ms`), the tokens written and their rate, and how the previous request ended (`stop`: `eos`, `word`, `context`, `limit`, `error`, `aborted`). Also `n_ctx` and `queued_requests`.
+- Counts and times only, never any text of a request.
+- The counts move by one batch (2048 tokens) at a time; between two batches the time left counts down.
+- To watch it every 5 seconds: `watch -n 5 curl -s -H "Authorization: Bearer <API_KEY>" http://127.0.0.1:8080/progress`
+- Checked without a model (`test-server-progress`); not run with the model yet. The first long prompt is that test: `processed_tokens` should grow every few seconds.

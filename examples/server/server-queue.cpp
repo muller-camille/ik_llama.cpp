@@ -69,6 +69,17 @@ void server_queue::defer(server_task&& task) {
     queue_tasks_deferred.push_back(std::move(task));
 }
 
+size_t server_queue::n_waiting() {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    const auto is_request = [](const server_task & t) {
+        return t.type == SERVER_TASK_TYPE_COMPLETION || t.type == SERVER_TASK_TYPE_INFILL ||
+               t.type == SERVER_TASK_TYPE_EMBEDDING  || t.type == SERVER_TASK_TYPE_RERANK ||
+               t.type == SERVER_TASK_TYPE_DECISION;
+    };
+    return (size_t) std::count_if(queue_tasks.begin(), queue_tasks.end(), is_request) +
+           (size_t) std::count_if(queue_tasks_deferred.begin(), queue_tasks_deferred.end(), is_request);
+}
+
 int server_queue::get_new_id() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     int new_id = id++;
