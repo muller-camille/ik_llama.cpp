@@ -3207,6 +3207,7 @@ void server_context::process_single_task(server_task&& task) {
 
         slot->id_task = task.id;
         slot->id_multi = task.id_multi;
+        slot->request_id = task.request_id;
         slot->infill = task.infill;
         slot->embedding = task.embedding;
 
@@ -5721,6 +5722,7 @@ void server_context::publish_progress() {
         f.n_cached    = slot.n_prompt_tokens_cache;
         f.n_processed = slot.n_prompt_tokens_processed;
         f.n_decoded   = std::max(0, slot.n_decoded);
+        f.request_id  = slot.request_id;
         // the times of the slot are set when it gets there: before, they belong to its previous request
         f.t_reading_us     = slot.n_prompt_tokens > 0 ? slot.t_start_process_prompt : 0;
         f.t_first_token_us = slot.n_decoded > 0 ? slot.t_start_generation : 0;

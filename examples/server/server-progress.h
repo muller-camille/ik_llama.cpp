@@ -29,6 +29,8 @@ struct server_progress_facts {
     int64_t t_first_token_us = 0; // when the first token was generated
     // when not running: how the last request ended ("eos", "word", "limit", "context", "error" or "aborted")
     const char * stop = "aborted";
+    // the X-Request-Id its client gave the request, or empty
+    std::string request_id;
 };
 
 // the slot's request before the one it holds, or the last one
@@ -40,6 +42,7 @@ struct server_progress_last {
     int64_t     reading_ms    = -1; // -1: not known
     int32_t     output_tokens = 0;
     std::string stop;
+    std::string request_id;
 };
 
 struct server_progress_slot {
@@ -75,6 +78,7 @@ inline void server_progress_step(server_progress_slot & s, const server_progress
             l.reading_ms = -1;
         }
         l.stop = same && f.stop ? f.stop : "aborted";
+        l.request_id = e.request_id;
     }
     if (started) {
         s.started_ms = now_ms;
@@ -82,6 +86,7 @@ inline void server_progress_step(server_progress_slot & s, const server_progress
     s.facts = f;
     if (!f.running) {
         s.facts.id_task = -1;
+        s.facts.request_id.clear();
     }
     s.t_published_us = now_us;
     // the rates over this request so far
@@ -97,6 +102,21 @@ inline void server_progress_step(server_progress_slot & s, const server_progress
         // the first token comes with the end of the reading: the rate is that of the tokens after it
         s.output_rate = (f.n_decoded - 1) * 1e6 / (double) (now_us - f.t_first_token_us);
     }
+}
+
+// The X-Request-Id a client gives its request: 1 to 64 characters of [A-Za-z0-9_-]. Anything else is left out (empty),
+// so that what /progress shows is never more than an opaque token.
+inline std::string server_progress_request_id(const std::string & header) {
+    if (header.empty() || header.size() > 64) {
+        return std::string();
+    }
+    for (const char c : header) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) {
+            return std::string();
+        }
+    }
+    return header;
 }
 
 // wall clock ms of a ggml_time_us() time, by the gap to now
@@ -138,11 +158,13 @@ inline nlohmann::ordered_json server_progress_json(const std::vector<server_prog
                 { "reading_ms",    s.last.reading_ms >= 0 ? json(s.last.reading_ms) : json(nullptr) },
                 { "output_tokens", s.last.output_tokens },
                 { "stop",          s.last.stop },
+                { "request_id",    s.last.request_id.empty() ? json(nullptr) : json(s.last.request_id) },
             };
         }
         out_slots.push_back({
             { "id",            s.id },
             { "state",         state },
+            { "request_id",    f.running && !f.request_id.empty() ? json(f.request_id) : json(nullptr) },
             { "started_ms",    f.running ? json(s.started_ms) : json(nullptr) },
             { "updated_ms",    s.t_published_us > 0 ? json(server_progress_wall_ms(s.t_published_us, now_ms, now_us)) : json(nullptr) },
             { "prompt",        prompt },

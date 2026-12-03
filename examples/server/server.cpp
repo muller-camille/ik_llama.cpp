@@ -1228,8 +1228,12 @@ int main(int argc, char ** argv) {
         const std::vector<raw_buffer>& files,
         const std::function<bool()>& is_connection_closed,
         httplib::Response& res,
-        oaicompat_type oaicompat) -> void {
+        oaicompat_type oaicompat,
+        const std::string & request_id_header) -> void {
             GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
+            // the id a client gives its request (X-Request-Id), shown by GET /progress with the slot that holds it;
+            // a value that is not 1 to 64 characters of [A-Za-z0-9_-] is left out
+            const std::string request_id = server_progress_request_id(request_id_header);
 
             const auto completion_id = gen_chatcmplid();
             // need to store the reader as a pointer, so that it won't be destroyed when the handle returns
@@ -1271,6 +1275,7 @@ int main(int argc, char ** argv) {
                     //    ctx_server.params,
                     //    data);
                     task.id_slot = json_value(data, "id_slot", -1);
+                    task.request_id = request_id;
 
                     // OAI-compat
                     task.params.oaicompat = oaicompat;
@@ -1418,7 +1423,8 @@ int main(int argc, char ** argv) {
             files,
             req.is_connection_closed,
             res,
-            OAICOMPAT_TYPE_NONE);
+            OAICOMPAT_TYPE_NONE,
+            req.get_header_value("X-Request-Id"));
     };
 
     const auto handle_completions_oai = [&ctx_server, &handle_completions_impl](const httplib::Request& req, httplib::Response& res) {
@@ -1432,7 +1438,8 @@ int main(int argc, char ** argv) {
             files,
             req.is_connection_closed,
             res,
-            OAICOMPAT_TYPE_COMPLETION);
+            OAICOMPAT_TYPE_COMPLETION,
+            req.get_header_value("X-Request-Id"));
     };
 
     const auto handle_models = [&params, &model_meta](const httplib::Request & req, httplib::Response & res) {
@@ -1509,7 +1516,8 @@ int main(int argc, char ** argv) {
             files,
             req.is_connection_closed,
             res,
-            OAICOMPAT_TYPE_CHAT);
+            OAICOMPAT_TYPE_CHAT,
+            req.get_header_value("X-Request-Id"));
     };
 
     const auto handle_responses = [&ctx_server, &handle_completions_impl](const httplib::Request & req, httplib::Response & res) {
@@ -1524,7 +1532,8 @@ int main(int argc, char ** argv) {
             files,
             req.is_connection_closed,
             res,
-            OAICOMPAT_TYPE_RESP);
+            OAICOMPAT_TYPE_RESP,
+            req.get_header_value("X-Request-Id"));
     };
 
     const auto handle_anthropic_messages = [&ctx_server, &handle_completions_impl](const httplib::Request & req, httplib::Response & res) {
@@ -1543,7 +1552,8 @@ int main(int argc, char ** argv) {
             files,
             req.is_connection_closed,
             res,
-            OAICOMPAT_TYPE_ANTHROPIC);
+            OAICOMPAT_TYPE_ANTHROPIC,
+            req.get_header_value("X-Request-Id"));
     };
 
     const auto handle_anthropic_count_tokens = [&ctx_server, &handle_completions_impl](const httplib::Request & req, httplib::Response & res) {
@@ -1586,7 +1596,8 @@ int main(int argc, char ** argv) {
             files,
             req.is_connection_closed,
             res,
-            OAICOMPAT_TYPE_NONE); // infill is not OAI compatible
+            OAICOMPAT_TYPE_NONE,
+            req.get_header_value("X-Request-Id")); // infill is not OAI compatible
     };
 
     const auto handle_tokenize = [&ctx_server](const httplib::Request & req, httplib::Response & res) {

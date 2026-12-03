@@ -83,6 +83,8 @@ struct server_slot {
     bool truncated = false;
     // the request ended on an error sent to its client (for GET /progress)
     mutable bool progress_error = false;
+    // the X-Request-Id of the request the slot holds, or empty (for GET /progress)
+    std::string request_id;
     bool stopped_eos = false;
     bool stopped_word = false;
     bool stopped_limit = false;
