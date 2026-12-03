@@ -115,6 +115,34 @@ int main() {
           j["slots"][0]["state"] == "reading",
           "a request replaced before a publication: its last published counts, and the new one starts");
 
+    // the X-Request-Id of a request: shown with the slot that holds it, then with the request that ended
+    check(server_progress_request_id("dsh-summary_0042") == "dsh-summary_0042" &&
+          server_progress_request_id(std::string(64, 'a')) == std::string(64, 'a'),
+          "an id of 1 to 64 characters of [A-Za-z0-9_-] is kept");
+    check(server_progress_request_id("").empty() && server_progress_request_id(std::string(65, 'a')).empty() &&
+          server_progress_request_id("a b").empty() && server_progress_request_id("x\"}").empty() &&
+          server_progress_request_id("caf\xc3\xa9").empty(),
+          "an empty, longer or other id is left out");
+    j = server_progress_json(slots, wall(503000), mono(503000), 131072, 0);
+    check(j["slots"][0]["request_id"].is_null(), "a request sent without the header has no id");
+    server_progress_facts r;
+    r.running = true; r.id_task = 13; r.request_id = server_progress_request_id("dsh-7");
+    server_progress_step(slots[0], r, wall(504000), mono(504000));
+    j = server_progress_json(slots, wall(504000), mono(504000), 131072, 0);
+    check(j["slots"][0]["request_id"] == "dsh-7" && j["slots"][0]["last"]["request_id"].is_null(),
+          "a request sent with the header: its id with the slot, the previous one without");
+    r.running = false; r.stop = "eos";
+    server_progress_step(slots[0], r, wall(505000), mono(505000));
+    j = server_progress_json(slots, wall(505000), mono(505000), 131072, 0);
+    check(j["slots"][0]["request_id"].is_null() && j["slots"][0]["last"]["request_id"] == "dsh-7",
+          "when it ends: the idle slot has no id, the last request has it");
+    server_progress_facts q;
+    q.running = true; q.id_task = 14; q.request_id = server_progress_request_id("bad id");
+    server_progress_step(slots[0], q, wall(506000), mono(506000));
+    j = server_progress_json(slots, wall(506000), mono(506000), 131072, 0);
+    check(j["slots"][0]["request_id"].is_null() && j["slots"][0]["last"]["request_id"] == "dsh-7",
+          "a request whose header was left out shows no id");
+
     // nothing of the text of a request can be in the answer: only these keys
     const std::string dumped = j.dump();
     check(dumped.find("\"content\"") == std::string::npos && dumped.find("\"prompt\":{\"total_tokens\"") != std::string::npos,

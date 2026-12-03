@@ -100,6 +100,9 @@ struct server_task {
     server_task_type type;
     json data;
 
+    // the X-Request-Id of the HTTP request, checked (server_progress_request_id), or empty: for GET /progress only
+    std::string request_id;
+
     bool metrics_memory = false;
 
     bool infill = false;

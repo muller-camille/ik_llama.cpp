@@ -29,9 +29,9 @@ What it takes: a machine with two sockets and about 780 GiB of free memory for t
 1. Take the package of the [latest release](https://github.com/muller-camille/ik_llama.cpp/releases/latest). Nothing has to be installed:
 
    ```
-   curl -L -O https://github.com/muller-camille/ik_llama.cpp/releases/download/rhel8-b5417/ik_llama-rhel8-b5417-bin-rhel8-x64.tar.gz
-   tar xzf ik_llama-rhel8-b5417-bin-rhel8-x64.tar.gz
-   cd ik_llama-rhel8-b5417
+   curl -L -O https://github.com/muller-camille/ik_llama.cpp/releases/download/rhel8-b5419/ik_llama-rhel8-b5419-bin-rhel8-x64.tar.gz
+   tar xzf ik_llama-rhel8-b5419-bin-rhel8-x64.tar.gz
+   cd ik_llama-rhel8-b5419
    ```
 
 2. Repack the model files once, and the drafter. The repacked files are the ones the server maps from the RAM disks:
