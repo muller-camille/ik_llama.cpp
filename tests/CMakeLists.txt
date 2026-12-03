@@ -167,6 +167,10 @@ llama_test(test-amx-attn)
 llama_build(test-prompt-store.cpp)
 llama_test(test-prompt-store)
 
+# GET /progress of the server: what it says as a request goes through a slot, no model needed
+llama_build(test-server-progress.cpp)
+llama_test(test-server-progress)
+
 # the mark of the tokens of a sequence, which a checkpoint without its compressed rows is checked against
 # (LLAMA_STATE_SEQ_FLAGS_PREFIX_IN_PLACE): no model needed
 llama_build(test-prefix-mark.cpp)

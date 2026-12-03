@@ -1,6 +1,7 @@
 #include "server-task.h"
 #include "server-decision.h"
 #include "server-queue.h"
+#include "server-progress.h"
 #include "speculative.h"
 #include "json-schema-to-grammar.h"
 #include <nlohmann/json_fwd.hpp>
@@ -80,6 +81,8 @@ struct server_slot {
     bool embedding = false;
     bool has_next_token = true;
     bool truncated = false;
+    // the request ended on an error sent to its client (for GET /progress)
+    mutable bool progress_error = false;
     bool stopped_eos = false;
     bool stopped_word = false;
     bool stopped_limit = false;
@@ -367,6 +370,14 @@ struct server_context {
     void context_shift_prompt(llama_context* ctx, server_slot& slot, bool exact = false);
 
     void update_slots();
+
+    // GET /progress: what the main loop last published of each slot, under its own lock
+    std::mutex progress_mutex;
+    std::vector<server_progress_slot> progress;
+    // called by the main loop after each task and each pass over the slots
+    void publish_progress();
+    // called by an HTTP thread: never waits for the main loop
+    nlohmann::ordered_json progress_json();
 
     void release_slots();
 

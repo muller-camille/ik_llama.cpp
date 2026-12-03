@@ -43,6 +43,9 @@ struct server_queue {
     // Add a new task, but defer until one slot is available
     void defer(server_task&& task);
 
+    // the requests that wait for a slot: posted and not handled yet, or deferred
+    size_t n_waiting();
+
     // Get the next id for creating anew task
     int get_new_id();
 

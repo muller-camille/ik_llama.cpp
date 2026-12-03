@@ -29,9 +29,9 @@ What it takes: a machine with two sockets and about 780 GiB of free memory for t
 1. Take the package of the [latest release](https://github.com/muller-camille/ik_llama.cpp/releases/latest). Nothing has to be installed:
 
    ```
-   curl -L -O https://github.com/muller-camille/ik_llama.cpp/releases/download/rhel8-b5415/ik_llama-rhel8-b5415-bin-rhel8-x64.tar.gz
-   tar xzf ik_llama-rhel8-b5415-bin-rhel8-x64.tar.gz
-   cd ik_llama-rhel8-b5415
+   curl -L -O https://github.com/muller-camille/ik_llama.cpp/releases/download/rhel8-b5417/ik_llama-rhel8-b5417-bin-rhel8-x64.tar.gz
+   tar xzf ik_llama-rhel8-b5417-bin-rhel8-x64.tar.gz
+   cd ik_llama-rhel8-b5417
    ```
 
 2. Repack the model files once, and the drafter. The repacked files are the ones the server maps from the RAM disks:
@@ -113,6 +113,7 @@ One line per change. The figures are tokens per second with `rhel8-b5379` after 
 | Prompt | The attention of a batch through Intel AMX, on request | 359 read, 452 with it (`rhel8-b5390`) | `GGML_AMX_ATTN=1` turns it on |
 | Server | The conversations it sets aside are files on a RAM disk: still there after a restart or a crash, and after a change of the context size | read again from the first token | `--cache-ram-dir DIR`, `CACHE_DIR` |
 | Server | A checkpoint of a conversation no longer copies the rows of everything before it (`rhel8-b5412`) | at 424,147 tokens: 1543 MiB each, 32 of them, a file of 25 GB | `LLAMA_CKPT_FULL=1` |
+| Server | `GET /progress` says how far a request has got: tokens of the prompt read, rate, time left, tokens written (`rhel8-b5417`) | a long prompt is read for minutes with nothing sent | |
 | Server | A request larger than the context is refused without being read | read for 6 to 7 minutes | |
 | Clients | Images, on request: `deepseek.sh` loads the image encoder of the model | an image is refused (`image input is not supported`) | `MMPROJ=mmproj-F16.gguf` |
 | Clients | The fields of DeepSeek's API, tool arguments as JSON Schema means them, Unsloth's chat template recognized | a model could not write a Metabase query | |
@@ -122,6 +123,16 @@ One line per change. The figures are tokens per second with `rhel8-b5379` after 
 | Packages | CPU-only builds for RHEL 8 (`avx2`, `avx512`, `avx512-bf16`) with the scripts | | |
 
 What each change does, how it was checked and what else was measured: [docs/deepseek/changes.md](docs/deepseek/changes.md). What each release changed, with the charts of the speed release by release: [docs/deepseek/releases.md](docs/deepseek/releases.md).
+
+## How far a request has got
+
+While the server reads a long prompt it sends nothing for minutes. `GET /progress` answers at once, with the same key as the other endpoints, and gives for each slot what is read, the rate, the time left and what is written; counts and times only, never any text. To watch it every 5 seconds:
+
+```
+watch -n 5 curl -s -H "Authorization: Bearer <API_KEY>" http://127.0.0.1:8080/progress
+```
+
+The counts move by one batch (2048 tokens) at a time. The fields are in [docs/deepseek/changes.md](docs/deepseek/changes.md).
 
 ## Not measured yet
 
