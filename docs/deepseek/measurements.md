@@ -176,6 +176,27 @@ From the log of the server in use, not from a run of `profil.sh`: 32 threads, th
 - **A checkpoint is the whole state**: 3.43 MiB more per 1000 tokens, the compressed rows of the conversation, over a part of 30 to 90 MiB. This is what `rhel8-b5412` takes out of a checkpoint.
 - **The file had no room**, the conversation was not kept when its owner went to another one, and it was read again from token 8192 on the way back.
 
+## A conversation of 529,651 tokens (`rhel8-b5419`)
+
+From the log of the server in use, after a restart with the conversations set aside on a RAM disk (`CACHE_DIR`): 32 threads, the DSpark draft, a context of 1,048,576 tokens, six requests of one conversation from 511,708 to 529,651 tokens. Single observations.
+
+| | |
+|---|---|
+| Conversations found in the folder at the start | 5, 96,345 MiB: 803,007, 511,708, 256,736, 96,233 and 156 tokens |
+| The conversation of 511,708 tokens taken back: state and checkpoints read | 1823 MiB and 32 checkpoints in 10.3 s; the entry is 28,978 MiB, its checkpoints whole ones written before `rhel8-b5412` |
+| Prompt read, tokens 511,708 to 523,984 | 196 tokens/s (12,276 tokens in 62.8 s) |
+| Prompt read, 1,725 tokens twice, after 524,000 and 526,000 tokens | 194 and 192 tokens/s |
+| Prompt read, 20 and 33 tokens | 0.80 s and 1.01 s |
+| Text, with the draft | 21.6, 21.1, 20.3, 20.5 and 22.3 tokens/s (82%, 79%, 75%, 70% and 80% of the draft tokens accepted) |
+| A checkpoint made while a prompt is read or a text written, 513,756 to 529,651 tokens | 64 to 93 MiB, made in 50 to 60 ms |
+| `prompt cache load took`, on each request after the first | 289 to 291 ms |
+| The checkpoint made at the end of each of the five answers | at the position after the last token the slot counts; dropped at the start of the next request |
+
+- **The small checkpoints of `rhel8-b5412` are made**: 64 to 93 MiB at 530,000 tokens, where a whole one is the whole state (1823 MiB at 511,708 tokens), and made in 50 to 60 ms, where a whole one took 0.28 to 0.39 s at 301,056 to 424,147 tokens with `rhel8-b5408`. Whether they give the same texts as whole ones is what `reprises.sh` checks.
+- **A prompt is read at 192 to 196 tokens/s** after 510,000 tokens, against 220 after 370,000 with `rhel8-b5408`.
+- **0.29 s of each request went to choosing where to read it from** (`prompt cache load took`), with these five conversations set aside: `rhel8-b5421` turns only their beginnings into text.
+- **The checkpoint at the end of an answer was never used**, and made room for itself by throwing out one that could be: `rhel8-b5421` no longer makes it.
+
 ## Where the time goes
 
 ```

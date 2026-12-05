@@ -1,4 +1,6 @@
 #pragma once
+
+#include <chrono>
 #include "server-task.h"
 
 #include <condition_variable>
@@ -124,6 +126,9 @@ struct server_response {
     // same as recv(), but have timeout in seconds
 // if timeout is reached, nullptr is returned
     server_task_result_ptr recv_with_timeout(const std::unordered_set<int>& id_tasks, int timeout);
+
+    // same as recv(), but gives up at the deadline, whatever results of other tasks come meanwhile: nullptr then
+    server_task_result_ptr recv_until(const std::unordered_set<int>& id_tasks, std::chrono::steady_clock::time_point deadline);
 
     // Register the function to update multitask
     void on_multitask_update(callback_multitask_t callback) {

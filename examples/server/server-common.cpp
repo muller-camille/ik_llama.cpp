@@ -1,7 +1,10 @@
 #include "server-common.h"
+#include "server-text-prefix.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <list>
+#include <mutex>
 
 using raw_buffer = std::vector<uint8_t>;
 
@@ -388,41 +391,15 @@ size_t find_n_tokens_from_string_with_ignore(const llama_context* ctx, const lla
 
 common_prefix find_common_text_token_prefix(const llama_context* ctx, const llama_tokens& a, const llama_tokens& b,
     size_t start, bool exact) {
+    // the same result as the comparison of the whole rests, from their beginnings (server-text-prefix.h)
+    const llama_model * model = llama_get_model(ctx);
+    text_prefix_ops ops;
+    ops.detokenize = [ctx](const text_prefix_tokens & t) { return common_detokenize(ctx, t, true); };
+    ops.piece      = [model](int32_t t) { return llama_token_to_piece(model, t, true); };
+    const auto p = text_prefix(ops, a, b, start, exact);
     common_prefix token_prefix;
-    if (a.size() <= start || b.size() <= start) {
-        return token_prefix;
-    }
-    std::set<char> ignore_set = { ' ', '\n' ,'\r' };
-
-    llama_tokens a_sub(a.begin() + start, a.end());
-    llama_tokens b_sub(b.begin() + start, b.end());
-
-    std::string a_str = common_detokenize(ctx, a_sub, true);
-    std::string b_str = common_detokenize(ctx, b_sub, true);
-    common_prefix string_prefix;
-
-    std::vector<size_t> a_list;
-    std::vector<size_t> b_list;
-
-    if (exact) {
-        // Piece concatenation keeps the leading space that common_detokenize() strips.
-        std::string a_exact;
-        std::string b_exact;
-        for (auto t : a_sub) a_exact += common_token_to_piece(ctx, t, true);
-        for (auto t : b_sub) b_exact += common_token_to_piece(ctx, t, true);
-        const size_t lcp = common_part(a_exact, b_exact);
-        string_prefix.first = lcp;
-        string_prefix.second = lcp;
-        find_n_tokens_from_string(ctx, a_sub, string_prefix.first, 0, a_list);
-        find_n_tokens_from_string(ctx, b_sub, string_prefix.second, 0, b_list);
-    }
-    else {
-        string_prefix = find_common_string_prefix(a_str, b_str, ignore_set);
-        token_prefix.first = find_n_tokens_from_string_with_ignore(ctx, a_sub, string_prefix.first, 0, ignore_set, a_list);
-        token_prefix.second = find_n_tokens_from_string_with_ignore(ctx, b_sub, string_prefix.second, 0, ignore_set, b_list);
-    }
-
-    token_prefix = find_largest_common_number(a_list, b_list);
+    token_prefix.first  = p.first;
+    token_prefix.second = p.second;
     return token_prefix;
 }
 
@@ -1508,87 +1485,187 @@ size_t server_tokens::get_common_prefix_exact(const server_tokens& b) const {
     return max_idx; // all tokens are equal
 }
 
+// get_tokens_exclude_think() turns all the tokens it is given into text, then goes over them once more. With long
+// conversations that is most of what choosing a slot and a saved prompt costs: on every request it was done three
+// times for the prompt of the request, three times for that of the slot, and once for each saved conversation,
+// which never changes while it is saved (0.3 s per request with five saved conversations of 100k to 800k tokens).
+// The results for the last lists asked are kept, with the lists they are for: a list is known again only when it is
+// the same, token for token and image for image, for the same model and the same reasoning marks.
+namespace {
+struct exclude_think_memo {
+    struct media_key {
+        size_t      idx      = 0;
+        std::string id;
+        size_t      n_tokens = 0;
+        llama_pos   n_pos    = 0;
+        bool operator==(const media_key & o) const {
+            return idx == o.idx && id == o.id && n_tokens == o.n_tokens && n_pos == o.n_pos;
+        }
+    };
+    struct entry {
+        const llama_model *    model = nullptr;
+        std::string            begin;
+        std::string            end;
+        llama_tokens           key;
+        std::vector<media_key> media;
+        server_tokens          value;
+        uint64_t               used = 0;
+        size_t cost() const { return key.size() + value.size(); }
+    };
+    static constexpr size_t min_tokens  = 2048;               // shorter lists cost little to do again
+    static constexpr size_t max_entries = 64;
+    static constexpr size_t max_tokens  = (size_t) 32 << 20;  // tokens kept, lists and results (128 MiB)
+
+    std::mutex       mutex;
+    std::list<entry> entries;
+    uint64_t         clock  = 0;
+    size_t           n_kept = 0;
+
+    static exclude_think_memo & get() {
+        static exclude_think_memo memo;
+        return memo;
+    }
+};
+}
+
 server_tokens server_tokens::get_tokens_exclude_think(const llama_context * ctx, const thinking_tokens & think_token) const {
     if (!think_token.exclude) {
         return clone();
     }
     GGML_ASSERT((think_token.begin != "" && think_token.end != "") && "think tokens cannot be empty");
-    std::string startStr = think_token.begin;
-    std::string endStr = think_token.end;
-    std::string str = detokenize(ctx, true, 0, n_tokens());
 
-    std::vector<std::pair<size_t, size_t>> results;
-    // Find all positions of start and end
-    std::vector<size_t> startPositions;
-    std::vector<size_t> endPositions;
-
-    size_t pos = 0;
-    // Find all start positions
-    while ((pos = str.find(startStr, pos)) != std::string::npos) {
-        startPositions.push_back(pos);
-        pos += startStr.length();
+    const llama_model * model = llama_get_model(ctx);
+    auto & memo = exclude_think_memo::get();
+    const bool use_memo = tokens.size() >= exclude_think_memo::min_tokens;
+    std::vector<exclude_think_memo::media_key> media;
+    if (use_memo) {
+        media.reserve(map_idx_to_media.size());
+        for (const auto & it : map_idx_to_media) {
+            exclude_think_memo::media_key m;
+            m.idx = it.first;
+            const char * id = mtmd_input_chunk_get_id(it.second.get());
+            m.id       = id ? id : "";
+            m.n_tokens = mtmd_input_chunk_get_n_tokens(it.second.get());
+            m.n_pos    = mtmd_input_chunk_get_n_pos(it.second.get());
+            media.push_back(std::move(m));
+        }
+        std::lock_guard<std::mutex> lock(memo.mutex);
+        for (auto & e : memo.entries) {
+            if (e.model == model && e.key.size() == tokens.size() && e.begin == think_token.begin && e.end == think_token.end &&
+                e.media == media && e.key == tokens) {
+                e.used = ++memo.clock;
+                return e.value.clone();
+            }
+        }
     }
 
-    pos = 0;
-    // Find all end positions
-    while ((pos = str.find(endStr, pos)) != std::string::npos) {
-        endPositions.push_back(pos + endStr.length());
-        pos += endStr.length();
-    }
+    const auto compute = [&]() -> server_tokens {
+        std::string startStr = think_token.begin;
+        std::string endStr = think_token.end;
+        std::string str = detokenize(ctx, true, 0, n_tokens());
 
-    // For each start position, pair with all end positions that come after it
-    for (size_t i = 0; i < startPositions.size(); i++) {
-        for (size_t j = 0; j < endPositions.size(); j++) {
-            if (results.size()) {
-                // start must be after last end
-                if (startPositions[i] > results[results.size() - 1].second && endPositions[j] > startPositions[i]) {
-                    results.push_back({ startPositions[i], endPositions[j] });
-                    break;
+        std::vector<std::pair<size_t, size_t>> results;
+        // Find all positions of start and end
+        std::vector<size_t> startPositions;
+        std::vector<size_t> endPositions;
+
+        size_t pos = 0;
+        // Find all start positions
+        while ((pos = str.find(startStr, pos)) != std::string::npos) {
+            startPositions.push_back(pos);
+            pos += startStr.length();
+        }
+
+        pos = 0;
+        // Find all end positions
+        while ((pos = str.find(endStr, pos)) != std::string::npos) {
+            endPositions.push_back(pos + endStr.length());
+            pos += endStr.length();
+        }
+
+        // For each start position, pair with all end positions that come after it
+        for (size_t i = 0; i < startPositions.size(); i++) {
+            for (size_t j = 0; j < endPositions.size(); j++) {
+                if (results.size()) {
+                    // start must be after last end
+                    if (startPositions[i] > results[results.size() - 1].second && endPositions[j] > startPositions[i]) {
+                        results.push_back({ startPositions[i], endPositions[j] });
+                        break;
+                    }
+                } else {
+                    if (endPositions[j] > startPositions[i]) {
+                        results.push_back({ startPositions[i], endPositions[j] });
+                        break;
+                    }
                 }
+
+            }
+        }
+        if (!results.size()) {
+            return clone();
+        }
+
+        server_tokens res;
+        res.has_mtmd = has_mtmd;
+        // Exclude tokens
+        pos = 0;
+        size_t n = 0;
+        size_t string_len = 0;
+        for (n = 0; n < tokens.size(); ++n) {
+            if (tokens[n] != LLAMA_TOKEN_NULL) {
+                str = llama_token_to_piece(model, tokens[n], true);
+                string_len = string_len + str.size();
+            }
+            if (string_len <= results[pos].first) {
+                res.tokens.push_back(tokens[n]);
+                auto it = map_idx_to_media.find(n);
+                if (it!= map_idx_to_media.end()) {
+                    const mtmd::input_chunk_ptr & chunk = it->second;
+                    res.map_idx_to_media[res.n_tokens()-1] = mtmd::input_chunk_ptr(mtmd_input_chunk_copy(chunk.get()));
+                }
+            } else if (string_len <= results[pos].second) {
+                continue;
             } else {
-                if (endPositions[j] > startPositions[i]) {
-                    results.push_back({ startPositions[i], endPositions[j] });
-                    break;
+                res.tokens.push_back(tokens[n]);
+                auto it = map_idx_to_media.find(n);
+                if (it != map_idx_to_media.end()) {
+                    const mtmd::input_chunk_ptr & chunk = it->second;
+                    res.map_idx_to_media[res.n_tokens() - 1] = mtmd::input_chunk_ptr(mtmd_input_chunk_copy(chunk.get()));
+                }
+                if (pos + 1 < results.size()) {
+                    pos++;
                 }
             }
-
         }
-    }
-    if (!results.size()) {
-        return clone();
-    }
+        return res;
+    };
 
-    server_tokens res;
-    res.has_mtmd = has_mtmd;
-    // Exclude tokens
-    pos = 0;
-    size_t n = 0;
-    size_t string_len = 0;
-    auto model = llama_get_model(ctx);
-    for (n = 0; n < tokens.size(); ++n) {
-        if (tokens[n] != LLAMA_TOKEN_NULL) {
-            str = llama_token_to_piece(model, tokens[n], true);
-            string_len = string_len + str.size();
-        }
-        if (string_len <= results[pos].first) {
-            res.tokens.push_back(tokens[n]);
-            auto it = map_idx_to_media.find(n);
-            if (it!= map_idx_to_media.end()) {
-                const mtmd::input_chunk_ptr & chunk = it->second;
-                res.map_idx_to_media[res.n_tokens()-1] = mtmd::input_chunk_ptr(mtmd_input_chunk_copy(chunk.get()));
+    server_tokens res = compute();
+    if (use_memo) {
+        exclude_think_memo::entry e;
+        e.model = model;
+        e.begin = think_token.begin;
+        e.end   = think_token.end;
+        e.key   = tokens;
+        e.media = std::move(media);
+        e.value = res.clone();
+        const size_t cost = e.cost();
+        if (cost <= exclude_think_memo::max_tokens) {
+            std::lock_guard<std::mutex> lock(memo.mutex);
+            while (!memo.entries.empty() &&
+                   (memo.entries.size() >= exclude_think_memo::max_entries || memo.n_kept + cost > exclude_think_memo::max_tokens)) {
+                auto lru = memo.entries.begin();
+                for (auto it = memo.entries.begin(); it != memo.entries.end(); ++it) {
+                    if (it->used < lru->used) {
+                        lru = it;
+                    }
+                }
+                memo.n_kept -= lru->cost();
+                memo.entries.erase(lru);
             }
-        } else if (string_len <= results[pos].second) {
-            continue;
-        } else {
-            res.tokens.push_back(tokens[n]);
-            auto it = map_idx_to_media.find(n);
-            if (it != map_idx_to_media.end()) {
-                const mtmd::input_chunk_ptr & chunk = it->second;
-                res.map_idx_to_media[res.n_tokens() - 1] = mtmd::input_chunk_ptr(mtmd_input_chunk_copy(chunk.get()));
-            }
-            if (pos + 1 < results.size()) {
-                pos++;
-            }
+            e.used = ++memo.clock;
+            memo.n_kept += cost;
+            memo.entries.push_back(std::move(e));
         }
     }
     return res;

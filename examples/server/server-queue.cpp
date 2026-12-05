@@ -250,6 +250,27 @@ server_task_result_ptr server_response::recv_with_timeout(const std::unordered_s
 
     // should never reach here
 }
+server_task_result_ptr server_response::recv_until(const std::unordered_set<int>& id_tasks, std::chrono::steady_clock::time_point deadline) {
+    std::unique_lock<std::mutex> lock(mutex_results);
+    while (true) {
+        for (int i = 0; i < (int)queue_results.size(); i++) {
+            if (id_tasks.find(queue_results[i]->id) != id_tasks.end()) {
+                server_task_result_ptr res = std::move(queue_results[i]);
+                queue_results.erase(queue_results.begin() + i);
+                return res;
+            }
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return nullptr;
+        }
+        condition_results.wait_until(lock, deadline);
+        if (!running) {
+            SRV_DBG("%s : queue result stop\n", __func__);
+            std::terminate(); // we cannot return here since the caller is HTTP code
+        }
+    }
+}
+
 void server_response::remove_waiting_task_ids(const std::unordered_set<int>& id_tasks) {
     std::unique_lock<std::mutex> lock(mutex_results);
 

@@ -4946,7 +4946,17 @@ bool server_context::accept_special_token(const server_slot& slot, const  llama_
 void server_context::release_slot_after_final_response(server_slot & slot) {
     slot.print_timings();
     if (params_base.do_checkpoint) {
-        create_checkpoint(slot);
+        // When the last token of the answer was one of the draft's, the model holds its row while the tokens of the
+        // slot do not count it. A checkpoint made now holds that position, past the tokens: the next request goes on
+        // from those tokens at most, and apply_checkpoint() drops every checkpoint at or past where it goes on. Such
+        // a checkpoint is never used, so it is not made, and no checkpoint is thrown out to make room for it.
+        const llama_pos pos_max  = llama_kv_cache_seq_pos_max(slot.ctx, slot.id);
+        const llama_pos pos_next = (llama_pos) system_tokens.size() + slot.cache_tokens.pos_next();
+        if (pos_max >= pos_next) {
+            SLT_INF(slot, "no context checkpoint at the end of the answer: the model holds position %d, the tokens of the slot end before it, so no request could use it\n", (int) pos_max);
+        } else {
+            create_checkpoint(slot);
+        }
     }
     slot.release();
     slot.released = true;
