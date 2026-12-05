@@ -77,6 +77,31 @@ using json = nlohmann::ordered_json;
 namespace fs = std::filesystem;
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// While a streamed request waits for its first token (its prompt being read, or other requests before it), the
+// server says nothing, and a client that gives up after some minutes without data cancels it. After this many
+// milliseconds without a first result the answer starts anyway, and a line that clients ignore is sent at that
+// interval until the first token: an SSE comment, or for /v1/messages the "ping" event of that API. Errors that come
+// later than that go out as an event of the stream, as errors during the answer do, the status being sent already.
+// LLAMA_SSE_KEEPALIVE=<seconds> sets the interval, 0 turns it off (the answer starts with the first token, as before).
+static int64_t sse_keepalive_ms() {
+    static const int64_t ms = [] {
+        const char * v = getenv("LLAMA_SSE_KEEPALIVE");
+        if (v == nullptr || *v == '\0') {
+            return (int64_t) 10000;
+        }
+        const double s = atof(v);
+        return s > 0 ? (int64_t) (s * 1000) : (int64_t) 0;
+    }();
+    return ms;
+}
+
+static bool sse_keepalive(httplib::DataSink & sink, oaicompat_type oaicompat) {
+    static const std::string comment = ": keep-alive\n\n";
+    static const std::string ping    = "event: ping\ndata: {\"type\": \"ping\"}\n\n";
+    const std::string & line = oaicompat == OAICOMPAT_TYPE_ANTHROPIC ? ping : comment;
+    return sink.is_writable() && sink.write(line.data(), line.size());
+}
+
 bool server_verbose = false;
 bool server_log_json = true;
 
@@ -387,6 +412,35 @@ struct server_response_reader {
         }
 
         // should not reach here
+    }
+
+    // as next(), but waits timeout_ms at most: nullptr with timed_out set when no result came by then. should_stop()
+    // is asked about once a second, as by next().
+    server_task_result_ptr next_within(const std::function<bool()>& should_stop, int64_t timeout_ms, bool & timed_out) {
+        timed_out = false;
+        const auto t_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (true) {
+            const auto t_poll = std::min(t_end, std::chrono::steady_clock::now() + std::chrono::seconds(HTTP_POLLING_SECONDS));
+            server_task_result_ptr result = ctx_server.queue_results.recv_until(id_tasks, t_poll);
+            if (result == nullptr) {
+                if (should_stop()) {
+                    return nullptr;
+                }
+                if (std::chrono::steady_clock::now() >= t_end) {
+                    timed_out = true;
+                    return nullptr;
+                }
+                continue;
+            }
+            if (result->is_error()) {
+                stop(); // cancel remaining tasks
+                return result;
+            }
+            if (result->is_stop()) {
+                received_count++;
+            }
+            return result;
+        }
     }
 
     struct batch_response {
@@ -1316,8 +1370,20 @@ int main(int argc, char ** argv) {
                 // in streaming mode, the first error must be treated as non-stream response
                 // this is to match the OAI API behavior
                 // ref: https://github.com/ggml-org/llama.cpp/pull/16486#discussion_r2419657309
-                server_task_result_ptr first_result = rd->next(is_connection_closed);
-                if (first_result == nullptr) {
+                // ... when it comes before sse_keepalive_ms(): after that the answer starts, so that the client
+                // hears from the server while it waits (see sse_keepalive_ms())
+                const int64_t keepalive_ms = sse_keepalive_ms();
+                bool waiting = false; // the answer starts before the first result
+                server_task_result_ptr first_result;
+                if (keepalive_ms > 0) {
+                    first_result = rd->next_within(is_connection_closed, keepalive_ms, waiting);
+                } else {
+                    first_result = rd->next(is_connection_closed);
+                }
+                if (waiting) {
+                    // the first result is waited for in the stream
+                }
+                else if (first_result == nullptr) {
                     if (rd->any_task_on_slot()) llama_decode_stop(); // cancel-cascade fix: stop only if OUR task is the active decode
                     return; // connection is closed
                 }
@@ -1332,8 +1398,41 @@ int main(int argc, char ** argv) {
                     );
                 }
                 // next responses are streamed
-                json first_result_json = first_result->to_json();
-                const auto chunked_content_provider = [first_result_json, rd, oaicompat](size_t, httplib::DataSink& sink) mutable -> bool {
+                json first_result_json = waiting ? json() : first_result->to_json();
+                bool keepalive_sent = false;
+                const auto chunked_content_provider = [first_result_json, rd, oaicompat, waiting, keepalive_ms, keepalive_sent](size_t, httplib::DataSink& sink) mutable -> bool {
+                    if (waiting) {
+                        // no result yet: a keep-alive line now, then one each keepalive_ms until the first result
+                        if (!keepalive_sent) {
+                            keepalive_sent = true;
+                            if (!sse_keepalive(sink, oaicompat)) {
+                                if (rd->any_task_on_slot()) llama_decode_stop();
+                                sink.done();
+                                return false; // the client went away, go to on_complete()
+                            }
+                        }
+                        bool timed_out = false;
+                        server_task_result_ptr r = rd->next_within([&sink] { return !sink.is_writable(); }, keepalive_ms, timed_out);
+                        if (r == nullptr) {
+                            if (timed_out && sse_keepalive(sink, oaicompat)) {
+                                return true; // still waiting
+                            }
+                            if (rd->any_task_on_slot()) llama_decode_stop(); // cancel-cascade fix, as above
+                            sink.done();
+                            return false; // the client went away, go to on_complete()
+                        }
+                        if (r->is_error()) {
+                            server_sent_event(sink, json{ { "error", r->to_json() } });
+                            sink.done();
+                            return false; // go to on_complete()
+                        }
+                        GGML_ASSERT(
+                            dynamic_cast<server_task_result_cmpl_partial*>(r.get()) != nullptr
+                            || dynamic_cast<server_task_result_cmpl_final*>(r.get()) != nullptr
+                        );
+                        first_result_json = r->to_json();
+                        waiting = false;
+                    }
                     const auto sse = [oaicompat, &sink](const json& res) {
                         if (oaicompat == OAICOMPAT_TYPE_ANTHROPIC) {
                             return server_sent_anthropic_event(sink, res);

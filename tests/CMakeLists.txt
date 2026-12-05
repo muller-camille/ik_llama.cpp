@@ -171,6 +171,11 @@ llama_test(test-prompt-store)
 llama_build(test-server-progress.cpp)
 llama_test(test-server-progress)
 
+# the comparison of two token lists as text, which the server makes to choose a slot and a saved prompt: read from
+# the beginnings of the lists, it gives what it gives from the whole lists. No model needed
+llama_build(test-text-prefix.cpp)
+llama_test(test-text-prefix)
+
 # the mark of the tokens of a sequence, which a checkpoint without its compressed rows is checked against
 # (LLAMA_STATE_SEQ_FLAGS_PREFIX_IN_PLACE): no model needed
 llama_build(test-prefix-mark.cpp)
