@@ -229,6 +229,22 @@ From the log of the server in use: 32 threads, the DSpark draft, a context of 1,
 
 - **Small checkpoints give the same texts as whole ones**, after going back to them five times, with three conversations taken back from a file.
 
+## Whole checkpoints made small (`rhel8-b5423`)
+
+`reprises.sh` with `rhel8-b5423`, on the 2-socket server next to the server in use, the same text and requests as above, in three passes. In the third, a server with `LLAMA_CKPT_FULL=1` makes requests 1 to 3 and is stopped, with the first conversation in a file with whole checkpoints; a server without it makes requests 4 to 7 on the same cache.
+
+| | Small | Whole | Whole, then made small |
+|---|---|---|---|
+| Texts of the seven requests | the same in the three passes, all seven | | |
+| Restores of a checkpoint | 5, none refused | 5, none refused | 1 before the stop, 4 after, none refused |
+| Whole checkpoints made small when the conversation came back from the file | | | 6 of 6: 448.636 MiB instead of 583.646 MiB, in 358.93 ms |
+| Largest checkpoint | 85.130 MiB | 113.130 MiB | 113.130 MiB before the stop, 85.130 MiB after |
+| Largest file of the cache | 539.895 MiB | 674.904 MiB | 674.904 MiB before the stop, 539.895 MiB written at the end |
+
+- **Whole checkpoints made small give the same texts**, after four restores, none refused: the conversation is then written at the size it has with small checkpoints from the start, 539.895 MiB.
+- **At 12,000 tokens a whole checkpoint is only 30% larger** (97 MiB on average against 75): what it carries more is the compressed rows, 22.5 MiB on average here, which grow by 3.4 MiB per 1000 tokens. In the conversations of the cache, 96,233 to 803,007 tokens long, they are most of a whole checkpoint.
+- **Making them small took 0.36 s for 584 MiB.** For the conversations of the cache (8,914 to 42,270 MiB of checkpoints each) the time is in the log line `whole checkpoints made small`; it is not measured yet.
+
 ## Where the time goes
 
 ```
