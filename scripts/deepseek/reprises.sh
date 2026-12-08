@@ -5,9 +5,10 @@
 #
 #   ./reprises.sh
 #
-# Le script lance deux fois son propre serveur, sur 127.0.0.1 et sur un autre port que le serveur habituel,
-# avec le même modèle : une fois tel quel (petits points de reprise), une fois avec LLAMA_CKPT_FULL=1 (points
-# de reprise entiers, comme avant). Il lui fait à chaque fois la même suite de requêtes, à température 0 :
+# Le script lance son propre serveur, sur 127.0.0.1 et sur un autre port que le serveur habituel, avec le
+# même modèle, en trois passes : une fois tel quel (petits points de reprise), une fois avec LLAMA_CKPT_FULL=1
+# (points de reprise entiers, comme avant), et une fois les deux à la suite (voir plus bas). Il lui fait à
+# chaque fois la même suite de requêtes, à température 0 :
 #   1. un texte long puis une question, avec une réponse plus longue que les autres ;
 #   2. le même texte et une autre question : le serveur revient à un point de reprise (avec ce modèle il
 #      n'a pas d'autre moyen de revenir en arrière dans une conversation) ;
@@ -16,12 +17,17 @@
 #   5. les trois quarts du texte et une question : retour à un point de reprise venu du fichier ;
 #   6. le quart du texte et une question : retour à un point de reprise plus ancien ;
 #   7. la requête 2 de nouveau : le texte est relu depuis le quart.
-# Les textes produits doivent être les mêmes dans les deux cas, requête par requête : le script compare leurs
+# Dans la troisième passe, un serveur avec LLAMA_CKPT_FULL=1 fait les requêtes 1 à 3 et s'arrête : la
+# première conversation est dans un fichier avec des points de reprise entiers, comme celles écrites avant
+# rhel8-b5412. Un serveur tel quel fait ensuite les requêtes 4 à 7 sur le même cache : à la requête 4 il
+# reprend la conversation du fichier et rend ses points de reprise petits, et les requêtes 5 et 6 reviennent
+# à ces points de reprise rendus petits.
+# Les textes produits doivent être les mêmes dans les trois cas, requête par requête : le script compare leurs
 # empreintes et le dit. Il donne aussi la taille des points de reprise et du fichier dans chaque cas, et
 # combien de retours à un point de reprise ont eu lieu (s'il n'y en a eu aucun, l'essai ne prouve rien).
 #
 # Le serveur habituel peut rester en marche : l'essai se fait à côté, et les deux sont plus lents pendant
-# ce temps (dix minutes environ). Le résultat est écrit dans reprises-resultat.txt, dans le dossier
+# ce temps (un quart d'heure environ). Le résultat est écrit dans reprises-resultat.txt, dans le dossier
 # où vous lancez le script : c'est ce fichier qu'il faut envoyer. Il ne contient ni nom de machine ni nom
 # d'utilisateur.
 #
@@ -149,6 +155,13 @@ demander() {
     TEXTE=$(echo "$rep" | grep -o '"content":"\(\\.\|[^"\\]\)*"' | head -1 | cut -c12- | sed 's/"$//' || true)
 }
 
+# les sept requêtes : tokens de texte, sujet (-1 : l'autre conversation), tokens à produire, ce qui en est dit
+REQ_CONTEXTE=("$CONTEXTE" "$CONTEXTE" 0 "$CONTEXTE" "$((CONTEXTE*3/4))" "$((CONTEXTE/4))" "$CONTEXTE")
+REQ_SUJET=(0 1 -1 2 0 1 1)
+REQ_N=("$N_LONG" "$N_PREDICT" 16 "$N_PREDICT" "$N_PREDICT" "$N_PREDICT" "$N_PREDICT")
+REQ_DIT=(" : le texte long et une réponse de $N_LONG tokens (la plus longue des sept)" "" " : une autre conversation"
+         " : la première revient du fichier" "" "" " : le texte est relu")
+
 # empreinte : celle du dernier texte, ou « pas de réponse »
 empreinte() {
     if [ -n "$TEXTE" ]; then
@@ -158,27 +171,33 @@ empreinte() {
     fi
 }
 
-# passe <nom> [VARIABLE=valeur] : lance le serveur, fait les sept requêtes, met les empreintes dans EMPREINTES
-# et ce que le journal dit dans RETOURS, REFUS, TAILLE_POINT, TAILLE_FICHIER
+# passe <nom> [VARIABLE=valeur] [première dernière] : lance le serveur, fait les requêtes (les sept, ou de la
+# première à la dernière), ajoute leurs empreintes à EMPREINTES et met ce que le journal dit dans RETOURS,
+# REFUS, TAILLE_POINT, TAILLE_FICHIER, RENDUS. Une passe qui commence à la requête 1 part d'un cache vide ;
+# une autre garde le cache que la passe d'avant a laissé.
 EMPREINTES=()
 RETOURS=0
 REFUS=0
 TAILLE_POINT=-
 TAILLE_FICHIER=-
+RENDUS=
 N_PASSE=0
 passe() {
-    local nom=$1 var=${2:-} pret=0 i
+    local nom=$1 var=${2:-} de=${3:-1} a=${4:-7} pret=0 i quoi=
     N_PASSE=$((N_PASSE + 1))
     local args=(-m "$MODEL" -t "$T" -c "$CTX_ESSAI" -cram 8000 -cram-dir "$DOSSIER" --jinja --swa-compress
                 --api-key "$API_KEY" --host 127.0.0.1 --port "$PORT" -b "$((UBATCH > 2048 ? UBATCH : 2048))" -ub "$UBATCH")
     [ -z "$MIRROR" ] || args+=(--numa-mirror "$MIRROR")
-    EMPREINTES=()
+    [ "$de" -eq 1 ] && [ "$a" -eq 7 ] || quoi=", requêtes $de à $a"
     dire ""
-    dire "=== $nom${var:+ ($var)}"
-    # un cache vide à chaque passe
-    mkdir -p "$DOSSIER"
-    chmod 700 "$DOSSIER"
-    rm -f "$DOSSIER"/p-*.ikpc "$DOSSIER"/p-*.ikpc.tmp
+    dire "=== $nom${var:+ ($var)}$quoi"
+    if [ "$de" -eq 1 ]; then
+        EMPREINTES=()
+        # un cache vide au début de chaque passe
+        mkdir -p "$DOSSIER"
+        chmod 700 "$DOSSIER"
+        rm -f "$DOSSIER"/p-*.ikpc "$DOSSIER"/p-*.ikpc.tmp
+    fi
     ( cd "$IK_DIR" && exec env $var numactl --interleave=all ./llama-server "${args[@]}" > "$LOG" 2>&1 ) &
     PID=$!
     echo "   serveur lancé (PID $PID), chargement..."
@@ -202,21 +221,15 @@ passe() {
         return 1
     fi
 
-    echo "   requête 1 sur 7 : le texte long et une réponse de $N_LONG tokens (la plus longue des sept)..."
-    demander "$CONTEXTE" 0 "$N_LONG";              EMPREINTES+=("$(empreinte)")
-    echo "   requête 2 sur 7..."
-    demander "$CONTEXTE" 1 "$N_PREDICT";           EMPREINTES+=("$(empreinte)")
-    dire "requête 2, début du texte : $(echo "$TEXTE" | cut -c1-110)"
-    echo "   requête 3 sur 7 : une autre conversation..."
-    demander 0 -1 16;                              EMPREINTES+=("$(empreinte)")
-    echo "   requête 4 sur 7 : la première revient du fichier..."
-    demander "$CONTEXTE" 2 "$N_PREDICT";           EMPREINTES+=("$(empreinte)")
-    echo "   requête 5 sur 7..."
-    demander "$((CONTEXTE*3/4))" 0 "$N_PREDICT";   EMPREINTES+=("$(empreinte)")
-    echo "   requête 6 sur 7..."
-    demander "$((CONTEXTE/4))" 1 "$N_PREDICT";     EMPREINTES+=("$(empreinte)")
-    echo "   requête 7 sur 7 : le texte est relu..."
-    demander "$CONTEXTE" 1 "$N_PREDICT";           EMPREINTES+=("$(empreinte)")
+    i=$de
+    while [ "$i" -le "$a" ]; do
+        echo "   requête $i sur 7${REQ_DIT[$((i - 1))]}..."
+        demander "${REQ_CONTEXTE[$((i - 1))]}" "${REQ_SUJET[$((i - 1))]}" "${REQ_N[$((i - 1))]}"
+        EMPREINTES+=("$(empreinte)")
+        [ "$i" -ne 2 ] || dire "requête 2, début du texte : $(echo "$TEXTE" | cut -c1-110)"
+        i=$((i + 1))
+    done
+    # arrêté, le serveur écrit dans le cache la conversation qu'il a en cours
     arreter
 
     RETOURS=$(grep -c "restored context checkpoint" "$LOG" || true)
@@ -226,6 +239,9 @@ passe() {
     dire "retours à un point de reprise : $RETOURS ; refusés ou échoués : $REFUS"
     dire "plus gros point de reprise : ${TAILLE_POINT:--} Mio ; plus gros fichier du cache : ${TAILLE_FICHIER:--} Mio"
     dire "$(grep -c "read .* checkpoints from the file" "$LOG" || true) conversation(s) reprise(s) d'un fichier"
+    # « 32 whole checkpoints made small: 1500.000 MiB instead of 9000.000 MiB, in 3000.00 ms (0 stay whole) »
+    RENDUS=$(grep -o "[0-9]* whole checkpoints made small: .*" "$LOG" | head -1 || true)
+    [ -z "$RENDUS" ] || dire "points de reprise entiers rendus petits à la reprise du fichier : $RENDUS"
     if [ "$REFUS" -gt 0 ]; then
         GARDER=1
         cp "$LOG" "$LOG.$N_PASSE" 2>/dev/null || true
@@ -253,29 +269,47 @@ PETITS_FICHIER=${TAILLE_FICHIER:--}
 
 passe "points de reprise entiers" LLAMA_CKPT_FULL=1 || { dire "L'essai n'a pas pu se faire."; exit 1; }
 ENTIERS=("${EMPREINTES[@]}")
+ENTIERS_RETOURS=$RETOURS
+ENTIERS_POINT=${TAILLE_POINT:--}
+ENTIERS_FICHIER=${TAILLE_FICHIER:--}
+
+passe "points de reprise entiers, puis rendus petits" LLAMA_CKPT_FULL=1 1 3 || { dire "L'essai n'a pas pu se faire."; exit 1; }
+passe "points de reprise entiers, puis rendus petits" "" 4 7 || { dire "L'essai n'a pas pu se faire."; exit 1; }
+RENDUS_EMPREINTES=("${EMPREINTES[@]}")
+RENDUS_RETOURS=$RETOURS
+RENDUS_REFUS=$REFUS
+RENDUS_FICHIER=${TAILLE_FICHIER:--}
+N_RENDUS=$(echo "$RENDUS" | grep -o "^[0-9]*" || true)
 
 dire ""
 dire "=== résultat"
-dire "requête   petits         entiers"
+dire "requête   petits         entiers        rendus petits"
 DIFFERENTS=0
 MANQUANTS=0
+RENDUS_DIFFERENTS=0
 for i in 0 1 2 3 4 5 6; do
     a=${PETITS[$i]:-pas-de-reponse}
     b=${ENTIERS[$i]:-pas-de-reponse}
-    if [ "$a" = pas-de-reponse ] || [ "$b" = pas-de-reponse ]; then
+    c=${RENDUS_EMPREINTES[$i]:-pas-de-reponse}
+    marque=""
+    if [ "$a" = pas-de-reponse ] || [ "$b" = pas-de-reponse ] || [ "$c" = pas-de-reponse ]; then
         MANQUANTS=$((MANQUANTS + 1))
         marque="  <- pas de réponse"
-    elif [ "$a" != "$b" ]; then
-        DIFFERENTS=$((DIFFERENTS + 1))
-        marque="  <- différents"
     else
-        marque=""
+        if [ "$a" != "$b" ]; then
+            DIFFERENTS=$((DIFFERENTS + 1))
+            marque="  <- différents"
+        fi
+        if [ "$c" != "$b" ]; then
+            RENDUS_DIFFERENTS=$((RENDUS_DIFFERENTS + 1))
+            marque="  <- différents"
+        fi
     fi
-    dire "$(printf '%7d   %-13s  %-13s%s' "$((i + 1))" "$a" "$b" "$marque")"
+    dire "$(printf '%7d   %-13s  %-13s  %-13s%s' "$((i + 1))" "$a" "$b" "$c" "$marque")"
 done
 dire ""
-dire "taille du plus gros point de reprise : $PETITS_POINT Mio (petits), ${TAILLE_POINT:--} Mio (entiers)"
-dire "taille du plus gros fichier du cache : $PETITS_FICHIER Mio (petits), ${TAILLE_FICHIER:--} Mio (entiers)"
+dire "taille du plus gros point de reprise : $PETITS_POINT Mio (petits), $ENTIERS_POINT Mio (entiers)"
+dire "taille du plus gros fichier du cache : $PETITS_FICHIER Mio (petits), $ENTIERS_FICHIER Mio (entiers), $RENDUS_FICHIER Mio (rendus petits, à l'arrêt du serveur)"
 if [ "${PETITS[1]:-x}" != "${PETITS[6]:-y}" ]; then
     dire "note : les requêtes 2 et 7 (la même question, après un retour puis après une relecture) n'ont pas donné le même texte avec les petits points de reprise."
     if [ "${ENTIERS[1]:-x}" != "${ENTIERS[6]:-y}" ]; then
@@ -287,7 +321,7 @@ fi
 dire ""
 if [ "$MANQUANTS" -gt 0 ]; then
     dire "CONCLUSION : $MANQUANTS requête(s) sans réponse, l'essai est à refaire."
-elif [ "$PETITS_RETOURS" -eq 0 ] || [ "$RETOURS" -eq 0 ]; then
+elif [ "$PETITS_RETOURS" -eq 0 ] || [ "$ENTIERS_RETOURS" -eq 0 ]; then
     dire "CONCLUSION : aucun retour à un point de reprise n'a eu lieu, l'essai ne prouve rien."
 elif [ "$DIFFERENTS" -eq 0 ] && [ "$PETITS_REFUS" -eq 0 ]; then
     dire "CONCLUSION : les mêmes textes dans les deux cas, après $PETITS_RETOURS retours à un petit point de reprise."
@@ -295,6 +329,19 @@ elif [ "$DIFFERENTS" -eq 0 ]; then
     dire "CONCLUSION : les mêmes textes dans les deux cas, mais $PETITS_REFUS petit(s) point(s) de reprise refusé(s) : à regarder."
 else
     dire "CONCLUSION : $DIFFERENTS texte(s) différent(s) entre les deux cas. Les petits points de reprise ne sont pas à utiliser : LLAMA_CKPT_FULL=1 dans ~/.deepseek.conf les coupe."
+fi
+if [ "$MANQUANTS" -gt 0 ]; then
+    :
+elif [ -z "$N_RENDUS" ] || [ "$N_RENDUS" -eq 0 ]; then
+    dire "RENDUS PETITS : aucun point de reprise entier n'a été rendu petit à la reprise du fichier ; ce llama-server ne le fait pas (avant rhel8-b5423), ou aucun ne convenait."
+elif [ "$RENDUS_RETOURS" -eq 0 ]; then
+    dire "RENDUS PETITS : $N_RENDUS points de reprise rendus petits, mais aucun retour à un point de reprise ensuite : l'essai ne prouve rien."
+elif [ "$RENDUS_DIFFERENTS" -eq 0 ] && [ "$RENDUS_REFUS" -eq 0 ]; then
+    dire "RENDUS PETITS : les mêmes textes qu'avec les points entiers, avec $N_RENDUS points de reprise entiers rendus petits à la reprise du fichier et $RENDUS_RETOURS retours ensuite."
+elif [ "$RENDUS_DIFFERENTS" -eq 0 ]; then
+    dire "RENDUS PETITS : les mêmes textes qu'avec les points entiers, mais $RENDUS_REFUS refus après la reprise du fichier : à regarder."
+else
+    dire "RENDUS PETITS : $RENDUS_DIFFERENTS texte(s) différent(s) de ceux des points entiers : à signaler. LLAMA_CKPT_FULL=1 dans ~/.deepseek.conf coupe les petits points de reprise et le fait de les rendre petits."
 fi
 echo ""
 echo "Résultat dans $OUT"
