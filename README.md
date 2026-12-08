@@ -29,9 +29,9 @@ What it takes: a machine with two sockets and about 780 GiB of free memory for t
 1. Take the package of the [latest release](https://github.com/muller-camille/ik_llama.cpp/releases/latest). Nothing has to be installed:
 
    ```
-   curl -L -O https://github.com/muller-camille/ik_llama.cpp/releases/download/rhel8-b5419/ik_llama-rhel8-b5419-bin-rhel8-x64.tar.gz
-   tar xzf ik_llama-rhel8-b5419-bin-rhel8-x64.tar.gz
-   cd ik_llama-rhel8-b5419
+   curl -L -O https://github.com/muller-camille/ik_llama.cpp/releases/download/rhel8-b5423/ik_llama-rhel8-b5423-bin-rhel8-x64.tar.gz
+   tar xzf ik_llama-rhel8-b5423-bin-rhel8-x64.tar.gz
+   cd ik_llama-rhel8-b5423
    ```
 
 2. Repack the model files once, and the drafter. The repacked files are the ones the server maps from the RAM disks:
@@ -112,7 +112,7 @@ One line per change. The figures are tokens per second with `rhel8-b5379` after 
 | Prompt | The indexer of DeepSeek-V4 in AVX-512 | 347 read | `GGML_INDEXER_512=0` |
 | Prompt | The attention of a batch through Intel AMX, on request | 359 read, 452 with it (`rhel8-b5390`) | `GGML_AMX_ATTN=1` turns it on |
 | Server | The conversations it sets aside are files on a RAM disk: still there after a restart or a crash, and after a change of the context size | read again from the first token | `--cache-ram-dir DIR`, `CACHE_DIR` |
-| Server | A checkpoint of a conversation no longer copies the rows of everything before it (`rhel8-b5412`) | at 424,147 tokens: 1543 MiB each, 32 of them, a file of 25 GB | `LLAMA_CKPT_FULL=1` |
+| Server | A checkpoint of a conversation no longer copies the rows of everything before it (`rhel8-b5412`); the whole ones of older files are made small when their conversation is read back (`rhel8-b5423`) | at 424,147 tokens: 1543 MiB each, 32 of them, a file of 25 GB | `LLAMA_CKPT_FULL=1` |
 | Server | `GET /progress` says how far a request has got: tokens of the prompt read, rate, time left, tokens written (`rhel8-b5417`) | a long prompt is read for minutes with nothing sent | |
 | Server | A streaming request gets a line every 10 s while its prompt is read, until the first token (`rhel8-b5421`) | nothing, not even the headers, for minutes | `LLAMA_SSE_KEEPALIVE=0` |
 | Server | The prompt is compared with the conversations set aside on their beginnings only (`rhel8-b5421`) | 290 ms per request with five set aside, up to 803,007 tokens | |
@@ -139,7 +139,7 @@ The counts move by one batch (2048 tokens) at a time. The fields are in [docs/de
 ## Not measured yet
 
 - What the attention through Intel AMX (`GGML_AMX_ATTN=1`) does to the answers. Its speed is measured: a prompt is read 26% faster. It rounds queries, cache rows and attention weights to 8 significant bits, 0.26% from the exact result on random numbers, and the text generated after the same prompt is another one. Whether the answers are as good has not been compared, which is why it is not the default.
-- The small checkpoints (`rhel8-b5412`): read through and reviewed, not run with the model. `./reprises.sh` on the server makes the same seven requests with small and with whole checkpoints and says whether the texts are the same; `LLAMA_CKPT_FULL=1` in `~/.deepseek.conf` goes back to whole ones.
+- Whole checkpoints made small when their conversation is read back (`rhel8-b5423`): read through, not run with the model, and the time it takes is not measured; the log line `whole checkpoints made small` gives it. `./reprises.sh` checks it in its third pass. The small checkpoints themselves are checked: with `rhel8-b5421`, `reprises.sh` gave the same seven texts with small and with whole checkpoints.
 - The sign of life while a prompt is read (`LLAMA_SSE_KEEPALIVE`, `rhel8-b5421`): read through, not run. A client that streams should get `: keep-alive` lines (or `event: ping`) every 10 s while its prompt is read.
 - Images (`MMPROJ=mmproj-F16.gguf`). With `rhel8-b5406` the server did not start with that file: `unknown projector type: deepseek41v`. Since `rhel8-b5408` the name is known and a setting the file does not carry is no longer required; whether the file then loads is not tried yet. The rest is read in the code and was never run on this server: that an image is read right, how long it takes, the draft and the saved conversations with images.
 - The non-expert tensors in `Q6_K` instead of `Q8_0` (`recompresser.sh`): fewer bytes to read per token, estimated at 8 to 12% for the generation, and it changes the model.

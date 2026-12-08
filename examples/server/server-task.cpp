@@ -1084,6 +1084,69 @@ size_t server_prompt_cache::n_tokens() const {
 
 }
 
+// The checkpoints of a conversation written before checkpoints were made small (before rhel8-b5412), or by a server
+// run with LLAMA_CKPT_FULL=1, are whole: each one is a second copy of the state up to where it was made. They are
+// made small when the conversation is read back, so that it is written back small: each one is restored into the
+// sequence and written again without the rows that only depend on the tokens before it. This is done before the
+// state of the conversation is restored, which then replaces what they left in the sequence. Returns the index
+// of each checkpoint made small and its small form; none where the context makes no small checkpoints.
+using server_ckpt_small = std::vector<std::pair<size_t, std::vector<uint8_t>>>;
+
+static server_ckpt_small server_prompt_ckpts_make_small(llama_context * ctx, int32_t id_slot,
+        const std::vector<server_prompt_store::ckpt_out> & ckpts) {
+    server_ckpt_small small;
+    if (!llama_state_seq_prefix_in_place(ctx)) {
+        return small;
+    }
+    const llama_state_seq_flags flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_PREFIX_IN_PLACE;
+    for (size_t i = 0; i < ckpts.size(); ++i) {
+        const auto & c = ckpts[i];
+        if (c.data.empty() || llama_state_seq_prefix_check(ctx, c.data.data(), c.data.size(), id_slot) != 0) {
+            continue; // small already
+        }
+        if (llama_state_seq_set_data(ctx, c.data.data(), c.data.size(), id_slot, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != c.data.size() ||
+            llama_kv_cache_seq_pos_max(ctx, id_slot) != c.pos_max) {
+            continue; // apply_checkpoint() would not restore it either: it stays as it is
+        }
+        std::vector<uint8_t> data(llama_state_seq_get_size(ctx, id_slot, flags));
+        if (data.empty() || llama_state_seq_get_data(ctx, data.data(), data.size(), id_slot, flags) != data.size()) {
+            continue;
+        }
+        small.emplace_back(i, std::move(data));
+    }
+    return small;
+}
+
+// Once the state of the conversation is restored: a small checkpoint takes the place of the whole one only if the
+// engine finds that it can be restored into the conversation as it now is (the same tokens at the same positions
+// up to where it was made). Otherwise the whole one stays.
+static void server_prompt_ckpts_take_small(llama_context * ctx, int32_t id_slot,
+        std::vector<server_prompt_store::ckpt_out> & ckpts, server_ckpt_small & small, double ms_small) {
+    if (small.empty()) {
+        return;
+    }
+    size_t n_small = 0;
+    double mib_whole = 0.0;
+    double mib_small = 0.0;
+    for (auto & s : small) {
+        auto & c = ckpts[s.first];
+        if (llama_state_seq_prefix_check(ctx, s.second.data(), s.second.size(), id_slot) != 1) {
+            continue;
+        }
+        mib_whole += c.data.size() / (1024.0 * 1024.0);
+        mib_small += s.second.size() / (1024.0 * 1024.0);
+        c.data = std::move(s.second);
+        ++n_small;
+    }
+    small.clear();
+    size_t n_whole = 0;
+    for (const auto & c : ckpts) {
+        n_whole += !c.data.empty() && llama_state_seq_prefix_check(ctx, c.data.data(), c.data.size(), id_slot) == 0;
+    }
+    LLAMA_LOG_INFO(" - %zu whole checkpoints made small: %.3f MiB instead of %.3f MiB, in %.2f ms (%zu stay whole)\n",
+        n_small, mib_small, mib_whole, ms_small, n_whole);
+}
+
 bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& tokens_new, llama_context* ctx, int32_t id_slot, float min_reusable_fraction) {
     thinking_tokens think_tokens;
     for (auto it = states.begin(); it != states.end(); ++it) {
@@ -1151,6 +1214,9 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
             }
             return false;
         }
+        const int64_t t_small = ggml_time_us();
+        auto small = server_prompt_ckpts_make_small(ctx, id_slot, ckpts);
+        const double ms_small = (ggml_time_us() - t_small) / 1000.0;
         const size_t n = llama_state_seq_set_data(ctx, state, size, id_slot, 0);
         store->unmap_state(it_best->file, state);
         const llama_pos pos_max = llama_kv_cache_seq_pos_max(ctx, id_slot);
@@ -1193,6 +1259,7 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
         }
         it_best->held_by  = id_slot;
         it_best->n_failed = 0;
+        server_prompt_ckpts_take_small(ctx, id_slot, ckpts, small, ms_small);
         prompt.tokens             = it_best->tokens.clone();
         prompt.n_kept_prompt      = it_best->n_kept_prompt;
         prompt.n_discarded_prompt = it_best->n_discarded_prompt;

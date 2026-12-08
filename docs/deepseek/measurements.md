@@ -197,6 +197,38 @@ From the log of the server in use, after a restart with the conversations set as
 - **0.29 s of each request went to choosing where to read it from** (`prompt cache load took`), with these five conversations set aside: `rhel8-b5421` turns only their beginnings into text.
 - **The checkpoint at the end of an answer was never used**, and made room for itself by throwing out one that could be: `rhel8-b5421` no longer makes it.
 
+## The first log of `rhel8-b5421`
+
+From the log of the server in use: 32 threads, the DSpark draft, a context of 1,048,576 tokens, the conversations set aside on a RAM disk (`CACHE_DIR`), 55 answers in conversations of 191 to 96,519 tokens. Single observations.
+
+| | |
+|---|---|
+| `prompt cache load took`, on each request after the first | 2.04 to 9.95 ms, with the same five conversations set aside as in the log of `rhel8-b5419`; 430 ms on the first request after the restart |
+| Answers that end with `no context checkpoint at the end of the answer` | 46 of 55; no `dropping invalidated context checkpoint` |
+| A streaming request whose prompt was read for about 233 s | the answer started about 10 s after the request (the server logs a request when its answer starts) and the prompt was read for 223 s more; the client got its text |
+| The first conversation written with small checkpoints, 95,086 tokens | 2,472 MiB, of which the state 364 MiB, written in 1.05 s; the conversation of 96,233 tokens written before `rhel8-b5412` is 8,914 MiB |
+| Two small checkpoints restored | 29.80 ms and 42.91 ms |
+| Prompt read, 25 reads of 1000 tokens or more | 350 to 430 tokens/s; 94,025 tokens at 406 tokens/s (231.5 s) |
+| Text, with the draft | 23.84 to 40.51 tokens/s, median 29.77 |
+| The cache | 98,812 of 100,000 MiB, of which 96,325 MiB are the four conversations written before `rhel8-b5412`, with whole checkpoints: 803,007 tokens 42,270 MiB, 511,708 tokens 28,978 MiB, 256,736 tokens 16,163 MiB, 96,233 tokens 8,914 MiB |
+
+- **Choosing where to read a request from takes 2 to 10 ms**, where it took 289 to 291 ms in the log of `rhel8-b5419`. Not the same conversation (96,519 tokens at most here, 529,651 there), so not an exact before and after; the five conversations set aside are the same.
+- **No checkpoint made at the end of an answer is dropped any more.**
+- **The sign of life works with this client**: the answer of a request whose prompt took nearly four minutes started after 10 s, and the client got its text.
+- **The cache is nearly all whole checkpoints**: 96,325 of the 98,812 MiB in use are the conversations written before `rhel8-b5412`. `rhel8-b5423` makes those checkpoints small when such a conversation is read back.
+
+`reprises.sh` with `rhel8-b5421`, on the 2-socket server next to the server in use: a text of 12,000 tokens, a context of 65,536, seven requests at temperature 0, with small and with whole checkpoints.
+
+| | Small checkpoints | Whole checkpoints |
+|---|---|---|
+| Texts of the seven requests | the same as with whole ones, all seven | |
+| Restores of a checkpoint | 5, none refused | 5, none refused |
+| Conversations taken back from a file | 3 | 3 |
+| Largest checkpoint | 85.130 MiB | 113.130 MiB |
+| Largest file of the cache | 539.895 MiB | 674.904 MiB |
+
+- **Small checkpoints give the same texts as whole ones**, after going back to them five times, with three conversations taken back from a file.
+
 ## Where the time goes
 
 ```
