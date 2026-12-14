@@ -98,7 +98,8 @@ int main() {
     // DeepSeek's own template, and the port of it that Unsloth puts in its GGUF files of DeepSeek-V4.1: the one
     // a server started without --chat-template-file works with
     for (const char * path : { "models/templates/deepseek-ai-DeepSeek-V4.1.jinja",
-                               "models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja" }) {
+                               "models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja",
+                               "models/templates/deepseek-ai-DeepSeek-V4.1-Flash-1214.jinja" }) {
     const int n_fail_before = n_fail;
     const std::string src = read_file(path);
     common_chat_templates_ptr tmpls(common_chat_templates_init(/* model = */ nullptr, src));
@@ -156,6 +157,33 @@ int main() {
         expect(mode + ", objects in source-table",   params.grammar, call(objects), true);
         // a property the schema does not name, and another order: for the tool that is not strict only
         expect(mode + ", limit and another order",   params.grammar, call(with_limit), !strict);
+    }
+
+    // several calls in one block, which DeepSeek-V4.1-Flash-1214 writes to save round trips: the grammar lets
+    // them through only with parallel_tool_calls, and holds the model to one call without it
+    {
+        common_chat_tool weather{
+            /* .name        = */ "get_weather",
+            /* .description = */ "The weather of a city",
+            /* .parameters  = */ R"({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]})",
+        };
+        const auto invoke = [] (const std::string & city) {
+            return "<｜DSML｜ invoke name=\"get_weather\">\n"
+                   "<｜DSML｜ parameter name=\"city\" string=\"true\">" + city + "</｜DSML｜ parameter>\n"
+                   "</｜DSML｜ invoke>\n";
+        };
+        const std::string one = "<｜DSML｜ calls>\n" + invoke("Paris") + "</｜DSML｜ calls>";
+        const std::string two = "<｜DSML｜ calls>\n" + invoke("Paris") + invoke("Lyon") + "</｜DSML｜ calls>";
+        common_chat_templates_inputs inputs;
+        inputs.messages = { user };
+        inputs.tools    = { weather };
+        for (const bool parallel : { false, true }) {
+            inputs.parallel_tool_calls = parallel;
+            const auto params = common_chat_templates_apply(tmpls.get(), inputs);
+            const std::string mode = parallel ? "parallel_tool_calls" : "no parallel_tool_calls";
+            expect(mode + ", one call",  params.grammar, one, true);
+            expect(mode + ", two calls", params.grammar, two, parallel);
+        }
     }
 
     if (n_fail != n_fail_before) {

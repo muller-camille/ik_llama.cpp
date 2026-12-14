@@ -407,6 +407,28 @@ struct binary_expression : public expression {
     value execute_impl(context & ctx) override;
 };
 
+// a < b <= c ...: each operand compared with the next one, each evaluated once, as in Python and Jinja2; false at
+// the first comparison that does not hold
+struct chained_comparison_expression : public expression {
+    std::vector<token> ops;
+    statements operands; // one more than ops
+
+    chained_comparison_expression(std::vector<token> && ops, statements && operands)
+        : ops(std::move(ops)), operands(std::move(operands)) {
+        for (const auto & operand : this->operands) chk_type<expression>(operand);
+    }
+    std::string type() const override { return "ChainedComparisonExpression"; }
+    value execute_impl(context & ctx) override;
+};
+
+// a value already computed, as an operand
+struct held_value_expression : public expression {
+    value val;
+    explicit held_value_expression(value val) : val(std::move(val)) {}
+    std::string type() const override { return "HeldValue"; }
+    value execute_impl(context &) override { return val; }
+};
+
 /**
  * An operation with two sides, separated by the | operator.
  * Operator precedence: https://github.com/pallets/jinja/issues/379#issuecomment-168076202
@@ -533,12 +555,22 @@ struct keyword_argument_expression : public expression {
     value execute_impl(context & ctx) override;
 };
 
+// *iterable in the arguments of a call: its items, as positional arguments
 struct spread_expression : public expression {
     statement_ptr argument;
     explicit spread_expression(statement_ptr && argument) : argument(std::move(argument)) {
         chk_type<expression>(this->argument);
     }
     std::string type() const override { return "SpreadExpression"; }
+};
+
+// **mapping in the arguments of a call: its keys and values, as keyword arguments
+struct kwargs_spread_expression : public expression {
+    statement_ptr argument;
+    explicit kwargs_spread_expression(statement_ptr && argument) : argument(std::move(argument)) {
+        chk_type<expression>(this->argument);
+    }
+    std::string type() const override { return "KwargsSpreadExpression"; }
 };
 
 struct call_statement : public statement {

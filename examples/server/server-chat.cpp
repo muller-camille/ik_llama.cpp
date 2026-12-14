@@ -473,6 +473,10 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
             } else if (type == "none") {
                 oai_body["tool_choice"] = "none";
             }
+            // Anthropic's API lets the model make several calls in one answer unless the request says otherwise
+            if (tc.contains("disable_parallel_tool_use") && tc.at("disable_parallel_tool_use").is_boolean()) {
+                oai_body["parallel_tool_calls"] = !tc.at("disable_parallel_tool_use").get<bool>();
+            }
         }
     }
 
