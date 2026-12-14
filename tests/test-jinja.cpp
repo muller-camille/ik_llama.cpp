@@ -383,6 +383,31 @@ static void test_expressions(testing & t) {
         "42"
     );
 
+    // comparisons in a row are chained, as in Python: 1 <= x <= 100 is 1 <= x and x <= 100
+    test_template(t, "chained comparison, inside",
+        "{{ 1 <= x <= 100 }}",
+        {{"x", 50}},
+        "True"
+    );
+
+    test_template(t, "chained comparison, below",
+        "{{ 1 <= x <= 100 }}",
+        {{"x", 0}},
+        "False"
+    );
+
+    test_template(t, "chained comparison, above",
+        "{{ 1 <= x <= 100 }}",
+        {{"x", 150}},
+        "False"
+    );
+
+    test_template(t, "chained comparison of three",
+        "{{ 1 < 2 < 3 < 3 }}|{{ 1 < 2 < 3 <= 3 }}|{{ 1 == 1 == 1 }}",
+        json::object(),
+        "False|True|True"
+    );
+
     test_template(t, "dot notation",
         "{{ user.name }}",
         {{"user", {{"name", "Bob"}}}},
@@ -1909,6 +1934,32 @@ static void test_object_methods(testing & t) {
         "{% set o = dict(obj, b=5, c=2) %}{{ o|tojson }}",
         {{"obj", {{"a", 3}, {"b", 1}}}},
         "{\"a\": 3, \"b\": 5, \"c\": 2}"
+    );
+
+    test_template(t, "dict from dict and ** of a mapping",
+        "{% set o = dict(obj, **{'b': 5, 'c': 2}) %}{{ o|tojson }}",
+        {{"obj", {{"a", 3}, {"b", 1}}}},
+        "{\"a\": 3, \"b\": 5, \"c\": 2}"
+    );
+
+    // the way DeepSeek's template of DeepSeek-V4.1-Flash-1214 copies a tool's function without one key
+    test_template(t, "dict built with ** in a filtered loop",
+        "{% set s = namespace(d={}) %}{% for k, v in fn.items() if k != 'namespace' %}"
+        "{% set s.d = dict(s.d, **{k: v}) %}{% endfor %}{{ s.d|tojson }}",
+        {{"fn", {{"name", "f"}, {"namespace", "x"}, {"description", "d"}}}},
+        "{\"name\": \"f\", \"description\": \"d\"}"
+    );
+
+    test_template(t, "macro called with ** of a mapping",
+        "{% macro f(a, b) %}{{ a }}-{{ b }}{% endmacro %}{{ f(**{'b': 2, 'a': 1}) }}",
+        json::object(),
+        "1-2"
+    );
+
+    test_template(t, "macro called with * of a list",
+        "{% macro f(a, b) %}{{ a }}-{{ b }}{% endmacro %}{{ f(*[1, 2]) }}",
+        json::object(),
+        "1-2"
     );
 }
 

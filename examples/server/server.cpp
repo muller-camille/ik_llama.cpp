@@ -1569,7 +1569,8 @@ int main(int argc, char ** argv) {
                 {"mode", "tokens"},
                 {"limit", params.n_ctx},
             }},
-            {"supports_parallel_tool_calls", false},
+            // several calls in one answer: what the server lets through when the request does not say
+            {"supports_parallel_tool_calls", params.parallel_tool_calls},
             {"supports_image_detail_original", false},
             {"context_window", params.n_ctx},
             {"max_context_window", params.n_ctx},

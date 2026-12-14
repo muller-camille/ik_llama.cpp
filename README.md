@@ -78,6 +78,7 @@ What it takes: a machine with two sockets and about 780 GiB of free memory for t
 | `CACHE_RAM` | `100000` | MiB of saved conversations the server keeps (`-cram`). When they are in memory and it is not set, the script lowers it to half of what is left after loading, less `RESERVE` (`rhel8-b5415`): on a machine with one socket and 512 GB, about 4 GiB |
 | `CACHE_DIR`, `CACHE_DISK` | empty, `120G` | folder of the saved conversations on a RAM disk (`/mnt/dscache/cache`) or on a local disk, and the size of that RAM disk. The conversations are found again after a restart of the server, with another `CTX` too if they fit in it and `UBATCH` is the same; not after a reboot of the machine |
 | `WEBUI` | `llamacpp` | web page of the server: `llamacpp`, `auto` or `none` |
+| `PARALLEL_TOOLS` | `1` | `1`: the model may call several tools in one answer; `0`: one call per answer |
 
 What a package holds, every script, and the same setup by hand: [docs/deepseek/setup.md](docs/deepseek/setup.md). DeepSeek's own agent on this server: [docs/deepseek/harness.md](docs/deepseek/harness.md).
 
@@ -119,6 +120,8 @@ One line per change. The figures are tokens per second with `rhel8-b5379` after 
 | Server | A request larger than the context is refused without being read | read for 6 to 7 minutes | |
 | Clients | Images, on request: `deepseek.sh` loads the image encoder of the model | an image is refused (`image input is not supported`) | `MMPROJ=mmproj-F16.gguf` |
 | Clients | The fields of DeepSeek's API, tool arguments as JSON Schema means them, Unsloth's chat template recognized | a model could not write a Metabase query | |
+| Clients | Several tool calls in one answer, which DeepSeek-V4.1-Flash-1214 makes (`rhel8-b5427`) | one call per answer unless the client asked for more | `PARALLEL_TOOLS=0` |
+| Clients | DeepSeek's own chat template of DeepSeek-V4.1-Flash-1214 (`rhel8-b5427`) | the server would not start with it | |
 | Loading | The GGUF files of upstream llama.cpp load as they are, engram table and DSpark draft included | | |
 | Draft | The DSpark draft with its own settings (4 tokens at most, stopped at the first one it is less than 75% sure of): five other settings were measured, none is faster | after a short prompt, 30.4 with it (`rhel8-b5399`) and 23.1 without (`rhel8-b5397`) | `SPEC`, `DRAFT=` |
 | Tools | The time of every kind of node, and how fast the weights are read | | `GGML_PROFILE=1` |
@@ -138,6 +141,7 @@ The counts move by one batch (2048 tokens) at a time. The fields are in [docs/de
 
 ## Not measured yet
 
+- DeepSeek-V4.1-Flash-1214 (`rhel8-b5427`): not run on this server. It has the tensors of 1017, so the same speed is expected, except for the draft: the DSpark drafter was trained on 1017, and how many of its tokens 1214 accepts is to be read in the log. Several tool calls in one answer: checked on the templates, not run.
 - What the attention through Intel AMX (`GGML_AMX_ATTN=1`) does to the answers. Its speed is measured: a prompt is read 26% faster. It rounds queries, cache rows and attention weights to 8 significant bits, 0.26% from the exact result on random numbers, and the text generated after the same prompt is another one. Whether the answers are as good has not been compared, which is why it is not the default.
 - How long it takes to make the whole checkpoints of a long conversation small (`rhel8-b5423`), once, when it is read back: 0.36 s for 584 MiB in `reprises.sh`, not measured on the conversations of the cache (9 to 42 GB of checkpoints each); the log line `whole checkpoints made small` gives it. That it gives the same texts is checked: `reprises.sh` with `rhel8-b5423` gave the same seven texts with small checkpoints, whole ones, and whole ones made small.
 - The sign of life while a prompt is read (`LLAMA_SSE_KEEPALIVE`, `rhel8-b5421`): read through, not run. A client that streams should get `: keep-alive` lines (or `event: ping`) every 10 s while its prompt is read.

@@ -57,6 +57,9 @@
 #            produit ne change pas. UBATCH=512 revient au réglage du serveur.
 #   WEBUI    page web du serveur : llamacpp (celle de llama.cpp, par défaut), auto (celle d'ik_llama.cpp)
 #            ou none (aucune)
+#   PARALLEL_TOOLS  1 par défaut : le modèle peut appeler plusieurs outils dans une même réponse, ce que
+#            DeepSeek-V4.1-Flash-1214 fait pour économiser des allers-retours. Sans cela le serveur n'en laissait
+#            passer qu'un, sauf pour un client qui demandait parallel_tool_calls. 0 : un appel par réponse.
 #   CACHE_DIR  dossier où le serveur garde les conversations qu'il met de côté (son cache de prompts, limité
 #            à 100000 Mio). Vide par défaut : elles restent dans la mémoire du serveur et se perdent quand
 #            il s'arrête. Avec CACHE_DIR=/mnt/dscache/cache elles vont dans des fichiers sur un RAM disk,
@@ -150,6 +153,7 @@ TB=${TB:-}
 CTX=${CTX:-131072}
 UBATCH=${UBATCH:-2048}
 WEBUI=${WEBUI:-llamacpp}
+PARALLEL_TOOLS=${PARALLEL_TOOLS:-1}
 CACHE_DIR=${CACHE_DIR:-}
 CACHE_RAM_REGLE=${CACHE_RAM:-}
 CACHE_RAM=${CACHE_RAM:-100000}
@@ -165,6 +169,7 @@ case $COPIES in
 esac
 [[ $RESERVE =~ ^[0-9]+$ ]] || { echo "RESERVE est un nombre de Gio."; exit 1; }
 [[ $CACHE_RAM =~ ^[0-9]+$ ]] || { echo "CACHE_RAM est un nombre de Mio."; exit 1; }
+case $PARALLEL_TOOLS in 0|1) ;; *) echo "PARALLEL_TOOLS vaut 0 ou 1."; exit 1 ;; esac
 case $HOST in
     127.0.0.1|localhost|::1) ;;
     *) [ -n "$API_KEY" ] || { echo "HOST=$HOST ouvre le serveur au réseau : indiquez API_KEY (dans ~/.deepseek.conf ou devant la commande)."; exit 1; } ;;
@@ -295,6 +300,7 @@ ARGS=(-m "/mnt/ds0/$M-00001-of-00009.gguf"
 [ -z "$DRAFT" ]   || ARGS+=(-md "/mnt/ds0/$DRAFT" --spec-type "$SPEC")
 [ -z "$MMPROJ" ]  || ARGS+=(--mmproj "/mnt/ds0/$MMPROJ")
 [ -z "$CACHE_DIR" ] || ARGS+=(-cram-dir "$CACHE_DIR")
+[ "$PARALLEL_TOOLS" = 0 ] || ARGS+=(--parallel-tool-calls)
 ARGS+=(-b "$((UBATCH > 2048 ? UBATCH : 2048))" -ub "$UBATCH")
 echo "== Démarrage du serveur sur $HOST:$PORT, $T threads${TB:+ ($TB pour les lots de tokens)}, modèle $M${MMPROJ:+, images avec $MMPROJ} (Ctrl+C pour l'arrêter)"
 cd "$IK_DIR"

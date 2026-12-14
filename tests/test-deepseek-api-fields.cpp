@@ -50,7 +50,8 @@ static std::map<std::string, std::string> kwargs_of(const std::string & body) {
     return kwargs;
 }
 
-static common_chat_params render(const common_chat_templates * tmpls, const std::string & body, bool with_tool = false) {
+static common_chat_params render(const common_chat_templates * tmpls, const std::string & body, bool with_tool = false,
+                                 bool parallel = false) {
     common_chat_msg user;
     user.role    = "user";
     user.content = "Hello";
@@ -59,6 +60,7 @@ static common_chat_params render(const common_chat_templates * tmpls, const std:
     inputs.messages             = { user };
     inputs.chat_template_kwargs = kwargs_of(body);
     inputs.reasoning_format     = COMMON_REASONING_FORMAT_DEEPSEEK;
+    inputs.parallel_tool_calls  = parallel;
     // the server takes `enable_thinking` out of the arguments
     const auto it = inputs.chat_template_kwargs.find("enable_thinking");
     if (it != inputs.chat_template_kwargs.end()) {
@@ -116,7 +118,8 @@ int main() {
     // DeepSeek's own template, and the port of it that Unsloth puts in its GGUF files of DeepSeek-V4.1: the one
     // a server started without --chat-template-file works with
     for (const char * path : { "models/templates/deepseek-ai-DeepSeek-V4.1.jinja",
-                               "models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja" }) {
+                               "models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja",
+                               "models/templates/deepseek-ai-DeepSeek-V4.1-Flash-1214.jinja" }) {
     const int n_fail_before = n_fail;
     const std::string src = read_file(path);
     common_chat_templates_ptr tmpls(common_chat_templates_init(/* model = */ nullptr, src));
@@ -203,6 +206,64 @@ int main() {
         const auto without_thinking = render(tmpls.get(), R"({"thinking": {"type": "disabled"}})", /* with_tool = */ true);
         msg = parse(without_thinking, "\n\n" + calls);
         check(msg.content.empty() && msg.reasoning_content.empty() && msg.tool_calls.size() == 1, "a call with the thinking off");
+
+        // several calls in one block, which DeepSeek-V4.1-Flash-1214 writes: all of them, in their order
+        const std::string two_calls =
+            "<｜DSML｜ calls>\n"
+            "<｜DSML｜ invoke name=\"get_goal\">\n"
+            "<｜DSML｜ parameter name=\"detail\" string=\"true\">first</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n"
+            "<｜DSML｜ invoke name=\"get_goal\">\n"
+            "<｜DSML｜ parameter name=\"detail\" string=\"true\">second</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n"
+            "</｜DSML｜ calls>";
+        const auto parallel = render(tmpls.get(), R"({})", /* with_tool = */ true, /* parallel = */ true);
+        msg = parse(parallel, "Two at once.</think>\n\n" + two_calls);
+        check(msg.tool_calls.size() == 2 && msg.content.empty() &&
+              json::parse(msg.tool_calls[0].arguments) == json::parse(R"({"detail": "first"})") &&
+              json::parse(msg.tool_calls[1].arguments) == json::parse(R"({"detail": "second"})"), "two calls in one block");
+    }
+
+    // --- a history with two calls in one answer and their two results ----------------------------------------
+    {
+        common_chat_msg user;
+        user.role    = "user";
+        user.content = "Hello";
+        common_chat_msg answer;
+        answer.role              = "assistant";
+        answer.reasoning_content = "Two at once.";
+        answer.tool_calls = {
+            common_chat_tool_call{ "get_goal", R"({"detail": "first"})",  "call_1" },
+            common_chat_tool_call{ "get_goal", R"({"detail": "second"})", "call_2" },
+        };
+        common_chat_msg result_1;
+        result_1.role         = "tool";
+        result_1.content      = "RESULT-ONE";
+        result_1.tool_call_id = "call_1";
+        common_chat_msg result_2 = result_1;
+        result_2.content      = "RESULT-TWO";
+        result_2.tool_call_id = "call_2";
+
+        common_chat_templates_inputs inputs;
+        inputs.messages = { user, answer, result_1, result_2 };
+        inputs.tools    = { common_chat_tool{
+            /* .name        = */ "get_goal",
+            /* .description = */ "Read the goal",
+            /* .parameters  = */ R"({"type":"object","properties":{"detail":{"type":"string"}}})",
+        } };
+        inputs.parallel_tool_calls = true;
+        const auto p = common_chat_templates_apply(tmpls.get(), inputs);
+        // after the user's message: the instructions about the tools, before it, show a block of calls too
+        const size_t start  = p.prompt.find("Hello");
+        const size_t block  = p.prompt.find("<｜DSML｜ calls>", start);
+        const size_t first  = p.prompt.find(">first<");
+        const size_t second = p.prompt.find(">second<");
+        const size_t r1     = p.prompt.find("RESULT-ONE");
+        const size_t r2     = p.prompt.find("RESULT-TWO");
+        check(block != std::string::npos && p.prompt.find("<｜DSML｜ calls>", block + 1) == std::string::npos,
+              "the two calls in one block");
+        check(block < first && first < second && second < r1 && r1 < r2 && r2 != std::string::npos,
+              "the calls, then their results, in their order");
     }
 
     if (n_fail != n_fail_before) {

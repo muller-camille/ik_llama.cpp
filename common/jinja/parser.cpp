@@ -395,6 +395,23 @@ private:
                 op = next();
             } else if (is(token::comparison_binary_operator)) {
                 op = next();
+                auto right = parse_additive_expression();
+                if (!is(token::comparison_binary_operator)) {
+                    left = mk_stmt<binary_expression>(start_pos, op, std::move(left), std::move(right));
+                    continue;
+                }
+                // a < b <= c: each operand is compared with the next one, as in Python and Jinja2, not (a < b) <= c
+                // (DeepSeek's template of DeepSeek-V4.1-Flash-1214 checks 1 <= reasoning_effort <= 100)
+                std::vector<token> ops = { op };
+                statements operands;
+                operands.push_back(std::move(left));
+                operands.push_back(std::move(right));
+                while (is(token::comparison_binary_operator)) {
+                    ops.push_back(next());
+                    operands.push_back(parse_additive_expression());
+                }
+                left = mk_stmt<chained_comparison_expression>(start_pos, std::move(ops), std::move(operands));
+                continue;
             } else break;
             left = mk_stmt<binary_expression>(start_pos, op, std::move(left), parse_additive_expression());
         }
@@ -471,11 +488,17 @@ private:
         statements args;
         while (!is(token::close_paren)) {
             statement_ptr arg;
-            // unpacking: *expr
+            // unpacking: *iterable, or **mapping (its keys and values as keyword arguments, as in
+            // dict(d, **{k: v}), which DeepSeek's template of DeepSeek-V4.1-Flash-1214 writes)
             if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
                 size_t start_pos = current;
                 ++current; // consume *
-                arg = mk_stmt<spread_expression>(start_pos, parse_expression());
+                if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
+                    ++current; // consume the second *
+                    arg = mk_stmt<kwargs_spread_expression>(start_pos, parse_expression());
+                } else {
+                    arg = mk_stmt<spread_expression>(start_pos, parse_expression());
+                }
             } else {
                 arg = parse_expression();
                 if (is(token::equals)) {

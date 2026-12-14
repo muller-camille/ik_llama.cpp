@@ -885,6 +885,28 @@ value call_expression::execute_impl(context & ctx) {
     // gather arguments
     func_args args(ctx);
     for (auto & arg_stmt : this->args) {
+        if (is_stmt<spread_expression>(arg_stmt)) {
+            // *iterable: its items as positional arguments
+            value seq = cast_stmt<spread_expression>(arg_stmt)->argument->execute(ctx);
+            if (!is_val<value_array>(seq)) {
+                throw std::runtime_error("* in the arguments of a call needs a list, got " + seq->type());
+            }
+            for (const auto & item : seq->as_array()) {
+                args.push_back(item);
+            }
+            continue;
+        }
+        if (is_stmt<kwargs_spread_expression>(arg_stmt)) {
+            // **mapping: its keys and values as keyword arguments, in its order
+            value map = cast_stmt<kwargs_spread_expression>(arg_stmt)->argument->execute(ctx);
+            if (!is_val<value_object>(map)) {
+                throw std::runtime_error("** in the arguments of a call needs a mapping, got " + map->type());
+            }
+            for (const auto & kv : map->as_ordered_object()) {
+                args.push_back(mk_val<value_kwarg>(kv.first->as_string().str(), kv.second));
+            }
+            continue;
+        }
         auto arg_val = arg_stmt->execute(ctx);
         JJ_DEBUG("  Argument type: %s", arg_val->type().c_str());
         args.push_back(arg_val);
@@ -897,6 +919,22 @@ value call_expression::execute_impl(context & ctx) {
     auto * callee_func = cast_val<value_func>(callee_val);
     JJ_DEBUG("Calling function '%s' with %zu arguments", callee_func->name.c_str(), args.count());
     return callee_func->invoke(args);
+}
+
+value chained_comparison_expression::execute_impl(context & ctx) {
+    value left = operands[0]->execute(ctx);
+    value res  = mk_val<value_bool>(true);
+    for (size_t i = 0; i < ops.size(); ++i) {
+        value right = operands[i + 1]->execute(ctx);
+        // the comparison of two values, as a binary expression makes it
+        binary_expression cmp(ops[i], std::make_unique<held_value_expression>(left), std::make_unique<held_value_expression>(right));
+        res = cmp.execute(ctx);
+        if (!res->as_bool()) {
+            return res;
+        }
+        left = right;
+    }
+    return res;
 }
 
 value keyword_argument_expression::execute_impl(context & ctx) {
