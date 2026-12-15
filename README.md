@@ -43,6 +43,8 @@ What it takes: a machine with two sockets and about 780 GiB of free memory for t
        /models/dspark-DeepSeek-V4.1-Flash-1017-Q8_0-R8.gguf Q8_0_R8
    ```
 
+   For DeepSeek-V4.1-Flash-1214 the files are laid out the same way and the steps are the same with `1214` in the names, with Unsloth's 1214 drafter (`dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf`, the same 78 tensors as the 1017 one). One difference: file 8 of Unsloth's 1214 `UD-Q4_K_XL`, the engram table, is `Q8_0` (208.9 GB), where that of 1017 is the table as DeepSeek stores it, `MXFP8` (202.8 GB). The `MXFP8` one of 1214 is in Unsloth's `engram` folder; `engram/set_split.py <file> 8 9` makes it file 8 of 9, in place of the `Q8_0` one. Then `P=DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-R8` and `DRAFT=dspark-DeepSeek-V4.1-Flash-1214-Q8_0-R8.gguf` in `~/.deepseek.conf`.
+
 3. Say what is specific to the machine in `~/.deepseek.conf`, one `NAME=value` per line:
 
    ```

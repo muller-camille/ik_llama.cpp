@@ -119,7 +119,8 @@ int main() {
     // a server started without --chat-template-file works with
     for (const char * path : { "models/templates/deepseek-ai-DeepSeek-V4.1.jinja",
                                "models/templates/unsloth-DeepSeek-V4.1-Flash-1017.jinja",
-                               "models/templates/deepseek-ai-DeepSeek-V4.1-Flash-1214.jinja" }) {
+                               "models/templates/deepseek-ai-DeepSeek-V4.1-Flash-1214.jinja",
+                               "models/templates/unsloth-DeepSeek-V4.1-Flash-1214.jinja" }) {
     const int n_fail_before = n_fail;
     const std::string src = read_file(path);
     common_chat_templates_ptr tmpls(common_chat_templates_init(/* model = */ nullptr, src));
