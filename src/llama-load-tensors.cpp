@@ -1,5 +1,6 @@
 #include "llama-model-loader.h"
 #include "llama-impl.h"
+#include "llama-quantize.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "ggml.h"
@@ -3131,6 +3132,17 @@ bool create_tensors_helper::create_gemma4_mtp_tensors(const LLM_TN & tn) {
     return use_mmap_buffer;
 }
 
+// The Markov table of a DSpark draft (markov_w1) is read row by row, like an embedding table. Repacked to
+// row-interleaved rows (by llama-quantize --repack before rhel8-b5297, which did not leave it out), it gives
+// no rows to read and the first draft crashed the server (a matrix product with no conversion for its type).
+static void dspark_check_markov_table(const ggml_tensor * meta) {
+    if (meta != nullptr && interleaved_properties(meta->type).second > 1) {
+        throw std::runtime_error(format("%s is %s, its rows interleaved by an older llama-quantize --repack, and the draft "
+            "reads it row by row: repack the draft file again with this version's llama-quantize (--repack leaves this "
+            "table as it is since rhel8-b5297)", ggml_get_name(meta), ggml_type_name(meta->type)));
+    }
+}
+
 bool create_tensors_helper::create_dflash_tensors(const LLM_TN & tn) {
     LOADING_PRELUDE
 
@@ -3152,6 +3164,7 @@ bool create_tensors_helper::create_dflash_tensors(const LLM_TN & tn) {
 
     const ggml_tensor * markov_w1_meta = ml.get_tensor_meta("markov_w1.weight");
     if (markov_w1_meta != nullptr) {
+        dspark_check_markov_table(markov_w1_meta);
         const int64_t markov_rank = markov_w1_meta->ne[0];
         model.dspark_markov_w1 = create_tensor(
                 ctx_output, tn(LLM_TENSOR_DSPARK_MARKOV_W1, "weight"), {markov_rank, n_vocab},
@@ -3295,6 +3308,7 @@ bool create_tensors_helper::create_dflash_dsv4_tensors(const LLM_TN & tn) {
                 __func__, markov_w1_name.c_str(), llama_format_tensor_shape(markov_w1_meta).c_str(),
                 markov_w2_name.c_str(), llama_format_tensor_shape(markov_w2_meta).c_str()));
     }
+    dspark_check_markov_table(markov_w1_meta);
     const int64_t markov_rank = markov_w1_meta->ne[0];
 
     model.output_norm = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
