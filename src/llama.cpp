@@ -12050,14 +12050,19 @@ static uint32_t dsv4_state_n_used_k_rows(llama_pos pos_max, uint32_t ratio, uint
     return (uint32_t) std::min<uint64_t>(kv_rows, n_rows);
 }
 
+// rows per stream of the largest tensor: with shared streams the index-key owners do not all have the same number
+// of rows (the ratio-2 owners n_ctx/2, the ratio-1 owner n_ctx, with V41_SEPARATE=0), and each tensor saves and
+// restores min(its own rows, this count). Taking the first tensor's rows left the ratio-1 owner's index keys past
+// n_ctx/2 out of a saved state (ikawrakow/ik_llama.cpp#2997). The separate builder sizes them all alike.
 static uint32_t dsv4_cache_stream_rows(const std::vector<ggml_tensor *> & vec, uint32_t n_stream) {
     n_stream = std::max<uint32_t>(1, n_stream);
+    uint32_t rows = 0;
     for (const auto * t : vec) {
         if (t != nullptr && t->ne[1] % n_stream == 0) {
-            return (uint32_t)(t->ne[1] / n_stream);
+            rows = std::max(rows, (uint32_t)(t->ne[1] / n_stream));
         }
     }
-    return 0;
+    return rows;
 }
 
 // Compute per-stream byte offset and size for a DSV4 cache tensor.

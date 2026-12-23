@@ -2055,9 +2055,11 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
         }
     }
     {
+        // a request without "stop" has none: the stop words of the slot's previous request do not carry over
+        // (ikawrakow/ik_llama.cpp#3178)
+        slot.params.antiprompt.clear();
         const auto& stop = data.find("stop");
         if (stop != data.end() && stop->is_array()) {
-            slot.params.antiprompt.clear();
             for (const auto& word : *stop) {
                 if (!word.empty()) {
                     slot.params.antiprompt.push_back(word);
@@ -3826,11 +3828,38 @@ void server_context::context_shift() {
         if (slot.ga_n == 1) {
             if (slot.is_processing() && (int)system_tokens.size() + slot.n_past >= slot.n_ctx - 1) {
                 if (!params_base.ctx_shift) {
-                    // this check is redundant (for good)
-                    // we should never get here, because generation should already stopped in process_token()
-                    slot.print_timings();
-                    slot.release();
-                    send_error(slot, "context_length_exceeded: the request exceeds the available context size; context shift is disabled", ERROR_TYPE_EXCEED_CONTEXT_SIZE);
+                    // The context is full and cannot be shifted (DeepSeek-V4 never can): the request ends as a length
+                    // stop, the text already written is kept, and a streaming client gets its final response
+                    // (finish_reason) and [DONE], where it got an error (ikawrakow/ik_llama.cpp#3178).
+                    // Tokens held back by the banned-strings buffer go out first.
+                    if (!slot.token_buffer.empty()) {
+                        send_token_results(slot.token_buffer, slot);
+                        if (!slot.is_processing()) {
+                            continue;
+                        }
+                    }
+                    slot.truncated = true;
+                    slot.stopped_limit = true;
+                    slot.has_next_token = false;
+                    // text held back as a possible stop string goes out, as at the length stop in process_token()
+                    size_t n_end = validate_utf8(slot.generated_text);
+                    if (n_end < slot.generated_text.size() && slot.n_sent_text < n_end) {
+                        const std::string str_test = slot.generated_text.substr(slot.n_sent_text, n_end - slot.n_sent_text);
+                        const size_t stop_pos = slot.find_stopping_strings(str_test, str_test.size(), true);
+                        if (stop_pos != std::string::npos) {
+                            n_end = slot.n_sent_text + stop_pos;
+                            slot.generated_text.erase(n_end);
+                        }
+                    }
+                    if (slot.params.stream && slot.n_sent_text < n_end) {
+                        completion_token_output tkn{};
+                        tkn.tok = -1;
+                        tkn.text_to_send = slot.generated_text.substr(slot.n_sent_text, n_end - slot.n_sent_text);
+                        slot.n_sent_text = n_end;
+                        send_partial_response(slot, tkn);
+                    }
+                    send_final_response(slot);
+                    release_slot_after_final_response(slot);
                     continue;
                 }
                 // Shift context
@@ -3897,7 +3926,8 @@ void server_context::add_sampled_tokens() {
                     : slot.cache_tokens.get_text_tokens();
 
             auto & params_spec = slot.params.speculative;
-            const llama_pos draft_base_pos = slot.uses_mtp() ? slot.cache_tokens.pos_next() : -1;
+            // KV positions: after the server-wide system prompt (ikawrakow/ik_llama.cpp#3067)
+            const llama_pos draft_base_pos = slot.uses_mtp() ? (llama_pos) system_tokens.size() + slot.cache_tokens.pos_next() : -1;
             common_speculative_draft_result draft_result = common_speculative_draft_ex(
                 slot.spec,
                 ctx,
@@ -3934,7 +3964,7 @@ void server_context::add_sampled_tokens() {
 
             // add the sampled token to the batch
             slot.i_batch_dft.push_back(batch.n_tokens);
-            common_batch_add(batch, slot.sampled, slot.cache_tokens.pos_next(), { slot.id }, true);
+            common_batch_add(batch, slot.sampled, (llama_pos) system_tokens.size() + slot.cache_tokens.pos_next(), { slot.id }, true);
             slot.cache_tokens.push_back(slot.sampled);
 
             const int min_usable_draft = slot.params.speculative.get_min_usable_stage_n_min();
@@ -3961,7 +3991,7 @@ void server_context::add_sampled_tokens() {
                 // add all drafted tokens to the batch
                 for (size_t i = 0; i < draft.size(); i++) {
                     slot.i_batch_dft.push_back(batch.n_tokens);
-                    common_batch_add(batch, draft[i], slot.cache_tokens.pos_next(), { slot.id }, true);
+                    common_batch_add(batch, draft[i], (llama_pos) system_tokens.size() + slot.cache_tokens.pos_next(), { slot.id }, true);
                     slot.cache_tokens.push_back(draft[i]);
                 }
                 slot.drafted = std::move(draft);
@@ -3972,7 +4002,7 @@ void server_context::add_sampled_tokens() {
             // no speculative decoding
             slot.i_batch = batch.n_tokens;
 
-            common_batch_add(batch, slot.sampled, slot.cache_tokens.pos_next(), { slot.id }, true);
+            common_batch_add(batch, slot.sampled, (llama_pos) system_tokens.size() + slot.cache_tokens.pos_next(), { slot.id }, true);
 
             slot.cache_tokens.push_back(slot.sampled);
 
@@ -4021,7 +4051,10 @@ void server_context::create_checkpoint_at_interval(server_slot & slot) {
 }
 
 void server_context::apply_checkpoint(server_slot & slot) {
-    llama_pos pos_next = slot.cache_tokens.pos_next(slot.n_past);
+    // checkpoints hold KV positions, which start after the server-wide system prompt; cache_tokens positions do not
+    // (ikawrakow/ik_llama.cpp#3067)
+    const llama_pos pos_base = (llama_pos) system_tokens.size();
+    llama_pos pos_next = pos_base + slot.cache_tokens.pos_next(slot.n_past);
     const bool has_new_tokens = (slot.n_past < slot.prompt_tokens.size());
     const auto pos_min_thold = std::max(0, pos_next - (has_new_tokens ? 0 : 1) - llama_kv_cache_n_swa(ctx));
     const bool is_openpangu = llama_model_is_openpangu(model);
@@ -4035,7 +4068,7 @@ void server_context::apply_checkpoint(server_slot & slot) {
                 if (!drop && llama_model_has_recurrent(model)) {
                     // Recurrent state cannot be rewound: keep aligned checkpoints only.
                     const llama_pos pos_c = std::min(pos_next, std::max(ck->pos_min + 1, ck->pos_max));
-                    const int32_t n_c = slot.cache_tokens.size_up_to_pos(pos_c);
+                    const int32_t n_c = slot.cache_tokens.size_up_to_pos(std::max<llama_pos>(0, pos_c - pos_base));
                     const auto pfx = slot.cache_tokens.get_common_prefix_first_n(ctx, slot.prompt_tokens, n_c, true);
                     drop = (int32_t) pfx.first != n_c;
                 }
@@ -4111,7 +4144,7 @@ void server_context::apply_checkpoint(server_slot & slot) {
 
                 if (!do_reset) {
                     pos_next = std::min(pos_next, std::max(it->pos_min + 1, it->pos_max));
-                    slot.n_past = slot.cache_tokens.size_up_to_pos(pos_next);
+                    slot.n_past = slot.cache_tokens.size_up_to_pos(std::max<llama_pos>(0, pos_next - pos_base));
                     auto prefix = slot.cache_tokens.get_common_prefix_first_n(ctx, slot.prompt_tokens, slot.n_past, true);
                     slot.n_past_prompt = prefix.second;
 
@@ -4124,12 +4157,13 @@ void server_context::apply_checkpoint(server_slot & slot) {
                             SLT_WRN(slot, "checkpoint boundary mismatch, rewinding n_past from %d to %d\n",
                                 slot.n_past, (int) prefix.first);
                             slot.n_past = (int32_t) prefix.first;
-                            slot.checkpoint_pos = slot.n_past;
-                            pos_next = slot.cache_tokens.pos_next(slot.n_past);
+                            pos_next = pos_base + slot.cache_tokens.pos_next(slot.n_past);
+                            // the last cached KV position, as for a restored checkpoint (its pos_max)
+                            slot.checkpoint_pos = pos_next > 0 ? pos_next - 1 : -1;
                         }
                     } else {
                         slot.checkpoint_pos = it->pos_max;
-                        pos_next = slot.cache_tokens.pos_next(slot.n_past);
+                        pos_next = pos_base + slot.cache_tokens.pos_next(slot.n_past);
 
                         SLT_WRN(slot, "restored context checkpoint took  %.2f ms (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", (ggml_time_us() - t_start) / 1000.0, it->pos_min, it->pos_max, it->n_tokens, slot.n_past, (float)checkpoint_size / 1024 / 1024);
                     }

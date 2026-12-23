@@ -1936,6 +1936,19 @@ static void test_object_methods(testing & t) {
         "{\"a\": 3, \"b\": 5, \"c\": 2}"
     );
 
+    // the cases of ikawrakow/ik_llama.cpp#3111
+    test_template(t, "dict() with ** unpacking",
+        "{{ dict({'a': 1}, **{'b': 2})['b'] }}",
+        json::object(),
+        "2"
+    );
+
+    test_template(t, "dict() with ** unpacking overrides",
+        "{{ dict({'a': 1}, **{'a': 3, 'b': 2})['a'] }}",
+        json::object(),
+        "3"
+    );
+
     test_template(t, "dict from dict and ** of a mapping",
         "{% set o = dict(obj, **{'b': 5, 'c': 2}) %}{{ o|tojson }}",
         {{"obj", {{"a", 3}, {"b", 1}}}},

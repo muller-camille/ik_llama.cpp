@@ -1238,6 +1238,8 @@ int main(int argc, char ** argv) {
                 {"vision", ctx_server.chat_params.allow_image},
                 {"audio",  ctx_server.chat_params.allow_audio},
             } },
+            // the text a client puts in a prompt where an image or a sound goes (ikawrakow/ik_llama.cpp#3111)
+            { "media_marker",                get_media_marker() },
             { "n_ctx",                       ctx_server.n_ctx },
             { "cors_proxy_enabled",          ctx_server.params_base.webui_mcp_proxy},
 
@@ -1268,7 +1270,8 @@ int main(int argc, char ** argv) {
                 {"vision", ctx_server.chat_params.allow_image},
                 {"audio",  ctx_server.chat_params.allow_audio},
             } },
-             { "n_ctx",                       ctx_server.n_ctx }
+            { "media_marker",                get_media_marker() },
+            { "n_ctx",                       ctx_server.n_ctx }
         };
         res.set_content(data.dump(), "application/json; charset=utf-8");
     };
