@@ -407,6 +407,8 @@ passe() {
         */*) args+=(-tb "${t#*/}") ;;
     esac
     [ -z "$MIRROR" ] || args+=(--numa-mirror "$MIRROR")
+    # des fichiers découpés par llama-numa-split (COPIES=shard de deepseek.sh) ne se lisent qu'avec --numa-shard
+    [ -z "$MIRROR" ] || [ ! -e "$MODEL.ikshard" ] || args+=(--numa-shard)
     # le réglage du drafter : celui de SPEC, ou d'un SPEC=<réglage> parmi les réglages
     local spec=$SPEC
     case $var in

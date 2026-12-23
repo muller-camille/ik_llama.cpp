@@ -15,6 +15,12 @@
 #            charge qu'une sur une machine à deux sockets, répartie sur les deux : il faut alors 277 Gio de
 #            moins, et la vitesse n'est plus celle qui a été mesurée. Avec ce modèle : 277 Gio par copie,
 #            plus 189 Gio pour la table engram, qui n'est chargée qu'une fois, et le drafter.
+#            COPIES=shard (deux nœuds) : les experts, l'essentiel de ces 277 Gio, ne sont plus qu'une fois en
+#            mémoire. Chaque socket en garde la moitié des lignes, dans son RAM disk, et ne calcule qu'elles
+#            (option --numa-shard du serveur) ; le reste des poids est copié sur les deux, comme avec COPIES=2.
+#            llama-numa-split découpe les fichiers depuis NFS la première fois (et après un changement du
+#            modèle), puis le script les reprend tels quels. Revenir à COPIES=2 recopie les fichiers entiers.
+#            Pas encore mesuré : ni la vitesse, ni la mémoire gagnée (llama-numa-split l'affiche).
 #   RESERVE  mémoire en Gio à laisser libre après le chargement, pour le serveur et le système : 16 par
 #            défaut. Le script compte ce qui reste à charger et s'arrête avant de commencer si cela ne
 #            tient pas dans la mémoire disponible moins cette réserve (FORCER=1 charge quand même). Le
@@ -164,9 +170,13 @@ CACHE_DISK=${CACHE_DISK:-120G}
 [ -x "$IK_DIR/llama-server" ] || { echo "llama-server introuvable dans $IK_DIR"; exit 1; }
 case $COPIES in
     1) ;;
-    2) [ "$NOEUDS" -ge 2 ] || { echo "COPIES=2 demande deux nœuds de mémoire, cette machine en a $NOEUDS."; exit 1; } ;;
-    *) echo "COPIES vaut 1 ou 2."; exit 1 ;;
+    2|shard) [ "$NOEUDS" -ge 2 ] || { echo "COPIES=$COPIES demande deux nœuds de mémoire, cette machine en a $NOEUDS."; exit 1; } ;;
+    *) echo "COPIES vaut 1, 2 ou shard."; exit 1 ;;
 esac
+if [ "$COPIES" = shard ]; then
+    [ "$M" = "$P" ] || { echo "COPIES=shard découpe le modèle P ($P) : M doit être le même (M=$M)."; exit 1; }
+    [ -x "$IK_DIR/llama-numa-split" ] || { echo "llama-numa-split introuvable dans $IK_DIR : COPIES=shard demande rhel8-b5440 ou plus récent."; exit 1; }
+fi
 [[ $RESERVE =~ ^[0-9]+$ ]] || { echo "RESERVE est un nombre de Gio."; exit 1; }
 [[ $CACHE_RAM =~ ^[0-9]+$ ]] || { echo "CACHE_RAM est un nombre de Mio."; exit 1; }
 case $PARALLEL_TOOLS in 0|1) ;; *) echo "PARALLEL_TOOLS vaut 0 ou 1."; exit 1 ;; esac
@@ -193,7 +203,7 @@ monter() {
     fi
 }
 monter /mnt/ramdisk size=200G,huge=always,mpol=interleave
-if [ "$COPIES" = 2 ]; then
+if [ "$COPIES" != 1 ]; then
     monter /mnt/ds0 size=300G,huge=always,mpol=bind:0
     monter /mnt/ds1 size=300G,huge=always,mpol=bind:1
 else
@@ -206,6 +216,18 @@ case $CACHE_DIR in
     /mnt/dscache|/mnt/dscache/*) monter /mnt/dscache "size=$CACHE_DISK,mpol=interleave,mode=0700,uid=$(id -u),gid=$(id -g)" ;;
 esac
 
+# Les fichiers découpés pour COPIES=shard n'ont pas les experts : ils ne servent qu'à --numa-shard, et rsync les
+# croirait complets (même taille). Sans COPIES=shard, ils sont effacés pour que les fichiers entiers reviennent.
+if [ "$COPIES" != shard ]; then
+    for f in "$NFS"/$P-0000[1-79]-of-00009.gguf; do
+        n=$(basename "$f")
+        if [ -e "/mnt/ds0/$n.ikshard" ] || [ -e "/mnt/ds1/$n.ikshard" ]; then
+            echo "== $n a été découpé pour COPIES=shard : je l'efface de /mnt/ds0 et /mnt/ds1 pour le recopier entier"
+            rm -f -- "/mnt/ds0/$n" "/mnt/ds0/$n.ikshard" "/mnt/ds1/$n" "/mnt/ds1/$n.ikshard"
+        fi
+    done
+fi
+
 # --- la place en mémoire ---------------------------------------------------
 # manque <fichier> <dossier> : les octets à écrire pour que ce fichier soit dans ce dossier (0 s'il y est déjà)
 manque() {
@@ -215,10 +237,30 @@ manque() {
     if [ "$source" = "$cible" ]; then echo 0; else echo "$source"; fi
 }
 A_CHARGER=0
-for f in "$NFS"/$P-0000[1-79]-of-00009.gguf ${DRAFT:+"$NFS/$DRAFT"}; do
-    A_CHARGER=$((A_CHARGER + $(manque "$f" /mnt/ds0)))
-    [ "$COPIES" = 1 ] || A_CHARGER=$((A_CHARGER + $(manque "$f" /mnt/ds1)))
-done
+if [ "$COPIES" = shard ]; then
+    # ce que llama-numa-split écrirait, moins la place des fichiers qu'il remplace (il les efface d'abord)
+    DECOUPE=$("$IK_DIR/llama-numa-split" --check /mnt/ds0 /mnt/ds1 "$NFS"/$P-0000[1-79]-of-00009.gguf 2>/dev/null | awk '/^bytes to write:/ { print $4 }' || true)
+    [[ $DECOUPE =~ ^[0-9]+$ ]] || { echo "llama-numa-split --check a échoué :"; "$IK_DIR/llama-numa-split" --check /mnt/ds0 /mnt/ds1 "$NFS"/$P-0000[1-79]-of-00009.gguf; exit 1; }
+    if [ "$DECOUPE" -gt 0 ]; then
+        for f in "$NFS"/$P-0000[1-79]-of-00009.gguf; do
+            for d in /mnt/ds0 /mnt/ds1; do
+                for g in "$d/$(basename "$f")" "$d/$(basename "$f").ikshard"; do
+                    [ ! -f "$g" ] || DECOUPE=$((DECOUPE - $(du -B1 "$g" | cut -f1)))
+                done
+            done
+        done
+        [ "$DECOUPE" -gt 0 ] || DECOUPE=0
+    fi
+    A_CHARGER=$DECOUPE
+    for f in ${DRAFT:+"$NFS/$DRAFT"}; do
+        A_CHARGER=$((A_CHARGER + $(manque "$f" /mnt/ds0) + $(manque "$f" /mnt/ds1)))
+    done
+else
+    for f in "$NFS"/$P-0000[1-79]-of-00009.gguf ${DRAFT:+"$NFS/$DRAFT"}; do
+        A_CHARGER=$((A_CHARGER + $(manque "$f" /mnt/ds0)))
+        [ "$COPIES" = 1 ] || A_CHARGER=$((A_CHARGER + $(manque "$f" /mnt/ds1)))
+    done
+fi
 [ -z "$MMPROJ" ] || A_CHARGER=$((A_CHARGER + $(manque "$NFS/$MMPROJ" /mnt/ds0)))
 A_CHARGER=$((A_CHARGER + $(manque "$NFS/$P-00008-of-00009.gguf" /mnt/ramdisk/model)))
 DISPONIBLE=$(awk '/^MemAvailable:/ { printf "%d", $2*1024 }' /proc/meminfo)
@@ -232,7 +274,7 @@ if [ "$A_CHARGER" -gt 0 ]; then
         fi
         echo "Le serveur occupe plusieurs dizaines de Gio quand CTX est grand, et Linux l'arrête quand la mémoire manque."
         if [ "$COPIES" = 2 ]; then
-            echo "COPIES=1 ne charge les poids qu'une fois (277 Gio de moins avec ce modèle)."
+            echo "COPIES=shard ne garde les experts qu'une fois, partagés entre les sockets ; COPIES=1 charge tous les poids une fois (277 Gio de moins avec ce modèle)."
         fi
         if [ "$FORCER" != 1 ]; then
             echo "Rien n'a été chargé. RESERVE=<Gio> change la réserve, FORCER=1 charge quand même."
@@ -243,15 +285,28 @@ if [ "$A_CHARGER" -gt 0 ]; then
 fi
 
 # --- chargement (ne recopie que ce qui manque) -----------------------------
-if [ "$COPIES" = 2 ]; then
-    echo "== Poids et drafter vers le socket 0"
+if [ "$COPIES" = shard ]; then
+    echo "== Poids découpés entre les deux sockets (llama-numa-split ; rien à faire s'ils le sont déjà)"
+    "$IK_DIR/llama-numa-split" /mnt/ds0 /mnt/ds1 "$NFS"/$P-0000[1-79]-of-00009.gguf || { echo "Le découpage a échoué."; exit 1; }
+    if [ -n "$DRAFT$MMPROJ" ]; then
+        echo "== Drafter et encodeur d'images, s'ils sont demandés, vers le socket 0"
+        rsync -a --size-only --inplace --info=progress2 ${DRAFT:+"$NFS/$DRAFT"} ${MMPROJ:+"$NFS/$MMPROJ"} /mnt/ds0/
+    fi
+    if [ -n "$DRAFT" ]; then
+        echo "== Drafter vers le socket 1"
+        rsync -a --size-only --inplace --info=progress2 "/mnt/ds0/$DRAFT" /mnt/ds1/
+    fi
 else
-    echo "== Poids et drafter en RAM, une seule copie"
-fi
-rsync -a --size-only --inplace --info=progress2 "$NFS"/$P-0000[1-79]-of-00009.gguf ${DRAFT:+"$NFS/$DRAFT"} ${MMPROJ:+"$NFS/$MMPROJ"} /mnt/ds0/
-if [ "$COPIES" = 2 ]; then
-    echo "== Copie vers le socket 1"
-    rsync -a --size-only --inplace --info=progress2 /mnt/ds0/$P-0000[1-79]-of-00009.gguf ${DRAFT:+"/mnt/ds0/$DRAFT"} /mnt/ds1/
+    if [ "$COPIES" = 2 ]; then
+        echo "== Poids et drafter vers le socket 0"
+    else
+        echo "== Poids et drafter en RAM, une seule copie"
+    fi
+    rsync -a --size-only --inplace --info=progress2 "$NFS"/$P-0000[1-79]-of-00009.gguf ${DRAFT:+"$NFS/$DRAFT"} ${MMPROJ:+"$NFS/$MMPROJ"} /mnt/ds0/
+    if [ "$COPIES" = 2 ]; then
+        echo "== Copie vers le socket 1"
+        rsync -a --size-only --inplace --info=progress2 /mnt/ds0/$P-0000[1-79]-of-00009.gguf ${DRAFT:+"/mnt/ds0/$DRAFT"} /mnt/ds1/
+    fi
 fi
 echo "== Table engram"
 rsync -a --size-only --inplace --info=progress2 "$NFS/$P-00008-of-00009.gguf" /mnt/ramdisk/model/
@@ -295,6 +350,7 @@ fi
 ARGS=(-m "/mnt/ds0/$M-00001-of-00009.gguf"
       -t "$T" -c "$CTX" -cram "$CACHE_RAM" --jinja --swa-compress --host "$HOST" --port "$PORT" --webui "$WEBUI")
 [ "$COPIES" = 1 ] || ARGS+=(--numa-mirror /mnt/ds1)
+[ "$COPIES" != shard ] || ARGS+=(--numa-shard)
 [ -z "$TB" ]      || ARGS+=(-tb "$TB")
 [ -z "$API_KEY" ] || ARGS+=(--api-key "$API_KEY")
 [ -z "$DRAFT" ]   || ARGS+=(-md "/mnt/ds0/$DRAFT" --spec-type "$SPEC")

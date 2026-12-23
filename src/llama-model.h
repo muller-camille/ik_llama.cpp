@@ -662,6 +662,7 @@ struct llama_model {
     llama_files numa_mirror_files;
     llama_mmaps numa_mirror_mappings;
     std::vector<const void *> numa_mirror_addrs; // mappings registered with ggml_numa_mirror_add
+    std::vector<const void *> numa_shard_datas;  // expert weights registered with ggml_numa_shard_add (--numa-shard)
 
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;

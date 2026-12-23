@@ -69,7 +69,7 @@ What it takes: a machine with two sockets and about 780 GiB of free memory for t
 | `API_KEY` | none | key the clients send; required when `HOST` is not this machine only |
 | `HOST`, `PORT` | `127.0.0.1`, `8080` | where the server listens; `0.0.0.0` is every network interface |
 | `P`, `M` | `DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-R8` | model to load, and model to run if it is another one |
-| `COPIES`, `RESERVE` | 2 with two memory nodes or more, else 1; `16` | copies of the weights in RAM (one per socket, or a single one), and the GiB to leave free after loading: the script stops before loading anything when the files do not fit (`FORCER=1` loads anyway) |
+| `COPIES`, `RESERVE` | 2 with two memory nodes or more, else 1; `16` | copies of the weights in RAM (one per socket, or a single one; `shard`: the experts once, half of their rows on each socket, not yet measured), and the GiB to leave free after loading: the script stops before loading anything when the files do not fit (`FORCER=1` loads anyway) |
 | `DRAFT`, `SPEC` | the repacked drafter if it is in `NFS`, `dspark:n_max=4` | drafter file (empty: none) and its setting |
 | `MMPROJ` | empty | file of the image encoder in `NFS` (`mmproj-F16.gguf` from the repository of the model): with it the server accepts images, without it it refuses them. Not tried on this server yet, see [Not measured yet](#not-measured-yet) |
 | `T`, `TB` | one thread per physical core | threads, and threads for batches of tokens if they differ |

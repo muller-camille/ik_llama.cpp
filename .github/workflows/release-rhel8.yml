@@ -34,7 +34,7 @@ env:
   BUILD_IMAGE: docker.io/library/almalinux:8
   TEST_IMAGE: registry.access.redhat.com/ubi8/ubi:8.10
   TEST_MODEL_URL: https://huggingface.co/ggml-org-dev/stories15M/resolve/main/stories15M-q4_0.gguf
-  TOOLS: llama-server llama-cli llama-sweep-bench llama-bench llama-quantize llama-gguf-split
+  TOOLS: llama-server llama-cli llama-sweep-bench llama-bench llama-quantize llama-gguf-split llama-numa-split
   # for the optional test of harness.sh: Node.js from nodejs.org and DeepSeek Harness from npm
   NODE_VERSION: 24.22.3
   DSH_VERSION: 0.2.2-rc.5

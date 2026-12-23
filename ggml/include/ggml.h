@@ -980,6 +980,25 @@ extern "C" {
     GGML_API bool    ggml_numa_mirror_add(const void * addr, size_t size, const void * copy);
     GGML_API void    ggml_numa_mirror_remove(const void * addr);
 
+    // NUMA shard (--numa-shard): the rows of a 3D expert weight are split between two NUMA nodes, each of which
+    // keeps only its own rows, packed in memory of its own. Thread ith works for node ith % 2 (as for the mirror)
+    // and computes only that node's rows of each expert, in GGML_OP_MUL_MAT_ID and GGML_OP_MOE_FUSED_UP_GATE.
+    // The tensor's own data is not read: any other operation on it aborts.
+    struct ggml_numa_shard_desc {
+        const void * data;     // the tensor's data pointer (the graph's src0, src0_1 or src0_2)
+        size_t       nbytes;   // ggml_nbytes of the tensor
+        int64_t      unit;     // rows of one matrix of an expert: ne01, or ne01/2 for a merged gate/up tensor
+        int          n_halves; // 1, or 2 for a merged gate/up tensor (gate rows first, then up rows)
+        int64_t      row0[2];  // node k computes rows [row0[k], row0[k] + nrows[k]) of each matrix (multiples of 16)
+        int64_t      nrows[2];
+        const void * base[2];  // node k's rows of expert e start at base[k] + e*nb02[k]; with two halves, the
+        size_t       nb02[2];  //   second half's rows follow the first half's, at + nb02[k]/2
+    };
+    // false when this build cannot use it (it needs the IQK kernels and expert chunking) or the table is full
+    GGML_API bool    ggml_numa_shard_add(const struct ggml_numa_shard_desc * desc);
+    GGML_API void    ggml_numa_shard_remove(const void * data);
+    GGML_API bool    ggml_numa_shard_supported(void);
+
     GGML_API void    ggml_print_object (const struct ggml_object * obj);
     GGML_API void    ggml_print_objects(const struct ggml_context * ctx);
 
