@@ -1110,7 +1110,8 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
 
     if (n_swa > 0 && mask) {
         constexpr int kMinBatch = 256;
-        int ntokens = std::max(kMinBatch, neq1);
+        // a chunk's worth more than the batch: the keys can end in padding (ikawrakow/ik_llama.cpp#3138)
+        int ntokens = std::max(kMinBatch, neq1 + kMinBatch - 2);
         int nblock  = (ntokens + n_swa + kMinBatch - 1)/kMinBatch;
         int first   = nek1 - nblock*kMinBatch;
         if (first > 0) {
