@@ -32303,6 +32303,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         /*.abort_callback          =*/ NULL,
         /*.abort_callback_data     =*/ NULL,
         /*.current_chunk           =*/ 0,
+        /*.node_chunk              =*/ { { 0 } },
         /*.ec                      =*/ GGML_STATUS_SUCCESS,
         /*.prof                    =*/ ggml_prof_begin(cgraph, n_threads),
         /*.prof_t0                 =*/ 0,

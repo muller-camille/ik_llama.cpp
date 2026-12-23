@@ -175,7 +175,7 @@ case $COPIES in
 esac
 if [ "$COPIES" = shard ]; then
     [ "$M" = "$P" ] || { echo "COPIES=shard découpe le modèle P ($P) : M doit être le même (M=$M)."; exit 1; }
-    [ -x "$IK_DIR/llama-numa-split" ] || { echo "llama-numa-split introuvable dans $IK_DIR : COPIES=shard demande rhel8-b5440 ou plus récent."; exit 1; }
+    [ -x "$IK_DIR/llama-numa-split" ] || { echo "llama-numa-split introuvable dans $IK_DIR : COPIES=shard demande rhel8-b5441 ou plus récent."; exit 1; }
 fi
 [[ $RESERVE =~ ^[0-9]+$ ]] || { echo "RESERVE est un nombre de Gio."; exit 1; }
 [[ $CACHE_RAM =~ ^[0-9]+$ ]] || { echo "CACHE_RAM est un nombre de Mio."; exit 1; }
