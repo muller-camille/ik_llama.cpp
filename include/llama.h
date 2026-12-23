@@ -484,6 +484,8 @@ extern "C" {
         bool defer_experts;    // defer expert mmap residency to speed up model loading (Linux only)
         bool defer_ple;        // keep sparse tables (PLE, engram) on the file instead of resident in memory (Linux and Windows only)
         bool swa_compress;     // must match llama_context_params::swa_compress; the fit also assumes that context's n_ubatch
+        bool numa_shard;       // the model files were split by llama_numa_split_file: numa_mirror names the second node's
+                               // directory, and each node computes its own rows of the expert weights
     };
 
     enum llama_moe_cache_policy {
@@ -863,6 +865,13 @@ extern "C" {
     LLAMA_API bool llama_supports_ctx_shift(const struct llama_context * ctx);
 
     LLAMA_API const char * llama_model_arch_string(const struct llama_model * model);
+
+    // --numa-shard: split the GGUF file src between two NUMA nodes, into the directories dir0 and dir1. Each gets a
+    // copy of src without the data of the expert weights (a sparse file of the same size) and <name>.ikshard, with
+    // that node's rows of them. Returns 0 when the files are there and match src (after writing them if needed), 1 when
+    // they do not and check_only is set, -1 on error. bytes_to_write: what the split writes, 0 if nothing is to be done.
+    LLAMA_API int llama_numa_split_file(const char * src, const char * dir0, const char * dir1, bool check_only,
+                                        uint64_t * bytes_to_write);
 
     // Returns 0 on success
     LLAMA_API uint32_t llama_model_quantize(

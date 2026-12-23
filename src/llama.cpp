@@ -22,6 +22,7 @@
 #include "llama-sampling.h"
 #include "llama-arch.h"
 #include "llama-mmap.h"
+#include "llama-numa-shard.h"
 #include "llama-model-loader.h"
 #include "llama-model.h"
 #include "llama-build-context.h"
@@ -431,6 +432,9 @@ static const char * llama_expert_gating_func_name(llm_expert_gating_func_type ty
 }
 
 llama_model::~llama_model() {
+    for (const void * data : numa_shard_datas) {
+        ggml_numa_shard_remove(data);
+    }
     for (const void * addr : numa_mirror_addrs) {
         ggml_numa_mirror_remove(addr);
     }
@@ -5840,9 +5844,180 @@ static bool llm_same_file_samples(int fd_a, int fd_b, size_t size) {
 }
 #endif
 
+#ifdef __linux__
+#include <sys/vfs.h>
+
+// a file on a RAM disk (tmpfs) that takes less memory than half its size: one written by llama_numa_split_file(),
+// with holes where the data of its expert weights was
+static bool llm_numa_split_hollow(int fd) {
+    struct stat st;
+    struct statfs sf;
+    return fstat(fd, &st) == 0 && fstatfs(fd, &sf) == 0 && sf.f_type == 0x01021994 /* TMPFS_MAGIC */ &&
+        st.st_size > (1ll << 30) && (uint64_t) st.st_blocks * 512 < (uint64_t) st.st_size / 2;
+}
+
+// whether path is a model file split by llama_numa_split_file(), and its expert weights are in part files
+static bool llm_numa_split_file(const std::string & path, int fd) {
+    llama_numa_part_header ph;
+    return (llama_numa_part_read_header(llama_numa_part_path(path), ph) && ph.n_tensors > 0) || llm_numa_split_hollow(fd);
+}
+#endif
+
+// A model file split by llama_numa_split_file() does not hold the data of its expert weights: without --numa-shard
+// the model would compute with zeros in their place.
+static void llm_numa_shard_check(const llama_model_loader & ml, const llama_model & model, const llama_model_params & params) {
+#ifdef __linux__
+    if (params.numa_shard) {
+        if (!params.numa_mirror || !params.numa_mirror[0]) {
+            throw std::runtime_error("--numa-shard needs --numa-mirror DIR: the directory of the second node's files");
+        }
+        if (params.use_mlock) {
+            throw std::runtime_error("--numa-shard cannot be used with --mlock: locking the split model files in memory would fill their holes");
+        }
+        bool mapped = false;
+        for (const auto & mapping : model.mappings) {
+            mapped = mapped || (mapping && !mapping->is_anonymous());
+        }
+        if (!mapped) {
+            throw std::runtime_error("--numa-shard needs the model files mapped: not with --no-mmap, -rtr or -thp");
+        }
+        return;
+    }
+    for (const auto & file : ml.files) {
+        if (llm_numa_split_file(file->get_path(), file->file_id())) {
+            throw std::runtime_error(format("%s was split by llama-numa-split: its expert weights are in its part files "
+                    "(%s), which only --numa-shard reads. Start with --numa-shard and --numa-mirror, or copy the model file again.",
+                    file->get_path().c_str(), LLAMA_NUMA_PART_SUFFIX));
+        }
+    }
+#else
+    (void) ml; (void) model;
+    if (params.numa_shard) {
+        throw std::runtime_error("--numa-shard is only supported on Linux");
+    }
+#endif
+}
+
+#ifdef __linux__
+// --numa-shard: register the expert weights of model file fi with the rows of each node in its part file. The model
+// file and its copy in dir were written by llama_numa_split_file(), without the data of these weights.
+static void llm_numa_shard_file(llama_model_loader & ml, llama_model & model, size_t fi, const std::string & dir,
+        std::unordered_set<const void *> & split) {
+    const auto & mapping = model.mappings[fi];
+    const std::string & path = ml.files[fi]->get_path();
+    const size_t slash = path.find_last_of('/');
+    const std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+    const std::string part_path[2] = { llama_numa_part_path(path), llama_numa_part_path(dir + "/" + name) };
+
+    ggml_context * meta = nullptr;
+    gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ &meta };
+    gguf_context * gguf = gguf_init_from_file(path.c_str(), gp);
+    if (!gguf) {
+        throw std::runtime_error(format("--numa-shard: cannot read the header of %s", path.c_str()));
+    }
+    llama_numa_shard_layout layout;
+    llama_numa_shard_layout_make(gguf, meta, layout);
+    gguf_free(gguf);
+    ggml_free(meta);
+
+    llama_numa_part_header ph[2];
+    const bool have[2] = { llama_numa_part_read_header(part_path[0], ph[0]), llama_numa_part_read_header(part_path[1], ph[1]) };
+    if (layout.tensors.empty()) {
+        return; // nothing to split in this file: it is mirrored whole
+    }
+    if (!have[0] && !have[1]) {
+        for (const std::string & p : { path, dir + "/" + name }) {
+            const int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC);
+            const bool hollow = fd >= 0 && llm_numa_split_hollow(fd);
+            if (fd >= 0) {
+                close(fd);
+            }
+            if (hollow) {
+                throw std::runtime_error(format("--numa-shard: %s was split but its part file %s is gone: split it again "
+                        "with llama-numa-split", p.c_str(), llama_numa_part_path(p).c_str()));
+            }
+        }
+        LLAMA_LOG_WARN("%s: %s was not split (no %s): its expert weights are read from both copies, as with --numa-mirror\n",
+                __func__, name.c_str(), LLAMA_NUMA_PART_SUFFIX);
+        return;
+    }
+    // from the file: the loader has unmapped the header from the mapping
+    std::vector<char> head(layout.data_offset);
+    if (pread(ml.files[fi]->file_id(), head.data(), head.size(), 0) != (ssize_t) head.size()) {
+        throw std::runtime_error(format("--numa-shard: cannot read the header of %s", path.c_str()));
+    }
+    const uint64_t header_hash = llama_numa_hash(head.data(), head.size());
+    for (int k = 0; k < 2; ++k) {
+        const char * why = !have[k] ? "missing" :
+            ph[k].version != LLAMA_NUMA_PART_VERSION ? "written by another version" :
+            ph[k].node != (uint32_t) k ? "the part of the other node" :
+            ph[k].header_hash != header_hash || ph[k].source_size != ml.files[fi]->size() ? "made from another model file" :
+            ph[k].layout_hash != layout.hash || ph[k].n_tensors != layout.tensors.size() || ph[k].part_size != layout.part_size[k]
+                ? "split another way" : nullptr;
+        if (why) {
+            throw std::runtime_error(format("--numa-shard: %s is %s: split %s again with llama-numa-split",
+                    part_path[k].c_str(), why, name.c_str()));
+        }
+    }
+
+    const char * base[2];
+    for (int k = 0; k < 2; ++k) {
+        auto file = std::make_unique<llama_file>(part_path[k].c_str(), "rb");
+        if (file->size() != layout.part_size[k]) {
+            throw std::runtime_error(format("--numa-shard: %s is cut short: split %s again with llama-numa-split",
+                    part_path[k].c_str(), name.c_str()));
+        }
+        auto map = std::make_unique<llama_mmap>(file.get(), 0, true, false);
+        base[k] = (const char *) map->addr();
+        model.numa_mirror_files.emplace_back(std::move(file));
+        model.numa_mirror_mappings.emplace_back(std::move(map));
+    }
+
+    size_t n_bytes = 0;
+    for (const auto & t : layout.tensors) {
+        ggml_tensor * cur = nullptr;
+        for (const auto & it : model.tensors_by_name) {
+            if (it.first == t.name) {
+                cur = it.second;
+                break;
+            }
+        }
+        if (!cur) {
+            continue; // not loaded (a layer that is not used)
+        }
+        if (cur->data != (const char *) mapping->addr() + t.offs || cur->type != t.type ||
+                cur->ne[0] != t.ne[0] || cur->ne[1] != t.ne[1] || cur->ne[2] != t.ne[2]) {
+            throw std::runtime_error(format("--numa-shard: %s is not used as it is in %s (copied, merged or repacked "
+                    "while loading?): its rows would not be found", t.name.c_str(), name.c_str()));
+        }
+        ggml_numa_shard_desc desc = {};
+        desc.data     = cur->data;
+        desc.nbytes   = ggml_nbytes(cur);
+        desc.unit     = t.unit;
+        desc.n_halves = t.n_halves;
+        for (int k = 0; k < 2; ++k) {
+            desc.row0[k]  = t.row0[k];
+            desc.nrows[k] = t.nrows[k];
+            desc.base[k]  = base[k] + t.part_offs[k];
+            desc.nb02[k]  = t.part_nb02[k];
+        }
+        if (!ggml_numa_shard_add(&desc)) {
+            throw std::runtime_error(format("--numa-shard: cannot register %s%s", t.name.c_str(),
+                    ggml_numa_shard_supported() ? "" : " (this build has no IQK kernels or no expert chunking)"));
+        }
+        model.numa_shard_datas.push_back(cur->data);
+        split.insert(cur->data);
+        n_bytes += t.nbytes;
+    }
+    LLAMA_LOG_INFO("%s: %s: %zu expert weights (%.2f GiB) split between the two nodes: %.2f GiB in %s, %.2f GiB in %s\n",
+            __func__, name.c_str(), layout.tensors.size(), n_bytes / 1073741824.0,
+            layout.part_size[0] / 1073741824.0, part_path[0].c_str(), layout.part_size[1] / 1073741824.0, part_path[1].c_str());
+}
+#endif
+
 // --numa-mirror: map the copies of the model files found in the given directories, one directory per extra NUMA node.
 // The matrix multiplications then read the copy that belongs to the calling thread (see ggml_numa_mirror_add).
-static void llm_numa_mirror_init(llama_model_loader & ml, llama_model & model, const std::string & dirs) {
+static void llm_numa_mirror_init(llama_model_loader & ml, llama_model & model, const std::string & dirs, bool shard) {
 #ifdef __linux__
     bool mapped = false;
     for (const auto & mapping : model.mappings) {
@@ -5895,6 +6070,10 @@ static void llm_numa_mirror_init(llama_model_loader & ml, llama_model & model, c
             if (copy_file->size() != file->size() || !llm_same_file_samples(file->file_id(), copy_file->file_id(), file->size())) {
                 throw std::runtime_error(format("--numa-mirror: %s is not a copy of %s", copy_path.c_str(), path.c_str()));
             }
+            if (!shard && llm_numa_split_file(copy_path, copy_file->file_id())) {
+                throw std::runtime_error(format("--numa-mirror: %s was split by llama-numa-split: start with --numa-shard, "
+                        "or copy the model file again", copy_path.c_str()));
+            }
             auto copy = std::make_unique<llama_mmap>(copy_file.get(), 0, true, false);
             copies[fi].back() = (const char *) copy->addr();
             n_bytes += copy->size();
@@ -5910,6 +6089,22 @@ static void llm_numa_mirror_init(llama_model_loader & ml, llama_model & model, c
             LLAMA_LOG_WARN("%s: no copy of the model files in %s\n", __func__, dir.c_str());
         }
         names.push_back(dir);
+    }
+
+    // --numa-shard: the expert weights of the split files are read from the part files of the two nodes
+    std::unordered_set<const void *> split;
+    if (shard) {
+        if (names.size() != 2) {
+            throw std::runtime_error("--numa-shard needs one directory in --numa-mirror: that of the second node");
+        }
+        for (size_t fi = 0; fi < n_files; ++fi) {
+            if (model.mappings[fi] && !model.mappings[fi]->is_anonymous() && copies[fi][0]) {
+                llm_numa_shard_file(ml, model, fi, names[1], split);
+            }
+        }
+        if (split.empty()) {
+            LLAMA_LOG_WARN("%s: --numa-shard: no expert weight is split: every weight is read as with --numa-mirror\n", __func__);
+        }
     }
 
     // copy k belongs to node k: a file that is missing in a directory keeps its own memory in that place
@@ -5939,6 +6134,9 @@ static void llm_numa_mirror_init(llama_model_loader & ml, llama_model & model, c
     for (ggml_context * ctx : model.ctxs) {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
             const char * data = (const char *) t->data;
+            if (split.count(data)) {
+                continue; // a hole in both copies: touching it would take memory for nothing
+            }
             for (size_t fi = 0; fi < n_files && data; ++fi) {
                 const auto & mapping = model.mappings[fi];
                 const char * begin = mapping ? (const char *) mapping->addr() : nullptr;
@@ -6092,8 +6290,11 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
             return -2;
         }
 
+        if (!params.dry_run) {
+            llm_numa_shard_check(ml, model, params);
+        }
         if (params.numa_mirror && params.numa_mirror[0] && !params.dry_run) {
-            llm_numa_mirror_init(ml, model, params.numa_mirror);
+            llm_numa_mirror_init(ml, model, params.numa_mirror, params.numa_shard);
         }
 
         const enum llama_mtp_package mtp_package = llama_model_mtp_package(&model);
@@ -6197,18 +6398,29 @@ static void llama_kv_prev_tokens(const llama_kv_cache & kv, const llama_batch & 
             }
         }
     }
-    // one pass over the cells fills the misses; a decode step misses at most n per sequence
+    // One pass over the cells fills the misses; a decode step misses at most n per sequence. Those are the tokens
+    // just before the batch, written last, in the cells just below kv.head: the scan walks down from there and
+    // stops once they are found, then, if some are still missing, goes over the cells from kv.head up. Walking up
+    // from cell 0, it went over every cell of the conversation on every decode step, on one thread between two
+    // graphs (ikawrakow/ik_llama.cpp#3084 does the same from the highest used cell, which this cache does not
+    // keep). A (seq, pos) pair is in at most one cell, so the order of the scan does not change the result.
     if (!missing.empty()) {
-        for (uint32_t c = 0; c < kv.size; ++c) {
+        auto visit = [&](uint32_t c) {
             const auto & cell = kv.cells[c];
-            if (cell.pos < 0 || cell.tok < 0) continue;
+            if (cell.pos < 0 || cell.tok < 0) return;
             for (const llama_seq_id s : cell.seq_id) {
                 const int64_t k = key(s, cell.pos);
                 if (missing.erase(k)) {
                     tokens[k] = cell.tok;
                 }
             }
-            if (missing.empty()) break;
+        };
+        const uint32_t head = std::min<uint32_t>(kv.head, kv.size);
+        for (uint32_t c = head; c > 0 && !missing.empty(); --c) {
+            visit(c - 1);
+        }
+        for (uint32_t c = head; c < kv.size && !missing.empty(); ++c) {
+            visit(c);
         }
     }
     for (uint32_t i = 0; i < n_tokens; ++i) {
@@ -9393,6 +9605,7 @@ struct llama_model_params llama_model_default_params() {
         /*.defer_experts               =*/ false,
         /*.defer_ple                   =*/ false,
         /*.swa_compress                =*/ false,
+        /*.numa_shard                  =*/ false,
     };
 
 #ifdef GGML_USE_METAL
@@ -10676,7 +10889,10 @@ struct llama_context * llama_init_from_model(
         LLAMA_LOG_INFO("%s: enabling only_active_experts scheduling\n", __func__);
         ggml_backend_sched_set_only_active_experts(ctx->sched, true);
     }
-    if (params.prefetch_experts) {
+    if (params.prefetch_experts && !model->numa_shard_datas.empty()) {
+        // the read-ahead would read the holes of the split model files, and fill them
+        LLAMA_LOG_WARN("%s: MoE expert read-ahead (prefetch_experts) is not used with --numa-shard\n", __func__);
+    } else if (params.prefetch_experts) {
         LLAMA_LOG_INFO("%s: enabling MoE expert read-ahead (prefetch_experts), %s\n", __func__,
                 ggml_backend_prefetch_init(params.prefetch_experts_threads) ? "threaded populate engine" : "madvise fallback");
         for (const auto & mapping : model->mappings) {

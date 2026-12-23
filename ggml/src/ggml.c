@@ -3255,6 +3255,9 @@ struct ggml_compute_state_shared {
 
     atomic_int current_chunk; // currently processing chunk during mul_mat, shared between all the threads
 
+    // --numa-shard: the next chunk of the expert rows of each node, one cache line each
+    struct { atomic_int v; char pad[64 - sizeof(atomic_int)]; } node_chunk[2];
+
     enum ggml_status ec;
 
     struct ggml_prof_group * prof; // the profile to add to, NULL: no timing (see GGML_PROFILE)
@@ -5466,6 +5469,156 @@ static const void * ggml_numa_mirror_find(const void * data, int ith) {
 static inline const void * ggml_numa_local(const void * data, int ith) {
     return atomic_load(&g_numa_mirror_live) > 0 ? ggml_numa_mirror_find(data, ith) : data;
 }
+
+//
+// NUMA shard: the rows of an expert weight split between two nodes (see ggml_numa_shard_desc)
+//
+
+#define GGML_NUMA_SHARD_MAX 4096
+
+struct ggml_numa_shard_slot {
+    struct ggml_numa_shard_desc desc;
+    atomic_int live;
+};
+
+// as for the mirror: a slot is filled before g_numa_shard_n covers it and is never reused
+static struct ggml_numa_shard_slot g_numa_shard[GGML_NUMA_SHARD_MAX];
+static atomic_int g_numa_shard_n;    // slots handed out
+static atomic_int g_numa_shard_live; // slots in use
+
+// the live slots by address, for a binary search: rebuilt by add and remove, which happen while a model is loaded or
+// freed, not while it computes
+static const struct ggml_numa_shard_desc * g_numa_shard_sorted[GGML_NUMA_SHARD_MAX];
+static int g_numa_shard_sorted_n;
+
+static int ggml_numa_shard_cmp(const void * a, const void * b) {
+    const char * pa = (const char *) (*(const struct ggml_numa_shard_desc * const *) a)->data;
+    const char * pb = (const char *) (*(const struct ggml_numa_shard_desc * const *) b)->data;
+    return pa < pb ? -1 : pa > pb ? 1 : 0;
+}
+
+// in the critical section
+static void ggml_numa_shard_sort(void) {
+    int m = 0;
+    const int n = atomic_load(&g_numa_shard_n);
+    for (int i = 0; i < n; ++i) {
+        if (atomic_load(&g_numa_shard[i].live)) {
+            g_numa_shard_sorted[m++] = &g_numa_shard[i].desc;
+        }
+    }
+    qsort(g_numa_shard_sorted, m, sizeof(g_numa_shard_sorted[0]), ggml_numa_shard_cmp);
+    g_numa_shard_sorted_n = m;
+}
+
+bool ggml_numa_shard_supported(void) {
+#if GGML_USE_IQK_MULMAT && defined(GGML_EXPERT_CHUNKING)
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool ggml_numa_shard_add(const struct ggml_numa_shard_desc * desc) {
+    if (!ggml_numa_shard_supported() || !desc || !desc->data || desc->nbytes == 0 ||
+        (desc->n_halves != 1 && desc->n_halves != 2) || desc->unit <= 0) {
+        return false;
+    }
+    for (int k = 0; k < 2; ++k) {
+        if (!desc->base[k] || desc->row0[k] < 0 || desc->nrows[k] <= 0 || desc->row0[k] % 16 || desc->nrows[k] % 16 ||
+            desc->row0[k] + desc->nrows[k] > desc->unit) {
+            return false;
+        }
+    }
+    bool ok = false;
+    ggml_critical_section_start();
+    const int n = atomic_load(&g_numa_shard_n);
+    bool taken = false;
+    for (int i = 0; i < n; ++i) {
+        taken = taken || (atomic_load(&g_numa_shard[i].live) && g_numa_shard[i].desc.data == desc->data);
+    }
+    if (!taken && n < GGML_NUMA_SHARD_MAX) {
+        g_numa_shard[n].desc = *desc;
+        atomic_store(&g_numa_shard[n].live, 1);
+        atomic_store(&g_numa_shard_n, n + 1);
+        ggml_numa_shard_sort();
+        atomic_fetch_add(&g_numa_shard_live, 1);
+        ok = true;
+    }
+    ggml_critical_section_end();
+    return ok;
+}
+
+void ggml_numa_shard_remove(const void * data) {
+    ggml_critical_section_start();
+    const int n = atomic_load(&g_numa_shard_n);
+    for (int i = 0; i < n; ++i) {
+        if (atomic_load(&g_numa_shard[i].live) && g_numa_shard[i].desc.data == data) {
+            atomic_store(&g_numa_shard[i].live, 0);
+            atomic_fetch_sub(&g_numa_shard_live, 1);
+        }
+    }
+    ggml_numa_shard_sort();
+    ggml_critical_section_end();
+}
+
+// the split weight whose memory holds this pointer, or NULL
+static const struct ggml_numa_shard_desc * ggml_numa_shard_find_range(const void * data) {
+    if (atomic_load(&g_numa_shard_live) == 0 || !data) {
+        return NULL;
+    }
+    const char * p = (const char *) data;
+    int lo = 0, hi = g_numa_shard_sorted_n; // the last one that starts at or before p
+    while (hi - lo > 1) {
+        const int mid = (lo + hi) / 2;
+        if ((const char *) g_numa_shard_sorted[mid]->data <= p) lo = mid; else hi = mid;
+    }
+    if (hi == 0) {
+        return NULL;
+    }
+    const struct ggml_numa_shard_desc * d = g_numa_shard_sorted[lo];
+    return p >= (const char *) d->data && p < (const char *) d->data + d->nbytes ? d : NULL;
+}
+
+// the split weight whose data is exactly this pointer, or NULL
+static const struct ggml_numa_shard_desc * ggml_numa_shard_find(const void * data) {
+    const struct ggml_numa_shard_desc * d = ggml_numa_shard_find_range(data);
+    return d && d->data == data ? d : NULL;
+}
+
+// A split weight is read only as the weight of the two expert operations, which know where its rows are. Any other
+// use would read memory that does not hold them (the holes of the split model files): stop before computing.
+static void ggml_numa_shard_check_graph(const struct ggml_cgraph * cgraph) {
+    if (atomic_load(&g_numa_shard_live) == 0) {
+        return;
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const struct ggml_tensor * node = cgraph->nodes[i];
+        if (ggml_is_noop(node)) {
+            continue;
+        }
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const struct ggml_tensor * src = node->src[j];
+            if (!src || !src->data || !ggml_numa_shard_find_range(src->data)) {
+                continue;
+            }
+            const bool ok = ggml_numa_shard_find(src->data) != NULL &&
+                ((node->op == GGML_OP_MUL_MAT_ID && j == 0) || (node->op == GGML_OP_MOE_FUSED_UP_GATE && j <= 1));
+            if (!ok) {
+                fprintf(stderr, "%s: --numa-shard: %s (%s) reads the split weight %s as its source %d: only the expert "
+                        "matrix multiplications can read a split weight\n", __func__, node->name, ggml_op_desc(node),
+                        src->name, j);
+                GGML_ABORT("fatal error");
+            }
+        }
+    }
+}
+
+// thread ith works for node ith % 2 (GGML_NUMA_STRATEGY_DISTRIBUTE pins it there, and the mirror reads that copy);
+// its index among that node's threads, and their number
+// (a thread alone computes the rows of both nodes, one after the other)
+static inline int ggml_numa_shard_node(int ith)               { return ith % 2; }
+static inline int ggml_numa_shard_ith (int ith, int nth)      { return nth >= 2 ? ith / 2 : 0; }
+static inline int ggml_numa_shard_nth (int nth, int node)     { return nth >= 2 ? (nth - node + 1) / 2 : 1; }
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -19803,8 +19956,14 @@ static void ggml_compute_forward_mul_mat_id(
         }
     }
 
+    // --numa-shard: each node computes its own rows of the experts, from its own memory
+    const struct ggml_numa_shard_desc * shard = ggml_numa_shard_find(src0->data);
+
     if (ith == 0) {
         atomic_store(&params->shared->current_chunk, nth);
+        for (int k = 0; k < 2; ++k) {
+            atomic_store(&params->shared->node_chunk[k].v, ggml_numa_shard_nth(nth, k));
+        }
     }
 
     ggml_barrier(params->shared);
@@ -19814,6 +19973,58 @@ static void ggml_compute_forward_mul_mat_id(
     if (ne13 == 1 && dst->type == GGML_TYPE_F32) {
         const void * wdata_mm    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size_mm = ggml_row_size(vec_dot_type, ne10);
+
+        if (shard) {
+            // The chunks of node k are its rows of each expert, cut as the chunks of all the rows are below; its
+            // threads take them as the threads of the whole machine do, with a counter of their own.
+            // a merged gate/up weight: both halves of each chunk, the gate rows of the result first
+            GGML_ASSERT(shard->unit*shard->n_halves == ne01);
+            for (int serve = 0; serve < (nth >= 2 ? 1 : 2); ++serve) {
+                const int node     = nth >= 2 ? ggml_numa_shard_node(ith) : serve;
+                const int nth_node = ggml_numa_shard_nth(nth, node);
+                const int64_t nr   = shard->nrows[node];
+                const int cpe      = MAX(1, MIN(nth_node, (int)(nr / 32)));
+
+                int total = 0;
+                for (int a = 0; a < n_as; a++) {
+                    if (matrix_row_counts[a] > 0) total += cpe;
+                }
+                int last_a = 0, last_acc = 0;
+                int chunk_id = ggml_numa_shard_ith(ith, nth);
+                while (chunk_id < total) {
+                    int acc = last_acc, cur_a = -1, local_chunk = 0;
+                    for (int a = last_a; a < n_as; a++) {
+                        if (matrix_row_counts[a] == 0) continue;
+                        if (chunk_id < acc + cpe) {
+                            cur_a = a;
+                            local_chunk = chunk_id - acc;
+                            break;
+                        }
+                        acc += cpe;
+                    }
+                    if (cur_a < 0) {
+                        break;
+                    }
+                    last_a = cur_a;
+                    last_acc = acc;
+
+                    for (int h = 0; h < shard->n_halves; ++h) {
+                        const char * src0_cur = (const char *) shard->base[node] + cur_a*shard->nb02[node] +
+                            h*(shard->nb02[node]/shard->n_halves);
+                        if (!iqk_mul_mat_moe(nr, matrix_row_counts[cur_a], ne00, ne11,
+                                    src0->type, src0_cur, nb01,
+                                    vec_dot_type, (const char *)wdata_mm, row_size_mm,
+                                    (float *)dst->data + h*shard->unit + shard->row0[node], nb1, nb2,
+                                    matrix_rows + cur_a*ne12, local_chunk, cpe)) {
+                            GGML_ABORT("--numa-shard: no IQK kernel for %s (%s) with the split weight %s",
+                                    dst->name, ggml_op_desc(dst), src0->name);
+                        }
+                    }
+                    chunk_id = atomic_fetch_add(&params->shared->node_chunk[node].v, 1);
+                }
+            }
+            return;
+        }
 
         // One chunk per thread and expert. With two the threads wait less at the end of the node (busy 96%
         // instead of 93% with 32 threads on two sockets), but every chunk starts a new run of weights and the
@@ -19868,6 +20079,11 @@ IQK_MulMat_Not_Available0:;
     ggml_barrier(params->shared);
 #endif
 #endif
+    if (shard) {
+        // the generic path reads the tensor's own data, which does not hold the rows
+        GGML_ABORT("--numa-shard: %s (%s) cannot be computed with the split weight %s (%s, ne13 = %d, dst %s)",
+                dst->name, ggml_op_desc(dst), src0->name, ggml_type_name(src0->type), (int) ne13, ggml_type_name(dst->type));
+    }
 
     // compute each matrix multiplication in sequence
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
@@ -20147,10 +20363,32 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
         }
     }
 
+    // --numa-shard: each node computes its own rows of the experts, from its own memory. Both matrices are split
+    // alike, or neither is.
+    const struct ggml_numa_shard_desc * shard   = ggml_numa_shard_find(src0_1->data);
+    const struct ggml_numa_shard_desc * shard_2 = src0_2 ? ggml_numa_shard_find(src0_2->data) : NULL;
+    if (shard || shard_2) {
+        const int64_t unit = src0_2 ? ne01 : ne01/2;
+        const bool ok = shard && (src0_2 ? shard_2 != NULL : shard->n_halves == 2) && shard->unit == unit &&
+            (!src0_2 || (shard_2->n_halves == 1 && shard_2->unit == unit &&
+                         shard_2->row0[0] == shard->row0[0] && shard_2->nrows[0] == shard->nrows[0] &&
+                         shard_2->row0[1] == shard->row0[1] && shard_2->nrows[1] == shard->nrows[1]));
+        if (!ok) {
+            GGML_ABORT("--numa-shard: %s (%s): the up and gate weights %s and %s are not split alike",
+                    dst->name, ggml_op_desc(dst), src0_1->name, src0_2 ? src0_2->name : "(merged)");
+        }
+#if !defined GGML_EXPERT_CHUNKING
+        GGML_ABORT("--numa-shard needs expert chunking (GGML_EXPERT_CHUNKING)");
+#endif
+    }
+
 #if defined GGML_EXPERT_CHUNKING
 
     if (ith == 0) {
         atomic_store(&params->shared->current_chunk, nth);
+        for (int k = 0; k < 2; ++k) {
+            atomic_store(&params->shared->node_chunk[k].v, ggml_numa_shard_nth(nth, k));
+        }
     }
 
     ggml_barrier(params->shared);
@@ -20162,6 +20400,70 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
     const void * wdata_ug    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
     const size_t row_size_ug = ggml_row_size(vec_dot_type, ne10);
     const int64_t nr0_base = src0_2 ? ne01 : ne01/2;
+
+    if (shard) {
+        // as in ggml_compute_forward_mul_mat_id: the chunks of node k are its rows of each expert
+        for (int serve = 0; serve < (nth >= 2 ? 1 : 2); ++serve) {
+            const int node     = nth >= 2 ? ggml_numa_shard_node(ith) : serve;
+            const int nth_node = ggml_numa_shard_nth(nth, node);
+            const int64_t row0 = shard->row0[node];
+            const int64_t nr   = shard->nrows[node];
+            const int cpe      = MAX(1, MIN(nth_node, (int)(nr / 32)));
+
+            int total = 0;
+            for (int a = 0; a < n_as; a++) {
+                if (matrix_row_counts[a] > 0) total += cpe;
+            }
+            int last_a = 0, last_acc = 0;
+            int chunk_id = ggml_numa_shard_ith(ith, nth);
+            while (chunk_id < total) {
+                int acc = last_acc, cur_a = -1, local_chunk = 0;
+                for (int a = last_a; a < n_as; a++) {
+                    if (matrix_row_counts[a] == 0) continue;
+                    if (chunk_id < acc + cpe) {
+                        cur_a = a;
+                        local_chunk = chunk_id - acc;
+                        break;
+                    }
+                    acc += cpe;
+                }
+                if (cur_a < 0) {
+                    break;
+                }
+                last_a = cur_a;
+                last_acc = acc;
+
+                const char *src0_1_cur, *src0_2_cur, *up_b_cur = NULL, *gate_b_cur = NULL;
+                if (src0_2) {
+                    src0_1_cur = (const char *) shard  ->base[node] + cur_a*shard  ->nb02[node];
+                    src0_2_cur = (const char *) shard_2->base[node] + cur_a*shard_2->nb02[node];
+                    up_b_cur   = up_b   ? (const char *)up_b->data   + cur_a*nb41 + row0*up_b->nb[0]   : NULL;
+                    gate_b_cur = gate_b ? (const char *)gate_b->data + cur_a*nb51 + row0*gate_b->nb[0] : NULL;
+                } else {
+                    // the gate rows of the node come first, then its up rows, as in the merged tensor
+                    src0_2_cur = (const char *) shard->base[node] + cur_a*shard->nb02[node];
+                    src0_1_cur = src0_2_cur + shard->nb02[node]/2;
+                    if (up_b) {
+                        GGML_ASSERT(!gate_b);
+                        gate_b_cur = (const char *)up_b->data + cur_a*nb41 + row0*up_b->nb[0];
+                        up_b_cur   = (const char *)up_b->data + cur_a*nb41 + nb41/2 + row0*up_b->nb[0];
+                    }
+                }
+
+                if (!iqk_moe_fused_up_gate(nr, matrix_row_counts[cur_a], ne00, ne11, dst->op_params[0],
+                                    type, src0_1_cur, src0_2_cur, nb01,
+                                    vec_dot_type, (const char *)wdata_ug, row_size_ug,
+                                    up_b_cur, gate_b_cur,
+                                    (float *)dst->data + row0, nb1, nb2,
+                                    matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, local_chunk, cpe)) {
+                    GGML_ABORT("--numa-shard: no IQK kernel for %s (%s) with the split weight %s",
+                            dst->name, ggml_op_desc(dst), src0_1->name);
+                }
+                chunk_id = atomic_fetch_add(&params->shared->node_chunk[node].v, 1);
+            }
+        }
+        return;
+    }
 
     // one chunk per thread and expert, see ggml_compute_forward_mul_mat_id
     const int chunks_per_expert_ug = MAX(1, MIN(nth, (int)(nr0_base / 32)));
@@ -31181,6 +31483,8 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
         n_threads = GGML_DEFAULT_N_THREADS;
     }
 
+    ggml_numa_shard_check_graph(cgraph);
+
     size_t work_size = 0;
 
     struct ggml_cplan cplan;
@@ -31999,6 +32303,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         /*.abort_callback          =*/ NULL,
         /*.abort_callback_data     =*/ NULL,
         /*.current_chunk           =*/ 0,
+        /*.node_chunk              =*/ { { 0 } },
         /*.ec                      =*/ GGML_STATUS_SUCCESS,
         /*.prof                    =*/ ggml_prof_begin(cgraph, n_threads),
         /*.prof_t0                 =*/ 0,

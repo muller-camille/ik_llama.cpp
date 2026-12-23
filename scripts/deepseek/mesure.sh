@@ -75,6 +75,8 @@ ARGS=(-m "$MODEL" -t "$T" -c "$CTX" -cram 100000 --jinja --swa-compress
       -b "$((UBATCH > 2048 ? UBATCH : 2048))" -ub "$UBATCH"
       --api-key "$CLE" --host 127.0.0.1 --port "$PORT")
 [ -z "$MIRROR" ] || ARGS+=(--numa-mirror "$MIRROR")
+# des fichiers découpés par llama-numa-split (COPIES=shard de deepseek.sh) ne se lisent qu'avec --numa-shard
+[ -z "$MIRROR" ] || [ ! -e "$MODEL.ikshard" ] || ARGS+=(--numa-shard)
 [ -z "$DRAFT" ]  || ARGS+=(-md "$DRAFT" --spec-type "$SPEC")
 
 cd "$IK_DIR"

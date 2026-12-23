@@ -493,6 +493,7 @@ struct gpt_params {
     bool defer_ple         = false; // if true, keep the per-layer token embedding on the file (Linux and Windows only)
     std::string ngram_file = "";    // separate GGUF with the n-gram tables (per-layer token embedding, Engram)
     std::string numa_mirror = "";   // directories with copies of the model files, one per extra NUMA node
+    bool        numa_shard  = false; // the model files were split by llama-numa-split (--numa-shard)
     bool prefetch_experts  = false; // if true, stream mmap'd MoE expert weights into the page cache (Linux only)
     int  prefetch_experts_threads = 0; // number of expert prefetch workers (<=0 = auto)
     bool k_cache_hadamard  = false; // if true, use Hadamard transform for the K-cache (only makes sense with quantized cache)

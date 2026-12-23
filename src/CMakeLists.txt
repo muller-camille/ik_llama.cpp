@@ -48,6 +48,8 @@ add_library(llama
             llama-grammar.cpp
             llama-sampling.cpp
             llama-mmap.cpp
+            llama-numa-shard.h
+            llama-numa-shard.cpp
             llama-model-loader.cpp
             llama-load-tensors.cpp
             llama-build-context.h

@@ -2618,6 +2618,13 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         }
         return true;
     }
+    if (arg == "--numa-shard") {
+        params.numa_shard = true;
+        if (params.numa == GGML_NUMA_STRATEGY_DISABLED) {
+            params.numa = GGML_NUMA_STRATEGY_DISTRIBUTE;
+        }
+        return true;
+    }
     if (arg == "--numa") {
         CHECK_ARG
         std::string value(argv[i]);
@@ -3707,6 +3714,9 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
                                                                         "each thread then reads the weights from its own node; implies --numa distribute\n"
                                                                         "place the copies yourself, e.g. on a tmpfs mounted with mpol=bind:N; files without a copy are shared\n"
                                                                         "needs the weights mapped from the files: not with -rtr, -thp or --no-mmap" });
+    options.push_back({ "*",           "       --numa-shard",           "the model files were split between two NUMA nodes by llama-numa-split: each node keeps\n"
+                                                                        "only its rows of the expert weights and computes only them; the other weights are\n"
+                                                                        "mirrored. The model path is node 0's copy, --numa-mirror DIR node 1's. Implies --numa distribute" });
 
     if (llama_supports_gpu_offload()) {
         options.push_back({ "*",           "-ngl,  --gpu-layers N",
@@ -4761,6 +4771,7 @@ struct llama_model_params common_model_params_to_llama(const gpt_params & params
     mparams.defer_ple       = params.defer_ple;
     mparams.ngram_file      = params.ngram_file.empty() ? nullptr : params.ngram_file.c_str();
     mparams.numa_mirror     = params.numa_mirror.empty() ? nullptr : params.numa_mirror.c_str();
+    mparams.numa_shard      = params.numa_shard;
     mparams.swa_compress    = params.swa_compress;
     if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;

@@ -130,6 +130,12 @@ llama_test(test-mamba2)
 
 llama_build(test-numa-mirror.cpp)
 llama_test(test-numa-mirror)
+llama_build(test-numa-shard.cpp)
+llama_test(test-numa-shard)
+if (NOT WIN32)
+    llama_build(test-numa-split.cpp)
+    llama_test(test-numa-split)
+endif()
 
 llama_build(test-flash-attn-threads.cpp)
 llama_test(test-flash-attn-threads)
