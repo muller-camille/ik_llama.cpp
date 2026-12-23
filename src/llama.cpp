@@ -6197,18 +6197,29 @@ static void llama_kv_prev_tokens(const llama_kv_cache & kv, const llama_batch & 
             }
         }
     }
-    // one pass over the cells fills the misses; a decode step misses at most n per sequence
+    // One pass over the cells fills the misses; a decode step misses at most n per sequence. Those are the tokens
+    // just before the batch, written last, in the cells just below kv.head: the scan walks down from there and
+    // stops once they are found, then, if some are still missing, goes over the cells from kv.head up. Walking up
+    // from cell 0, it went over every cell of the conversation on every decode step, on one thread between two
+    // graphs (ikawrakow/ik_llama.cpp#3084 does the same from the highest used cell, which this cache does not
+    // keep). A (seq, pos) pair is in at most one cell, so the order of the scan does not change the result.
     if (!missing.empty()) {
-        for (uint32_t c = 0; c < kv.size; ++c) {
+        auto visit = [&](uint32_t c) {
             const auto & cell = kv.cells[c];
-            if (cell.pos < 0 || cell.tok < 0) continue;
+            if (cell.pos < 0 || cell.tok < 0) return;
             for (const llama_seq_id s : cell.seq_id) {
                 const int64_t k = key(s, cell.pos);
                 if (missing.erase(k)) {
                     tokens[k] = cell.tok;
                 }
             }
-            if (missing.empty()) break;
+        };
+        const uint32_t head = std::min<uint32_t>(kv.head, kv.size);
+        for (uint32_t c = head; c > 0 && !missing.empty(); --c) {
+            visit(c - 1);
+        }
+        for (uint32_t c = head; c < kv.size && !missing.empty(); ++c) {
+            visit(c);
         }
     }
     for (uint32_t i = 0; i < n_tokens; ++i) {
