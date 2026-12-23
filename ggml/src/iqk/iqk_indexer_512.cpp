@@ -47,8 +47,10 @@ struct idx512_plan {
     int    group_size, n_b, n_top_out;   // group_size > 0: groups of rows are chosen first
     int    tile;
     bool   batch;                         // a thread takes whole tokens
+    const struct ggml_tensor * bk;        // the blocks each token keeps (ggml_indexer_topk_set_block_keep), or NULL
+    int    bk_block, bk_words;            // rows of a block, words of a token's bitmap of blocks
     // the slice of a thread, in bytes from its start
-    size_t off_qt, off_w, off_kf, off_keys, off_tmp, off_out, off_group, off_kept, off_score;
+    size_t off_qt, off_w, off_kf, off_keys, off_tmp, off_out, off_group, off_kept, off_score, off_bk;
     size_t per_thread;
     size_t shared;                        // the scores of every token, when the threads share the rows
 };
@@ -99,6 +101,13 @@ bool idx512_make_plan(const struct ggml_tensor * dst, int nth, idx512_plan & p) 
     } else if (p.n_top <= 0 || p.n_kv <= p.n_top) {
         return false;
     }
+    p.bk       = dst->src[7];
+    p.bk_block = p.bk ? (int) dst->op_params[3] : 0;
+    p.bk_words = 0;
+    if (p.bk) {
+        if (select_groups || p.bk->type != GGML_TYPE_I32 || p.bk_block <= 0 || p.bk->ne[1] != q->ne[2]) return false;
+        p.bk_words = ((p.n_kv + p.bk_block - 1)/p.bk_block + 31)/32;
+    }
 
     p.batch = p.n_tok >= nth;
     p.tile  = p.batch ? std::max(1, std::min(k_tile_max, k_tile_rows/p.n_kv)) : 1;
@@ -113,6 +122,7 @@ bool idx512_make_plan(const struct ggml_tensor * dst, int nth, idx512_plan & p) 
     p.off_group = off; off += idx512_pad(sizeof(float)*(p.n_b + 16));
     p.off_kept  = off; off += idx512_pad(sizeof(uint32_t)*((p.n_b + 31)/32));
     p.off_score = off; off += p.batch ? idx512_pad(sizeof(float)*p.tile*p.n_kv) : 0;
+    p.off_bk    = off; off += idx512_pad(sizeof(uint32_t)*p.tile*p.bk_words);
     p.per_thread = off;
     p.shared     = p.batch ? 0 : idx512_pad(sizeof(float)*p.n_tok*p.n_kv);
     return true;
@@ -229,11 +239,62 @@ inline void idx512_unit(const idx512_plan & p, const float * kf, const float * q
     }
 }
 
+// the bitmap of the blocks token iq keeps (ggml_indexer_topk_set_block_keep)
+inline void idx512_block_bits(const idx512_plan & p, int iq, uint32_t * bits) {
+    std::memset(bits, 0, sizeof(uint32_t)*p.bk_words);
+    const int n_blocks = (p.n_kv + p.bk_block - 1)/p.bk_block;
+    const int32_t * ids = (const int32_t *)((const char *) p.bk->data + (size_t) iq*p.bk->nb[1]);
+    for (int j = 0; j < (int) p.bk->ne[0]; ++j) {
+        const int b = ids[j];
+        if (b >= 0 && b < n_blocks) bits[b >> 5] |= 1u << (b & 31);
+    }
+}
+
+// which of the rows ik .. ik+31 are in kept blocks, one bit per row
+inline uint32_t idx512_kept_rows(const idx512_plan & p, const uint32_t * bits, int ik) {
+    auto kept = [bits](int b) { return (bits[b >> 5] >> (b & 31)) & 1u; };
+    const int block = p.bk_block;
+    if (block % k_unit == 0) {
+        return kept(ik/block) ? 0xffffffffu : 0u;   // the unit is in one block
+    }
+    if (k_unit % block == 0) {
+        // the blocks of the unit are side by side in one word of the bitmap (ik is a multiple of 32)
+        const int nb = k_unit/block, b0 = ik/block;
+        const uint32_t blk = (uint32_t) ((bits[b0 >> 5] >> (b0 & 31)) & ((1ull << nb) - 1));
+        if (blk == 0) return 0u;
+        if (blk == (uint32_t) ((1ull << nb) - 1)) return 0xffffffffu;
+        uint32_t rows = 0;
+        for (int j = 0; j < nb; ++j) {
+            if ((blk >> j) & 1u) rows |= (uint32_t) (((1ull << block) - 1) << (j*block));
+        }
+        return rows;
+    }
+    uint32_t rows = 0;
+    for (int r = 0; r < k_unit; ++r) {
+        rows |= kept((ik + r)/block) << r;
+    }
+    return rows;
+}
+
 // The mask of the rows ik .. ik+31 of token iq into s. False when it hides them all: their scores are -inf
-// whatever the keys hold, so nothing has to be multiplied.
-inline bool idx512_mask_unit(const struct ggml_tensor * m, int iq, int ik, float * s) {
+// whatever the keys hold, so nothing has to be multiplied. Rows outside the kept rows (one bit each) are hidden.
+inline bool idx512_mask_unit(const struct ggml_tensor * m, int iq, int ik, float * s, uint32_t kept = 0xffffffffu) {
     const char * row = (const char *) m->data + (size_t) iq*m->nb[1];
     const __m512 ninf = _mm512_set1_ps(-INFINITY);
+    if (kept == 0) {
+        _mm512_storeu_ps(s, ninf);
+        _mm512_storeu_ps(s + 16, ninf);
+        return false;
+    }
+    if (kept != 0xffffffffu) {
+        // the mask as for every row, then -inf over the rows of the blocks that are not kept
+        idx512_mask_unit(m, iq, ik, s);
+        const __m512 a = _mm512_mask_blend_ps((__mmask16) (kept & 0xffff), ninf, _mm512_loadu_ps(s));
+        const __m512 b = _mm512_mask_blend_ps((__mmask16) (kept >> 16),    ninf, _mm512_loadu_ps(s + 16));
+        _mm512_storeu_ps(s, a);
+        _mm512_storeu_ps(s + 16, b);
+        return (_mm512_cmp_ps_mask(a, ninf, _CMP_EQ_OQ) & _mm512_cmp_ps_mask(b, ninf, _CMP_EQ_OQ)) != 0xffff;
+    }
     if (m->type == GGML_TYPE_I32) {
         const int n_visible = *(const int32_t *) row;
         if (ik >= n_visible) {
@@ -419,19 +480,24 @@ void iqk_indexer512(struct ggml_tensor * dst, void * work_buffer, barrier_t barr
 
     if (p.batch) {
         auto score = (float *)(slice + p.off_score);
+        auto bits  = (uint32_t *)(slice + p.off_bk);
         for (int i0 = ith; i0 < p.n_tok; i0 += nth*p.tile) {
             int tok[k_tile_max];
             int nt = 0;
             for (int iq = i0; iq < p.n_tok && nt < p.tile; iq += nth) {
                 idx512_token(p, (const char *) q->data + (size_t) iq*q->nb[2], q->nb[1],
                         (const float *)((const char *) w->data + (size_t) iq*w->nb[1]), qt + nt*qt_size, wt + nt*wt_size);
+                if (p.bk) {
+                    idx512_block_bits(p, iq, bits + (size_t) nt*p.bk_words);
+                }
                 tok[nt++] = iq;
             }
             for (int ik = 0; ik < p.n_kv; ik += k_unit) {
                 bool wanted[k_tile_max];
                 bool any = false;
                 for (int t = 0; t < nt; ++t) {
-                    wanted[t] = idx512_mask_unit(m, tok[t], ik, score + (size_t) t*p.n_kv + ik);
+                    const uint32_t kept = p.bk ? idx512_kept_rows(p, bits + (size_t) t*p.bk_words, ik) : 0xffffffffu;
+                    wanted[t] = idx512_mask_unit(m, tok[t], ik, score + (size_t) t*p.n_kv + ik, kept);
                     any = any || wanted[t];
                 }
                 if (!any) {
@@ -456,12 +522,17 @@ void iqk_indexer512(struct ggml_tensor * dst, void * work_buffer, barrier_t barr
     const int n_unit = p.n_kv/k_unit;
     const int u0 = (int)((int64_t) n_unit*ith/nth);
     const int u1 = (int)((int64_t) n_unit*(ith + 1)/nth);
+    auto bits = (uint32_t *)(slice + p.off_bk);
     for (int iq = 0; iq < p.n_tok && u1 > u0; ++iq) {
         float * score = scores + (size_t) iq*p.n_kv;
         bool have_token = false;
+        if (p.bk) {
+            idx512_block_bits(p, iq, bits);
+        }
         for (int u = u0; u < u1; ++u) {
             const int ik = u*k_unit;
-            if (!idx512_mask_unit(m, iq, ik, score + ik)) {
+            const uint32_t kept = p.bk ? idx512_kept_rows(p, bits, ik) : 0xffffffffu;
+            if (!idx512_mask_unit(m, iq, ik, score + ik, kept)) {
                 continue;
             }
             if (!have_token) {

@@ -741,11 +741,12 @@ bool server_slot::uses_mtp() const {
 }
 
 bool server_slot::has_budget(gpt_params& global_params) {
+    // before the limitless case: get_n_draft_max() caps the drafts at n_remaining - 1, and a request without a limit
+    // kept what a request with one had left (ikawrakow/ik_llama.cpp#3061)
+    n_remaining = -1;
     if (params.n_predict == -1 && global_params.n_predict == -1) {
         return true; // limitless
     }
-
-    n_remaining = -1;
 
     if (params.n_predict != -1) {
         n_remaining = params.n_predict - n_decoded;

@@ -2836,6 +2836,14 @@ extern "C" {
             bool                  select_groups,
             struct ggml_tensor  * top_k_out);
 
+    // Restrict an indexer_topk over rows to the blocks listed for each token in blk_ids [n_top_blocks, n_tokens]
+    // (I32; negative or out-of-range ids are ignored): rows of other blocks score -inf, as a mask of -inf over them
+    // would make them. block_size is the number of rows of a block.
+    GGML_API void ggml_indexer_topk_set_block_keep(
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * blk_ids,
+            int                   block_size);
+
     // Sinkhorn normalization of a flat [S*S, T] batch of S x S matrices into
     // doubly-stochastic form: softmax over columns, then column normalization,
     // then (n_iters - 1) rounds of row + column normalization (ends on columns).

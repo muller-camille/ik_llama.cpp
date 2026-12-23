@@ -21,6 +21,8 @@ struct llama_spec_feature_row_view {
 struct llama_spec_feature_view {
     llama_spec_feature_kind kind = LLAMA_SPEC_FEATURE_NONE;
     int32_t width = 0;
+    // non-null only when it holds every row, in the order of rows (row i at packed_data + i*width)
+    const float * packed_data = nullptr;
     std::vector<llama_spec_feature_row_view> rows;
 };
 

@@ -2685,6 +2685,25 @@ size_t iqk_idx_topk_work_buffer_size(const struct ggml_tensor * dst, int nthread
     return size;
 }
 
+// ggml_indexer_topk_set_block_keep: the rows of token iq outside its listed blocks score -inf, as a mask of -inf over
+// them would make them (the scores of the other rows are what they were)
+static void iqk_indexer_block_keep(const struct ggml_tensor * bk, int block, int iq, int n_kv, float * score,
+        std::vector<uint32_t> & bits) {
+    const int n_blocks = (n_kv + block - 1) / block;
+    bits.assign((n_blocks + 31) / 32, 0u);
+    const int32_t * ids = (const int32_t *)((const char *) bk->data + (size_t) iq*bk->nb[1]);
+    for (int j = 0; j < (int) bk->ne[0]; ++j) {
+        const int b = ids[j];
+        if (b >= 0 && b < n_blocks) bits[b >> 5] |= 1u << (b & 31);
+    }
+    for (int b = 0; b < n_blocks; ++b) {
+        if (!(bits[b >> 5] & (1u << (b & 31)))) {
+            const int j1 = std::min(n_kv, (b + 1)*block);
+            for (int j = b*block; j < j1; ++j) score[j] = -INFINITY;
+        }
+    }
+}
+
 bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t barrier, void * barrier_data, int ith, int nth) {
     if (dst->op != GGML_OP_INDEXER_TOPK) {
         return false;
@@ -2728,6 +2747,10 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
     if (q->ne[2] != w->ne[1]) return false;
     if (q->type != GGML_TYPE_F32) return false;
     if (m->type != GGML_TYPE_F32 && m->type != GGML_TYPE_F16 && m->type != GGML_TYPE_I32) return false;
+    auto bk = dst->src[7];
+    const int bk_block = (int) dst->op_params[3];
+    if (bk && (select_groups || c || bk->type != GGML_TYPE_I32 || bk_block <= 0 || bk->ne[1] != q->ne[2])) return false;
+    std::vector<uint32_t> bk_bits;
 
     if (iqk_indexer512_usable(dst)) {
         // f16 keys with AVX-512: see iqk_indexer_512.cpp
@@ -2927,6 +2950,9 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                 continue;
             }
             for (int j = 0; j < n_kv; ++j) sorted[j] = j;
+            if (bk) {
+                iqk_indexer_block_keep(bk, bk_block, iq, n_kv, score, bk_bits);
+            }
             if (c) {
                 iqk_indexer_mask_row(m, iq, 0, n_kv, score_c);
                 auto idx = (const int32_t *)c->data;
@@ -3045,6 +3071,8 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                 iqk_indexer_mask_row(m, iq, 0, n_kv, score_c);
                 auto idx = (const int32_t *)c->data;
                 for (int j = 0; j < n_kv; ++j) score_c[j] += score[idx[j]];
+            } else if (bk) {
+                iqk_indexer_block_keep(bk, bk_block, iq, n_kv, score_c, bk_bits);
             }
             iqk_bucket_topk(n_kv, n_top_k, score_c, sorted, idx_inf, k_n_bucket, counts, idx_aux);
             std::memcpy((char *)dst->data + dst->nb[1]*iq, sorted, n_top_k*sizeof(int32_t));
