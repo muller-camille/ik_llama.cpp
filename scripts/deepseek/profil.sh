@@ -56,7 +56,9 @@
 #                pas aux autres) ;
 #              - GGML_LAZY_CONCAT=0 recopie le cache en un bloc avant l'attention ; GGML_FA_SKIP_MASKED=0
 #                calcule l'attention sur tout le cache ; GGML_SHARE_ROWS=0, GGML_HC_PROJ=0,
-#                GGML_SERIAL_NODES=0 et IQK_PREFETCH=0 coupent chacun une optimisation de la lecture des poids
+#                GGML_SERIAL_NODES=0 et IQK_PREFETCH=0 coupent chacun une optimisation de la lecture des poids ;
+#              - GGML_NUMA_BARRIER=0 reprend l'attente des threads en un seul niveau : sans lui, les threads
+#                d'un socket s'attendent entre eux, puis un seul par socket attend l'autre (rhel8-b5447)
 #              Hors de la liste par défaut, la demande des poids en avance se règle aussi :
 #              IQK_PREFETCH=<octets>[,<octets>[,<niveau>]] : la distance à laquelle les noyaux demandent les
 #              poids (4096 par défaut), une deuxième demande plus loin, vers le cache L2 (0 = aucune), et le
@@ -175,7 +177,7 @@ if [ "$RAPIDE" = 1 ]; then
     ESSAIS=${ESSAIS:-2}
     LECTURES=${LECTURES:-1}
 fi
-VARS=${VARS-GGML_AMX=0 GGML_AMX_ATTN=1 UBATCH=512 UBATCH=4096 GGML_INDEXER_512=0 GGML_FA_ROW_GROUPS=-1 GGML_LAZY_CONCAT=0 GGML_FA_SKIP_MASKED=0 GGML_SHARE_ROWS=0 GGML_HC_PROJ=0 GGML_SERIAL_NODES=0 IQK_PREFETCH=0}
+VARS=${VARS-GGML_AMX=0 GGML_AMX_ATTN=1 UBATCH=512 UBATCH=4096 GGML_INDEXER_512=0 GGML_FA_ROW_GROUPS=-1 GGML_LAZY_CONCAT=0 GGML_FA_SKIP_MASKED=0 GGML_SHARE_ROWS=0 GGML_HC_PROJ=0 GGML_SERIAL_NODES=0 IQK_PREFETCH=0 GGML_NUMA_BARRIER=0}
 CONTEXTE=${CONTEXTE:-16000}
 CTX=${CTX:-131072}
 UBATCH=${UBATCH:-2048}

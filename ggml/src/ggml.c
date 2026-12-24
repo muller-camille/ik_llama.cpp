@@ -3239,6 +3239,8 @@ struct ggml_context {
     struct ggml_scratch scratch_save;
 };
 
+#define GGML_NUMA_MAX_NODES 8
+
 struct ggml_compute_state_shared {
     const struct ggml_cgraph * cgraph;
     const struct ggml_cplan * cplan;
@@ -3273,6 +3275,19 @@ struct ggml_compute_state_shared {
     char pad0[64];
     atomic_int serial_node;        // thread 0 has reached this node: the serial nodes before it are computed
     char pad1[64];
+
+    // The barrier in two levels (see ggml_barrier_groups): bar_n_groups > 1 when the threads of each NUMA node meet
+    // among themselves first and one per node then meets the others. Set by ggml_barrier_setup; zero otherwise.
+    // Each counter on a pair of cache lines of its own (the adjacent-line prefetcher fetches lines in pairs).
+    struct { atomic_int arrive; char pad_a[128 - sizeof(atomic_int)]; atomic_int release; char pad_r[128 - sizeof(atomic_int)]; }
+        bar_group[GGML_NUMA_MAX_NODES];
+    atomic_int bar_arrive;
+    char       bar_pad_a[128 - sizeof(atomic_int)];
+    atomic_int bar_release;
+    char       bar_pad_r[128 - sizeof(atomic_int)];
+    int        bar_n_groups;
+    int        bar_n_leaders;
+    int        bar_group_nth[GGML_NUMA_MAX_NODES];
 };
 
 struct ggml_compute_state {
@@ -5183,7 +5198,7 @@ static_assert(sizeof(struct ggml_tensor)%GGML_MEM_ALIGN == 0, "ggml_tensor size 
 // NUMA support
 //
 
-#define GGML_NUMA_MAX_NODES 8
+// GGML_NUMA_MAX_NODES: above ggml_compute_state_shared
 #define GGML_NUMA_MAX_CPUS 512
 
 struct ggml_numa_node {
@@ -5258,9 +5273,110 @@ static inline void ggml_barrier_impl(struct ggml_compute_state_shared * shared) 
     }
 }
 
+// The group of the calling thread in the two-level barrier: its NUMA node, ith % n_groups (set when it starts a graph)
+#if defined(_MSC_VER)
+static __declspec(thread) int g_barrier_group;
+#else
+static _Thread_local int g_barrier_group;
+#endif
+
+static inline void ggml_barrier_spin_until_changed(atomic_int * a, int old) {
+    const int n_spin_before_sleep = 100000;
+    while (true) {
+        for (int i = 0; i < n_spin_before_sleep; i++) {
+            if (atomic_load(a) != old) {
+                return;
+            }
+        #if defined(__SSE3__)
+            _mm_pause();
+        #elif defined __ARM_NEON
+            __asm__ __volatile__("isb\n");
+        #endif
+        }
+        sched_yield();
+    }
+}
+
+// A barrier in two levels. With all the threads of two sockets on one counter, every arrival takes its cache line
+// from the other socket and every waiting thread reads it back from there. Here the threads of a node meet on a
+// counter of their own; the last one to arrive meets the last ones of the other nodes, then lets its node go.
+// A thread reads the release count before it arrives, so a release cannot happen unseen in between; the last to
+// arrive resets the arrival count before any release, so that no thread can arrive at the next barrier before it.
+static void ggml_barrier_groups(struct ggml_compute_state_shared * shared) {
+    const int g = g_barrier_group;
+    const int nth_g = shared->bar_group_nth[g];
+    if (nth_g > 1) {
+        atomic_int * arrive  = &shared->bar_group[g].arrive;
+        atomic_int * release = &shared->bar_group[g].release;
+        const int rel_old = atomic_load(release);
+        if (atomic_fetch_add(arrive, 1) != nth_g - 1) {
+            ggml_barrier_spin_until_changed(release, rel_old);
+            return;
+        }
+        atomic_store(arrive, 0);
+    }
+    // the last thread of its node
+    if (shared->bar_n_leaders > 1) {
+        const int rel_old = atomic_load(&shared->bar_release);
+        if (atomic_fetch_add(&shared->bar_arrive, 1) == shared->bar_n_leaders - 1) {
+            atomic_store(&shared->bar_arrive, 0);
+            atomic_fetch_add(&shared->bar_release, 1);
+        } else {
+            ggml_barrier_spin_until_changed(&shared->bar_release, rel_old);
+        }
+    }
+    if (nth_g > 1) {
+        atomic_fetch_add(&shared->bar_group[g].release, 1);
+    }
+}
+
+// GGML_NUMA_BARRIER: unset, the barrier is in two levels when the threads are spread over the NUMA nodes
+// (GGML_NUMA_STRATEGY_DISTRIBUTE on two nodes or more); 0, one level as before; N >= 2, N groups whatever the
+// machine (for checks: thread ith in group ith % N).
+static int ggml_barrier_groups_wanted(void) {
+    static int wanted = -2;
+    if (wanted == -2) {
+        const char * e = getenv("GGML_NUMA_BARRIER");
+        wanted = e && e[0] ? atoi(e) : -1;
+    }
+    if (wanted == 0 || wanted == 1) {
+        return 0;
+    }
+    if (wanted >= 2) {
+        return wanted < GGML_NUMA_MAX_NODES ? wanted : GGML_NUMA_MAX_NODES;
+    }
+    return g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_DISTRIBUTE && g_state.numa.n_nodes >= 2
+        ? (int) g_state.numa.n_nodes : 0;
+}
+
+// once the number of threads is known, before any of them computes
+static void ggml_barrier_setup(struct ggml_compute_state_shared * shared, bool own_affinity) {
+    shared->bar_n_groups  = 0;
+    shared->bar_n_leaders = 0;
+    // own CPU affinity: thread ith is not on node ith % n_nodes any more
+    const int n_groups = own_affinity ? 0 : ggml_barrier_groups_wanted();
+    const int n = shared->n_threads;
+    if (n_groups < 2 || n < 2*n_groups) {
+        return;
+    }
+    for (int g = 0; g < n_groups; ++g) {
+        shared->bar_group_nth[g] = (n - g + n_groups - 1) / n_groups;
+        atomic_store(&shared->bar_group[g].arrive, 0);
+        atomic_store(&shared->bar_group[g].release, 0);
+    }
+    atomic_store(&shared->bar_arrive, 0);
+    atomic_store(&shared->bar_release, 0);
+    shared->bar_n_leaders = n_groups;
+    shared->bar_n_groups  = n_groups;
+}
+
 #ifdef GGML_USE_OPENMP
 static void ggml_barrier(struct ggml_compute_state_shared * shared) {
     if (shared->n_threads == 1) {
+        return;
+    }
+    if (shared->bar_n_groups > 1) {
+        ggml_barrier_groups(shared);
         return;
     }
     if (shared && shared->n_batch > 32) {
@@ -5271,6 +5387,10 @@ static void ggml_barrier(struct ggml_compute_state_shared * shared) {
 }
 #else
 static void ggml_barrier(struct ggml_compute_state_shared * shared) {
+    if (shared->bar_n_groups > 1) {
+        ggml_barrier_groups(shared);
+        return;
+    }
     ggml_barrier_impl(shared);
 }
 #endif
@@ -32152,6 +32272,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
     set_numa_thread_affinity(state->ith);
     set_cpu_thread_affinity(cplan, state->ith); // explicit affinity takes precedence over NUMA
+    g_barrier_group = state->shared->bar_n_groups > 1 ? state->ith % state->shared->bar_n_groups : 0;
 
     struct ggml_compute_params params = {
         /*.ith   =*/ state->ith,
@@ -32325,6 +32446,14 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         /*.pad0                    =*/ { 0 },
         /*.serial_node             =*/ 0,
         /*.pad1                    =*/ { 0 },
+        /*.bar_group               =*/ { { 0 } },
+        /*.bar_arrive              =*/ 0,
+        /*.bar_pad_a               =*/ { 0 },
+        /*.bar_release             =*/ 0,
+        /*.bar_pad_r               =*/ { 0 },
+        /*.bar_n_groups            =*/ 0, // ggml_barrier_setup
+        /*.bar_n_leaders           =*/ 0,
+        /*.bar_group_nth           =*/ { 0 },
     };
     if (state_shared.prof) {
         state_shared.prof_t0 = ggml_prof_ns();
@@ -32354,6 +32483,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
                 // update the number of threads from the actual number of threads that we got from OpenMP
                 n_threads = omp_get_num_threads();
                 state_shared.n_threads = n_threads;
+                ggml_barrier_setup(&state_shared, cplan->cpu_affinity != NULL && cplan->n_cpu_affinity > 0);
             }
 
             struct ggml_compute_state worker = {
@@ -32385,6 +32515,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             .shared = &state_shared,
         };
     }
+    ggml_barrier_setup(&state_shared, cplan->cpu_affinity != NULL && cplan->n_cpu_affinity > 0);
 
     // create thread pool
     for (int j = 1; j < n_threads; ++j) {

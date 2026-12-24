@@ -76,6 +76,7 @@ What it takes: a machine with two sockets and about 780 GiB of free memory for t
 | `CTX` | `131072` | context size in tokens |
 | `UBATCH` | `2048` | tokens of a prompt read together |
 | `GGML_AMX_ATTN` | off | `1` sends the attention of a prompt through Intel AMX too: a prompt of 12,616 tokens read at 452 tokens/s instead of 359. The answer to a request is then another text, see [Not measured yet](#not-measured-yet) |
+| `GGML_NUMA_BARRIER` | on with two sockets | `0`: the threads wait for each other on one counter, as before `rhel8-b5447`, instead of per socket first (not yet measured) |
 | `LLAMA_CKPT_FULL` | off | `1` keeps whole checkpoints of a conversation, as before `rhel8-b5412`, instead of the small ones (see [Not measured yet](#not-measured-yet)) |
 | `CACHE_RAM` | `100000` | MiB of saved conversations the server keeps (`-cram`). When they are in memory and it is not set, the script lowers it to half of what is left after loading, less `RESERVE` (`rhel8-b5415`): on a machine with one socket and 512 GB, about 4 GiB |
 | `CACHE_DIR`, `CACHE_DISK` | empty, `120G` | folder of the saved conversations on a RAM disk (`/mnt/dscache/cache`) or on a local disk, and the size of that RAM disk. The conversations are found again after a restart of the server, with another `CTX` too if they fit in it and `UBATCH` is the same; not after a reboot of the machine |
