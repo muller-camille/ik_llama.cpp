@@ -85,6 +85,11 @@
 #            sur une machine où le modèle prend presque toute la mémoire, 100000 Mio de conversations
 #            mises de côté feraient arrêter le serveur par Linux. La moitié est un choix, pas une mesure :
 #            le reste va au serveur, dont la mémoire n'est pas mesurée sur une telle machine.
+#   CKPT_EVICTION  quels points de reprise d'une conversation le serveur garde quand il en a 32 (option
+#            -ctx-ckpt-e) : vide = celui du serveur, lcp depuis rhel8-b5450 (ceux de la fin des prompts, de
+#            l'endroit où un nouveau prompt quitte le précédent, et d'avant le dernier message ; puis ceux qui
+#            laissent le plus petit trou, compté davantage près de la fin) ; variance = comme avant (des
+#            points espacés régulièrement). Pas encore mesuré.
 #   LLAMA_CKPT_FULL  1 = des points de reprise entiers, comme avant rhel8-b5412. Par défaut un point de reprise
 #            d'une conversation ne recopie plus les lignes compressées de tout ce qui le précède : 30 à
 #            90 Mio au lieu de 1543 à 424 147 tokens (mesuré avec rhel8-b5408), où les 32 points de reprise
@@ -356,6 +361,7 @@ ARGS=(-m "/mnt/ds0/$M-00001-of-00009.gguf"
 [ -z "$DRAFT" ]   || ARGS+=(-md "/mnt/ds0/$DRAFT" --spec-type "$SPEC")
 [ -z "$MMPROJ" ]  || ARGS+=(--mmproj "/mnt/ds0/$MMPROJ")
 [ -z "$CACHE_DIR" ] || ARGS+=(-cram-dir "$CACHE_DIR")
+[ -z "${CKPT_EVICTION:-}" ] || ARGS+=(-ctx-ckpt-e "$CKPT_EVICTION")
 [ "$PARALLEL_TOOLS" = 0 ] || ARGS+=(--parallel-tool-calls)
 ARGS+=(-b "$((UBATCH > 2048 ? UBATCH : 2048))" -ub "$UBATCH")
 echo "== Démarrage du serveur sur $HOST:$PORT, $T threads${TB:+ ($TB pour les lots de tokens)}, modèle $M${MMPROJ:+, images avec $MMPROJ} (Ctrl+C pour l'arrêter)"

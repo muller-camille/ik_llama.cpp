@@ -713,15 +713,14 @@ common_webui common_webui_from_name(const std::string& format) {
 }
 
 common_checkpoint_eviction common_checkpoint_eviction_from_name(const std::string & format) {
-    if (format == "auto") {
-        return COMMON_CHECKPOINT_EVICTION_AUTO;
-    } else if (format == "fifo") {
+    if (format == "fifo") {
         return COMMON_CHECKPOINT_EVICTION_FIFO;
     } else if (format == "variance") {
         return COMMON_CHECKPOINT_EVICTION_VARIANCE;
-    } else {
-        return COMMON_CHECKPOINT_EVICTION_AUTO;
+    } else if (format == "lcp" || format == "auto") {
+        return COMMON_CHECKPOINT_EVICTION_LCP;
     }
+    throw std::invalid_argument("error: unknown checkpoint eviction: " + format + " (use fifo, variance, lcp or auto)");
 }
 
 thinking_tokens thinking_tokens_from_string(const std::string& format) {
@@ -3438,7 +3437,10 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "--ctx-ckpt-live-n N, --ctx-checkpoints-live-n N",           "max checkpoints with resident data when spill is on (default: %d)",params.ctx_checkpoint_ram_live});
     options.push_back({ "*",           "-ctx-ckpt-i N, --ctx-checkpoints-interval N",  "minimum number of tokens between each context checkpoint.  (default: %d, <=0 disable)",params.ctx_checkpoints_interval});
     options.push_back({ "*",           "-ctx-ckpt-t N, --ctx-checkpoints-tolerance N", "the number of tokens before the full prompt to create the checkpoint.  (default: %d, <=0 disable)",params.ctx_checkpoints_tolerance});
-    options.push_back({ "*",           "-ctx-ckpt-e NAME, --ctx-checkpoints-eviction NAME", "Eviction strategy for checkpoint. Accepts fifo, variance and auto. Auto defaults to variance. Variance preserves coverage and maintains uniform interval.  (default: variance)" });
+    options.push_back({ "*",           "-ctx-ckpt-e NAME, --ctx-checkpoints-eviction NAME", "Eviction strategy for checkpoints: fifo, variance, lcp or auto (lcp). variance keeps them evenly spaced. lcp keeps\n"
+                                                                        "the checkpoints at the end of the prompts and where a new prompt leaves the cached one, or before the last chat\n"
+                                                                        "message of a prompt read from its start, and drops the others by the gap they leave, the nearer to the end the more\n"
+                                                                        "it counts; with fewer than 2 checkpoints lcp runs as variance (default: lcp)" });
     options.push_back({ "*",           "-cram, --cache-ram N",          "set the maximum cache size in MiB (default: %d, -1 - no limit, 0 - disable)",params.cache_ram_mib });
     options.push_back({ "*",           "-crs,  --cache-ram-similarity N",           "minimum fraction of a cached entry that must match the new prompt for that entry to be reusable (default: %.2f).",params.cache_ram_similarity });
     options.push_back({ "*",           "-cram-dir DIR, --cache-ram-dir DIR",           "keep the prompt cache as files in DIR, not in the memory of the server: for a directory on a RAM disk. The prompts are still there when the server starts again, and the prompt of each slot is added when it stops. The size limit is that of --cache-ram." });
