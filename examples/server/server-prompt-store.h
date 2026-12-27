@@ -44,6 +44,7 @@ struct server_prompt_store {
         bool    prompt_end;
         const uint8_t * data;
         size_t  size;
+        bool    lcp_root;
     };
     // a context checkpoint read back
     struct ckpt_out {
@@ -51,6 +52,7 @@ struct server_prompt_store {
         int64_t n_tokens;
         bool    prompt_end;
         std::vector<uint8_t> data;
+        bool    lcp_root = false;
     };
     // a conversation in the directory
     struct entry {
@@ -87,7 +89,8 @@ struct server_prompt_store {
         int64_t  n_tokens;
         uint64_t size;
         uint8_t  prompt_end;
-        uint8_t  pad[7];
+        uint8_t  lcp_root;   // a byte of padding before: files written before it read as no root
+        uint8_t  pad[6];
     };
 
     static uint64_t hash(const std::string & s) {
@@ -237,7 +240,7 @@ struct server_prompt_store {
             ckpt_record r;
             memset(&r, 0, sizeof(r));
             r.pos_min = ckpts[i].pos_min; r.pos_max = ckpts[i].pos_max; r.n_tokens = ckpts[i].n_tokens;
-            r.size = ckpts[i].size; r.prompt_end = ckpts[i].prompt_end ? 1 : 0;
+            r.size = ckpts[i].size; r.prompt_end = ckpts[i].prompt_end ? 1 : 0; r.lcp_root = ckpts[i].lcp_root ? 1 : 0;
             ok = put(fd, &r, sizeof(r), at) && put(fd, ckpts[i].data, ckpts[i].size, at + sizeof(r));
             at += sizeof(r) + ckpts[i].size;
         }
@@ -286,6 +289,7 @@ struct server_prompt_store {
             if (!ok) break;
             ckpt_out c;
             c.pos_min = r.pos_min; c.pos_max = r.pos_max; c.n_tokens = r.n_tokens; c.prompt_end = r.prompt_end != 0;
+            c.lcp_root = r.lcp_root != 0;
             // a size that the file cannot hold: not a file of ours any more
             if (r.size > e.ckpt_size) { ok = false; break; }
             c.data.resize(r.size);

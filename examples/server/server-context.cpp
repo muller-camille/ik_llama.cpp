@@ -1,4 +1,5 @@
 #include "server-context.h"
+#include "server-ckpt-lcp.h"
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-task.h"
@@ -462,6 +463,10 @@ void server_context::init() {
         params_base.cache_ram_mib    = 0;
         reuse_forced_off = true;
     }
+    if (params_base.ctx_checkpoints_n < 2 && params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_LCP) {
+        // lcp keeps a root and a prompt-end checkpoint
+        params_base.ctx_checkpoint_eviction = COMMON_CHECKPOINT_EVICTION_VARIANCE;
+    }
 
     if (params_base.cache_ram_mib != 0 && llama_model_supports_partial_kv_reuse(model)) {
         if (params_base.cache_ram_mib < 0) {
@@ -649,8 +654,8 @@ void server_slot::prompt_save(server_prompt_cache& prompt_cache) const {
     llama_state_seq_get_data(ctx, cur->data.data(), cur_size, id, 0);
 }
 
-void server_slot::prompt_load(server_prompt_cache& prompt_cache, const server_tokens& tokens, float min_reusable_fraction) {
-    bool res = prompt_cache.load(server_cached_prompt, tokens, ctx, id, min_reusable_fraction);
+void server_slot::prompt_load(server_prompt_cache& prompt_cache, const server_tokens& tokens, float min_reusable_fraction, bool use_lcp) {
+    bool res = prompt_cache.load(server_cached_prompt, tokens, ctx, id, min_reusable_fraction, use_lcp);
     if (!res) {
         LLAMA_LOG_INFO("failed to load prompt from cache\n");
     }
@@ -668,6 +673,8 @@ void server_slot::reset() {
     stopping_word = "";
     n_past = 0;
     n_past_prompt = 0;
+    n_past_lcp = -1;
+    n_past_msg = -1;
     n_discarded_prompt = 0;
     n_kept_prompt = 0;
     prompt_batch_i0 = -1;
@@ -694,6 +701,7 @@ void server_slot::reset() {
     checkpoint_pos = -1;
     image_just_processed = false;
     do_checkpoint = false;
+    do_checkpoint_lcp = false;
     do_rewind_chekpoint = false;
     if (spec != nullptr) {
         common_speculative_clear_sequence(spec, id);
@@ -1285,7 +1293,8 @@ server_slot* server_context::get_available_slot(const server_task& task) {
             const int64_t t_start = ggml_time_us();
             copy_data_to_cached_prompt(tokens, *ret);
 
-            ret->prompt_load(*prompt_cache, task.tokens, cache_ram_similarity);
+            ret->prompt_load(*prompt_cache, task.tokens, cache_ram_similarity,
+                    params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_LCP);
             prompt_cache->update();
 
             ret->cache_tokens = ret->server_cached_prompt.tokens.clone(); // recover cache tokens
@@ -1344,6 +1353,7 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
     slot.oai_resp_message_id = "msg_" + random_string();
     slot.oai_resp_fc_id.clear();
     slot.params.timings_per_token = json_value(data, "timings_per_token", false);
+    slot.params.n_last_content = json_value(data, "n_last_content", 0);
     slot.params.stream = json_value(data, "stream", false);
     auto stream_opt = json_value(data, "stream_options", json::object());
     slot.params.include_usage = json_value(stream_opt, "include_usage", false);
@@ -2343,6 +2353,7 @@ bool server_context::system_prompt_set(const std::string& sys_prompt) {
         clear_checkpoints_and_spill(slot.server_cached_prompt.checkpoints);
         slot.checkpoint_pos = -1;
         slot.do_checkpoint = false;
+        slot.do_checkpoint_lcp = false;
         slot.do_rewind_chekpoint = false;
         if (slot.ctx_sampling != nullptr) {
             common_sampler_reset(slot.ctx_sampling);
@@ -4278,15 +4289,25 @@ static size_t count_resident_ckpts(const std::list<server_prompt_checkpoint> & c
 static void enforce_checkpoint_memory(server_slot & slot, int cap_total, int ram_live,
         const std::string & dir, common_checkpoint_eviction eviction) {
     auto & ckpts = slot.server_cached_prompt.checkpoints;
+    const bool use_lcp = eviction == COMMON_CHECKPOINT_EVICTION_LCP;
     const bool use_variance = eviction == COMMON_CHECKPOINT_EVICTION_VARIANCE ||
                               eviction == COMMON_CHECKPOINT_EVICTION_AUTO;
     if (!dir.empty() && ram_live >= 0) {
         while ((int) count_resident_ckpts(ckpts) > ram_live && !ckpts.empty()) {
             auto it = ckpts.begin();
-            if (use_variance) {
-                it = evict_checkpoint_by_variance(slot, ckpts);
+            if (use_lcp) {
+                // a checkpoint still in memory, chosen as for a drop
+                it = server_ckpt_lcp_victim(ckpts, ckpts.back().pos_max,
+                        [](const server_prompt_checkpoint & c) { return !c.data.empty(); });
+                if (it == ckpts.end()) {
+                    break;
+                }
+            } else {
+                if (use_variance) {
+                    it = evict_checkpoint_by_variance(slot, ckpts);
+                }
+                it = skip_prompt_end(ckpts, it);
             }
-            it = skip_prompt_end(ckpts, it);
             if (it->data.empty()) {
                 // already spilled; nothing to offload, drop it to make progress
                 it = drop_checkpoint_entry(ckpts, it);
@@ -4300,10 +4321,15 @@ static void enforce_checkpoint_memory(server_slot & slot, int cap_total, int ram
     }
     while ((int) ckpts.size() > cap_total && cap_total >= 0 && !ckpts.empty()) {
         auto it = ckpts.begin();
-        if (use_variance) {
-            it = evict_checkpoint_by_variance(slot, ckpts);
+        if (use_lcp) {
+            it = server_ckpt_lcp_victim(ckpts, ckpts.back().pos_max);
+        } else {
+            if (use_variance) {
+                it = evict_checkpoint_by_variance(slot, ckpts);
+            }
+            it = skip_prompt_end(ckpts, it);
         }
-        it = drop_checkpoint_entry(ckpts, skip_prompt_end(ckpts, it));
+        it = drop_checkpoint_entry(ckpts, it);
     }
 }
 
@@ -4318,21 +4344,47 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
     // no need to create checkpoints that are too close together
     do_checkpoint = do_checkpoint && (slot.server_cached_prompt.checkpoints.empty() || slot.cache_tokens.n_tokens() > slot.server_cached_prompt.checkpoints.back().n_tokens);
 
+    const bool is_lcp = params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_LCP;
+    const bool mark_lcp_root = is_lcp && slot.do_checkpoint_lcp;
+    auto & ckpts_slot = slot.server_cached_prompt.checkpoints;
+    const size_t cap = (size_t) params_base.ctx_checkpoints_n;
+    // lcp with a full list: no checkpoint at an interval right after the one at the end of the prompt, which would
+    // push out an older one for nothing (ikawrakow/ik_llama.cpp#3294)
+    if (do_checkpoint && is_lcp && !prompt_end && !mark_lcp_root && ckpts_slot.size() >= cap && !ckpts_slot.empty() &&
+            ckpts_slot.back().prompt_end &&
+            (cap == 2 || slot.cache_tokens.n_tokens() - ckpts_slot.back().n_tokens < params_base.ctx_checkpoints_interval)) {
+        slot.checkpoint_pos = pos_max;
+        return false;
+    }
+
     if (do_checkpoint) {
         const int64_t t_start = ggml_time_us();
         if (prompt_end) {
-            for (auto & ckpt : slot.server_cached_prompt.checkpoints) {
-                ckpt.prompt_end = false;
+            // under lcp with 4 checkpoints or more the one at the end of the previous prompt stays kept too: a
+            // request that drops the thinking of the last answer goes back to it
+            size_t keep_prev = (is_lcp && cap >= 4) ? 1 : 0;
+            for (auto rit = ckpts_slot.rbegin(); rit != ckpts_slot.rend(); ++rit) {
+                if (rit->prompt_end) {
+                    if (keep_prev > 0) {
+                        keep_prev--;
+                    } else {
+                        rit->prompt_end = false;
+                    }
+                }
             }
         }
         while (slot.server_cached_prompt.checkpoints.size() >= (size_t)params_base.ctx_checkpoints_n) {
             // make room for the new checkpoint, if needed
             auto it = slot.server_cached_prompt.checkpoints.begin();
-            if (params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_VARIANCE ||
-                params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_AUTO) {
-                it = evict_checkpoint_by_variance(slot, slot.server_cached_prompt.checkpoints);
+            if (is_lcp) {
+                it = server_ckpt_lcp_victim(slot.server_cached_prompt.checkpoints, pos_max);
+            } else {
+                if (params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_VARIANCE ||
+                    params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_AUTO) {
+                    it = evict_checkpoint_by_variance(slot, slot.server_cached_prompt.checkpoints);
+                }
+                it = skip_prompt_end(slot.server_cached_prompt.checkpoints, it);
             }
-            it = skip_prompt_end(slot.server_cached_prompt.checkpoints, it);
             const auto & cur = *it;
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                 cur.pos_min, cur.pos_max, cur.n_tokens, (float)cur.data.size() / 1024 / 1024);
@@ -4342,16 +4394,40 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
         auto & cur = slot.server_cached_prompt.checkpoints.emplace_back();
         server_prompt_checkpoint_update(cur, ctx, slot.id, slot.cache_tokens.n_tokens(), pos_min, pos_max);
         cur.prompt_end = prompt_end;
+        cur.is_lcp_root = mark_lcp_root;
         slot.checkpoint_pos = pos_max;
 
-        SLT_WRN(slot, "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB, took %.2f ms)\n",
-            (int)slot.server_cached_prompt.checkpoints.size(), params_base.ctx_checkpoints_n, cur.pos_min, cur.pos_max, cur.n_tokens, (float)cur.data.size() / 1024 / 1024,
+        SLT_WRN(slot, "created context checkpoint %d of %d%s (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB, took %.2f ms)\n",
+            (int)slot.server_cached_prompt.checkpoints.size(), params_base.ctx_checkpoints_n,
+            mark_lcp_root ? ", kept where prompts part (lcp)" : "", cur.pos_min, cur.pos_max, cur.n_tokens, (float)cur.data.size() / 1024 / 1024,
             (ggml_time_us() - t_start) / 1000.0);
         enforce_checkpoint_memory(slot, params_base.ctx_checkpoints_n,
             params_base.ctx_checkpoint_ram_live, params_base.ctx_checkpoint_spill_dir,
             params_base.ctx_checkpoint_eviction);
     }
     return do_checkpoint;
+}
+
+// lcp: a message with another role leaves the prompt in its role header, a few tokens before its content
+static const int32_t n_role_header = 8;
+
+// lcp: where the content of the last chat message starts in the prompt, a role header earlier (n_last_content bytes
+// from the end, see oaicompat_chat_params_parse), or -1; at least 64 tokens in (ikawrakow/ik_llama.cpp#3294)
+static int32_t last_message_start(const server_slot & slot) {
+    int32_t n_bytes = slot.params.n_last_content;
+    for (int32_t i = slot.n_prompt_tokens - 1; n_bytes > 0 && i >= 64; --i) {
+        if (slot.prompt_tokens[i] == LLAMA_TOKEN_NULL) {
+            break; // an image
+        }
+        n_bytes -= (int32_t) common_token_to_piece(slot.ctx, slot.prompt_tokens[i], true).size();
+        if (n_bytes <= 0) {
+            for (int32_t k = 0; k < n_role_header && i > 64 && slot.prompt_tokens[i - 2] != LLAMA_TOKEN_NULL; ++k) {
+                --i;
+            }
+            return i;
+        }
+    }
+    return -1;
 }
 
 void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t n_batch,  int32_t & batch_type) {
@@ -4508,6 +4584,10 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                             int32_t size_threshold = 20;
                             slot.n_past = prefix.first;
                             slot.n_past_prompt = prefix.second;
+                            // lcp: where the new prompt leaves the cached one, for a root checkpoint there
+                            slot.n_past_lcp = (params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_LCP &&
+                                               slot.n_past_prompt >= 64 && slot.n_past_prompt < slot.n_prompt_tokens)
+                                ? slot.n_past_prompt : -1;
                             if (!llama_model_supports_partial_kv_reuse(model) &&
                                 slot.n_past < (int32_t) slot.cache_tokens.size()) {
                                 // the cache diverges from the new prompt mid-sequence; this
@@ -4565,6 +4645,26 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                         }
                     }
                     apply_checkpoint(slot);
+                    if (params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_LCP) {
+                        auto & ckpts = slot.server_cached_prompt.checkpoints;
+                        // The slot goes on from a checkpoint at most a role header before where the prompt leaves
+                        // the cached one: that checkpoint is the root, kept as such, rather than a new one a few
+                        // tokens further (in an agent's turn, the prompt-end checkpoint of the request before).
+                        // (Not when the prompt goes on from where the cached one ends: no root there, as before.)
+                        if (slot.n_past_lcp > 0 && !ckpts.empty() && slot.n_past_lcp > slot.n_past_prompt &&
+                                slot.n_past_lcp - slot.n_past_prompt <= n_role_header &&
+                                std::llabs(ckpts.back().n_tokens - (int64_t) slot.n_past) <= 1) {
+                            if (!ckpts.back().is_lcp_root) {
+                                ckpts.back().is_lcp_root = true;
+                                SLT_INF(slot, "context checkpoint at %" PRId64 " tokens kept where prompts part (lcp)\n", ckpts.back().n_tokens);
+                            }
+                            slot.n_past_lcp = -1;
+                        }
+                        // a prompt read from its start: a root before its last chat message
+                        if (params_base.do_checkpoint && slot.params.cache_prompt && slot.n_past_prompt == 0) {
+                            slot.n_past_msg = last_message_start(slot);
+                        }
+                    }
                     slot.n_prompt_tokens_cache = slot.n_past_prompt;
                     slot.n_prompt_tokens_processed = 0;
                     // GET /progress: the size of the prompt and what was reused, before the first batch is read
@@ -4699,6 +4799,17 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                     slot.n_past_prompt++;
                     slot.n_past++;
                     slot.image_just_processed = false;
+                    // lcp: a root checkpoint where the prompt left the cached one, or before its last chat message
+                    if (params_base.do_checkpoint && slot.n_past_lcp > 0 && slot.n_past_prompt == slot.n_past_lcp) {
+                        slot.do_checkpoint = true;
+                        slot.do_checkpoint_lcp = true;
+                        slot.n_past_lcp = -1;
+                    }
+                    if (params_base.do_checkpoint && slot.n_past_msg > 0 && slot.n_past_prompt == slot.n_past_msg) {
+                        slot.do_checkpoint = true;
+                        slot.do_checkpoint_lcp = true;
+                        slot.n_past_msg = -1;
+                    }
                     if (params_base.do_checkpoint && slot.n_prompt_tokens - slot.n_past_prompt == params_base.ctx_checkpoints_tolerance) {
                         slot.do_checkpoint = true;
                     }
@@ -5432,8 +5543,11 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                 // save checkpoint during prompt processing
                 if (slot.command == SLOT_COMMAND_LOAD_PROMPT) {
                     if (slot.do_checkpoint) {
-                        create_checkpoint(slot, true);
+                        // a root of lcp is not the end of the prompt, unless it falls there too
+                        const bool at_end = slot.n_prompt_tokens - slot.n_past_prompt == params_base.ctx_checkpoints_tolerance;
+                        create_checkpoint(slot, at_end || !slot.do_checkpoint_lcp);
                         slot.do_checkpoint = false;
+                        slot.do_checkpoint_lcp = false;
                     } else {
                         create_checkpoint_at_interval(slot);
                     }

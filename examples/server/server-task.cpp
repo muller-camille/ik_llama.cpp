@@ -1,6 +1,9 @@
 #include "server-task.h"
 #include "server-chat.h"
 
+#include <algorithm>
+#include <cmath>
+
 json result_timings::to_json() const {
     json base = {
         {"prompt_n",               prompt_n},
@@ -1147,7 +1150,23 @@ static void server_prompt_ckpts_take_small(llama_context * ctx, int32_t id_slot,
         n_small, mib_small, mib_whole, ms_small, n_whole);
 }
 
-bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& tokens_new, llama_context* ctx, int32_t id_slot, float min_reusable_fraction) {
+// lcp: the tokens before the last checkpoint of a cached prompt that a new prompt sharing n_shared tokens with it can
+// go back to (0: none)
+static size_t server_prompt_usable_ckpt(const server_prompt & p, size_t n_shared) {
+    size_t best = 0;
+    if (p.in_file()) {
+        for (int64_t n : p.file_ckpt_n_tokens) {
+            if (n > 0 && (size_t) n <= n_shared && (size_t) n > best) best = (size_t) n;
+        }
+    } else {
+        for (const auto & ckpt : p.checkpoints) {
+            if (ckpt.n_tokens > 0 && (size_t) ckpt.n_tokens <= n_shared && (size_t) ckpt.n_tokens > best) best = (size_t) ckpt.n_tokens;
+        }
+    }
+    return best;
+}
+
+bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& tokens_new, llama_context* ctx, int32_t id_slot, float min_reusable_fraction, bool use_lcp) {
     thinking_tokens think_tokens;
     for (auto it = states.begin(); it != states.end(); ++it) {
         think_tokens = it->think_tokens;
@@ -1170,6 +1189,13 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
 
     auto it_best = states.end();
 
+    // lcp (ikawrakow/ik_llama.cpp#3215): the shared tokens and the last usable checkpoint of the best candidate, the
+    // slot's own prompt first. The checkpoint positions count every token, thinking blocks too.
+    const auto lcp_best_raw  = think_tokens.exclude ? prompt.tokens.get_common_prefix(ctx, tokens_new) : lcp_best;
+    size_t lcp_best_len      = lcp_best_raw.first;
+    size_t best_ckpt_pos     = use_lcp ? server_prompt_usable_ckpt(prompt, lcp_best_len) : 0;
+    size_t best_tokens_size  = prompt_tokens.size();
+
     // find the most similar cached prompt, that would also preserve the most context
     for (auto it = states.begin(); it != states.end(); ++it) {
         if (it->not_here) {
@@ -1184,14 +1210,45 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
         }
         const auto lcp_cur = tokens.get_common_prefix(ctx, tokens_new_ex);
         const float f_keep_cur = float(lcp_cur.first) / tokens.size();
-        if (f_keep_cur < min_reusable_fraction) {
+        const auto lcp_cur_raw = use_lcp && think_tokens.exclude ? it->tokens.get_common_prefix(ctx, tokens_new) : lcp_cur;
+        const size_t cur_ckpt_pos = use_lcp ? server_prompt_usable_ckpt(*it, lcp_cur_raw.first) : 0;
+        // under lcp a prompt that shares less than min_reusable_fraction still serves if a checkpoint lies inside
+        // what it shares (a long conversation whose beginning the new prompt repeats)
+        if (f_keep_cur < min_reusable_fraction && cur_ckpt_pos == 0) {
             continue;
         }
-        const float sim_cur = tokens.get_tokens_similarity(ctx, tokens_new_ex, it->n_kept_prompt, it->n_discarded_prompt);
-        if (sim_best < sim_cur) {
+        float sim_cur = tokens.get_tokens_similarity(ctx, tokens_new_ex, it->n_kept_prompt, it->n_discarded_prompt);
+        if (use_lcp && cur_ckpt_pos > 0) {
+            // what the new prompt shares, as a share of the new prompt, but never more than the best so far
+            const float new_prefix_frac = float(lcp_cur_raw.first) / std::max<size_t>(1, tokens_new.size());
+            sim_cur = std::max(sim_cur, std::min(new_prefix_frac, sim_best));
+        }
+
+        bool is_better = false;
+        if (use_lcp) {
+            if ((cur_ckpt_pos > 0) != (best_ckpt_pos > 0)) {
+                is_better = cur_ckpt_pos > 0; // one that a checkpoint makes usable first
+            } else if (sim_cur > sim_best + 0.01f) {
+                is_better = true;
+            } else if (std::fabs(sim_cur - sim_best) < 0.01f) {
+                if (lcp_cur_raw.first != lcp_best_len) {
+                    is_better = lcp_cur_raw.first > lcp_best_len;
+                } else if (cur_ckpt_pos != best_ckpt_pos) {
+                    is_better = cur_ckpt_pos > best_ckpt_pos;
+                } else {
+                    is_better = tokens.size() < best_tokens_size;
+                }
+            }
+        } else {
+            is_better = sim_best < sim_cur;
+        }
+        if (is_better) {
             f_keep_best = f_keep_cur;
             sim_best = sim_cur;
             it_best = it;
+            lcp_best_len     = lcp_cur_raw.first;
+            best_ckpt_pos    = cur_ckpt_pos;
+            best_tokens_size = tokens.size();
         }
     }
 
@@ -1270,6 +1327,7 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
             cur.pos_max    = c.pos_max;
             cur.n_tokens   = c.n_tokens;
             cur.prompt_end = c.prompt_end;
+            cur.is_lcp_root = c.lcp_root;
             cur.data       = std::move(c.data);
         }
         LLAMA_LOG_INFO(" - read %.3f MiB and %zu checkpoints from the file in %.2f ms\n", size / (1024.0 * 1024.0), prompt.checkpoints.size(), (ggml_time_us() - t_start) / 1000.0);
@@ -1360,6 +1418,7 @@ bool server_prompt_cache::open_store(const std::string & dir, const std::string 
             cur.think_tokens.begin   = think.value("begin",   cur.think_tokens.begin);
             cur.think_tokens.end     = think.value("end",     cur.think_tokens.end);
             cur.file_pos_max         = meta.value<llama_pos>("pos_max", -1);
+            cur.file_ckpt_n_tokens   = meta.value("ckpt_n_tokens", std::vector<int64_t>());
             cur.file_settings.n_ctx      = meta.value<uint32_t>("n_ctx", 0);
             cur.file_settings.n_ubatch   = meta.value<uint32_t>("n_ubatch", 0);
             cur.file_settings.n_parallel = meta.value<uint32_t>("n_parallel", 0);
@@ -1479,7 +1538,7 @@ bool server_prompt_cache::save_to_store(const server_prompt & prompt, size_t sta
     std::vector<server_prompt_store::ckpt_in> ckpts;
     for (const auto & c : prompt.checkpoints) {
         if (!c.data.empty()) {
-            ckpts.push_back({ c.pos_min, c.pos_max, c.n_tokens, c.prompt_end, c.data.data(), c.data.size() });
+            ckpts.push_back({ c.pos_min, c.pos_max, c.n_tokens, c.prompt_end, c.data.data(), c.data.size(), c.is_lcp_root });
         }
     }
     json meta = prompt.to_json();
@@ -1489,6 +1548,14 @@ bool server_prompt_cache::save_to_store(const server_prompt & prompt, size_t sta
         { "end",     prompt.think_tokens.end },
     };
     meta["pos_max"]    = pos_max;
+    {
+        // the tokens before each checkpoint of the file, for the lcp choice of a prompt after a restart
+        json n = json::array();
+        for (const auto & c : ckpts) {
+            n.push_back(c.n_tokens);
+        }
+        meta["ckpt_n_tokens"] = n;
+    }
     meta["n_ctx"]      = store_settings.n_ctx;
     meta["n_ubatch"]   = store_settings.n_ubatch;
     meta["n_parallel"] = store_settings.n_parallel;
@@ -1527,6 +1594,9 @@ bool server_prompt_cache::save_to_store(const server_prompt & prompt, size_t sta
     cur.file               = std::move(e);
     cur.file_pos_max       = pos_max;
     cur.file_settings      = store_settings;
+    for (const auto & c : ckpts) {
+        cur.file_ckpt_n_tokens.push_back(c.n_tokens);
+    }
     LLAMA_LOG_INFO(" - written to %s with %zu checkpoints, %.3f MiB in %.2f ms\n", cur.file.path.c_str(), ckpts.size(),
         cur.size() / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);
     return true;
@@ -1587,9 +1657,10 @@ void server_prompt_cache::update() {
         // prompt-end checkpoint while another checkpoint can be evicted instead.
         for (auto& state : states) {
             while (size() > limit_size && !state.checkpoints.empty()) {
-                auto it = state.checkpoints.begin();
-                if (it->prompt_end && std::next(it) != state.checkpoints.end()) {
-                    ++it;
+                auto it = std::find_if(state.checkpoints.begin(), state.checkpoints.end(),
+                        [](const server_prompt_checkpoint & c) { return !c.prompt_end && !c.is_lcp_root; });
+                if (it == state.checkpoints.end()) {
+                    it = state.checkpoints.begin();
                 }
                 LLAMA_LOG_INFO(" - cache size limit reached, dropping a checkpoint (size = %.3f MiB)\n",
                     it->size() / (1024.0 * 1024.0));

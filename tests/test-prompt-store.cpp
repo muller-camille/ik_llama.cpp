@@ -46,7 +46,7 @@ static conversation make(size_t state_size, int n_ckpt) {
     for (int i = 0; i < n_ckpt; ++i) {
         server_prompt_store::ckpt_out k;
         k.pos_min = (int32_t)(rng()%1000); k.pos_max = k.pos_min + (int32_t)(rng()%100000);
-        k.n_tokens = (int64_t)rng()*7; k.prompt_end = i == n_ckpt - 2;
+        k.n_tokens = (int64_t)rng()*7; k.prompt_end = i == n_ckpt - 2; k.lcp_root = i == 1;
         k.data = bytes(i == 1 ? 0 : 1 + rng()%70000);
         c.ckpts.push_back(std::move(k));
     }
@@ -55,7 +55,7 @@ static conversation make(size_t state_size, int n_ckpt) {
 
 static bool write(server_prompt_store & store, conversation & c, bool fill_ok = true) {
     std::vector<server_prompt_store::ckpt_in> in;
-    for (const auto & k : c.ckpts) in.push_back({ k.pos_min, k.pos_max, k.n_tokens, k.prompt_end, k.data.data(), k.data.size() });
+    for (const auto & k : c.ckpts) in.push_back({ k.pos_min, k.pos_max, k.n_tokens, k.prompt_end, k.data.data(), k.data.size(), k.lcp_root });
     return store.write(c.meta, c.state.size(), [&] (uint8_t * dst) {
         if (fill_ok) memcpy(dst, c.state.data(), c.state.size());
         return fill_ok;
@@ -76,7 +76,7 @@ static bool same(server_prompt_store & store, const server_prompt_store::entry &
     size_t total = 0;
     for (size_t i = 0; i < got.size(); ++i) {
         const auto & a = got[i]; const auto & b = c.ckpts[i];
-        if (a.pos_min != b.pos_min || a.pos_max != b.pos_max || a.n_tokens != b.n_tokens || a.prompt_end != b.prompt_end || a.data != b.data) return false;
+        if (a.pos_min != b.pos_min || a.pos_max != b.pos_max || a.n_tokens != b.n_tokens || a.prompt_end != b.prompt_end || a.lcp_root != b.lcp_root || a.data != b.data) return false;
         total += a.data.size();
     }
     return total == e.ckpt_size;

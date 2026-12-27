@@ -66,6 +66,7 @@ struct slot_params {
     std::vector<std::string> antiprompt;
 
     bool timings_per_token = false;
+    int32_t n_last_content = 0; // bytes of the prompt from the content of the last chat message to its end (lcp)
     bool post_sampling_probs = false;
     json input_prefix;
     json input_suffix;
@@ -392,6 +393,10 @@ struct server_prompt_checkpoint {
     // the checkpoint taken at the end of the prompt; kept while another entry can be evicted instead
     bool prompt_end = false;
 
+    // lcp eviction: a checkpoint where a prompt left the cached one, or before its last chat message; kept as
+    // prompt_end is (server-ckpt-lcp.h)
+    bool is_lcp_root = false;
+
     std::vector<uint8_t> data;
 
     // disk-spill location when data was offloaded (empty = resident / no spill)
@@ -464,6 +469,8 @@ struct server_prompt {
     server_prompt_store::entry file;
     // the last position of the state in the file, to check what comes back from it (-1: not known)
     llama_pos file_pos_max = -1;
+    // the tokens before each checkpoint in the file, for the lcp choice of a cached prompt (empty: not known)
+    std::vector<int64_t> file_ckpt_n_tokens;
     // the settings of the server that wrote the file
     server_prompt_settings file_settings;
     // The file did not come back in this server, which is not set up as the one that wrote it: it stays in the
@@ -533,7 +540,7 @@ struct server_prompt_cache {
 
     server_prompt* alloc(const server_prompt& prompt, size_t state_size);
 
-    bool load(server_prompt& prompt, const server_tokens& tokens_new, llama_context* ctx, int32_t id_slot, float min_reusable_fraction);
+    bool load(server_prompt& prompt, const server_tokens& tokens_new, llama_context* ctx, int32_t id_slot, float min_reusable_fraction, bool use_lcp = false);
 
     void update();
 
