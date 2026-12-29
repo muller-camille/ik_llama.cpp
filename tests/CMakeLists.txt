@@ -166,6 +166,8 @@ set_tests_properties(test-flash-attn-threads-concatenated PROPERTIES ENVIRONMENT
 
 llama_build(test-indexer-par.cpp)
 llama_test(test-indexer-par)
+llama_build(test-amx-indexer.cpp)
+llama_test(test-amx-indexer)
 llama_build(test-indexer-topk.cpp)
 llama_test(test-indexer-topk)
 # the same cases without the AVX-512 way of iqk_indexer_512.cpp

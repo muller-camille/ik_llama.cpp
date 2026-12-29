@@ -56,6 +56,37 @@ IQK_API void iqk_amx_flash_attn(int D, int nq, int n, const float * q, long stri
                                 const int * idx, const uint16_t * mask, const float * sinks, float scale,
                                 float * out, long stride_out);
 
+// The scores of the indexer (iqk_indexer_512.cpp) through the tiles. The score of row x of the index keys for a token
+// is the sum over its heads h of w[h]*relu(x . q[h]). The keys, in f16, are written as the sum of two bf16 values,
+// which is exact; the queries as the sum of two, which leaves out 2^-16 of a value. Three of the four products are
+// computed. The result is not the one of the AVX-512 kernel, but the two differ by at most
+//      iqk_amx_indexer_bound(d, n_head) * |x| * (sum over the heads of |w[h]| * |q[h]|)
+// (the norms are Euclidean) plus what the values too small for a float lose: 2^-96 * (1 + the sum of the |w[h]|).
+
+// 1 if keys of d values and n_head heads can go through the tiles
+IQK_API int iqk_amx_indexer_fits(int d, int n_head);
+
+// See above. It counts every rounding of both kernels, whatever the order of their sums.
+IQK_API double iqk_amx_indexer_bound(int d, int n_head);
+
+// bytes that iqk_amx_indexer_query and iqk_amx_indexer_keys write (multiples of 64)
+IQK_API long iqk_amx_indexer_query_size(int d, int n_head);
+IQK_API long iqk_amx_indexer_keys_size(int d);
+
+// The query of a token, n_head rows of d floats stride bytes apart, as the tiles take it
+IQK_API void iqk_amx_indexer_query(int d, int n_head, const float * q, long stride, void * out);
+
+// 32 rows of the index keys, d f16 values each, stride bytes apart, as the tiles take them, and their norms
+IQK_API void iqk_amx_indexer_keys(int d, const uint16_t * k, long stride, void * out, float * norm);
+
+// score[r] += the score of row r, for the 32 rows of iqk_amx_indexer_keys. w: n_head weights, with zeros after them
+// up to a multiple of 32. Between iqk_amx_tiles_begin and iqk_amx_tiles_end, on the same thread.
+IQK_API void iqk_amx_indexer_scores(int d, int n_head, const void * keys, const void * query, const float * w, float * score);
+
+// the tiles of this thread: 8 of 16 rows of 64 bytes
+IQK_API void iqk_amx_tiles_begin(void);
+IQK_API void iqk_amx_tiles_end(void);
+
 // 1 if iqk_amx_flash_attn can compute this attention: K and V are the same f16 rows of D values, D a multiple of 32
 IQK_API int iqk_amx_attn_fits(int type_k, int type_v, int same_rows, int Dk, int Dv, float softcap);
 
