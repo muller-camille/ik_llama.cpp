@@ -177,6 +177,9 @@ set_tests_properties(test-indexer-topk-other-way PROPERTIES ENVIRONMENT "GGML_IN
 # the products of a batch through the tiles of AMX, where the machine has them
 llama_build(test-amx-gemm.cpp)
 llama_test(test-amx-gemm)
+# the experts of a mixture through the same tiles, against the usual kernels: the same results, bit for bit
+llama_build(test-amx-experts.cpp)
+llama_test(test-amx-experts)
 # the attention of a batch through the same tiles (GGML_AMX_ATTN=1), against the sums in double precision
 llama_build(test-amx-attn.cpp)
 llama_test(test-amx-attn)

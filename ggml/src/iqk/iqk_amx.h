@@ -10,7 +10,9 @@
 //
 // GGML_AMX=0 in the environment turns it off.
 //
-// The attention of a batch of tokens can go the same way (GGML_AMX_ATTN=1, see iqk_amx_flash_attn below).
+// The attention of a batch of tokens can go the same way (GGML_AMX_ATTN=1, see iqk_amx_flash_attn below). The experts of
+// a mixture in MXFP4 go through the tiles as the small integers they are, with the same results as without them
+// (iqk_amx_experts below).
 //
 
 #pragma once
@@ -86,6 +88,33 @@ IQK_API void iqk_amx_indexer_scores(int d, int n_head, const void * keys, const 
 // the tiles of this thread: 8 of 16 rows of 64 bytes
 IQK_API void iqk_amx_tiles_begin(void);
 IQK_API void iqk_amx_tiles_end(void);
+
+// The experts through the tiles, with the integers of AMX-INT8: MXFP4_R8 weights by activations in Q8_2_X4. For a block
+// of 32 values both are small integers and a scale. The kernels of the type sum the products of the integers exactly,
+// and add the sums up in fp32, a block after the other, with their scales. Here the sums of 16 rows by 16 tokens come
+// from one instruction, and what follows is done as those kernels do it, in their order: the results are the same,
+// bit for bit. There are two of them (iqk_mul_mat.cpp, is_dequant_better):
+//   from 128 tokens on      acc += sum(v*y) * (d_w*d_y)
+//   with fewer tokens       acc += sum((v + 12)*y) * (d_w*d_y),  acc_y += d_w * (d_y*sum(y)),  acc - 12*acc_y at the end
+
+// The number of tokens from which on an expert goes through the tiles. 0 = never: iqk_amx_bf16() is 0, the processor
+// has no AMX-INT8, or GGML_AMX_EXPERTS=0 is in the environment (another number there replaces the usual one)
+IQK_API int iqk_amx_experts(void);
+
+// bytes that the functions below write, and floats of iqk_amx_experts_product (multiples of 64 bytes)
+IQK_API long iqk_amx_experts_weights_size(int n, int n_rows);
+IQK_API long iqk_amx_experts_tokens_size(int n);
+
+// n_rows rows of MXFP4_R8 weights (a multiple of 16), n values each, as the tiles take them. offset: 12 is added to the
+// values, for fewer than 128 tokens. prefetch: how far ahead the weights are asked for, in bytes
+IQK_API void iqk_amx_experts_weights(int n, int n_rows, const void * A, long strideA, int offset, int prefetch, void * out);
+
+// 1 to 16 tokens, each a row of n values in Q8_2_X4, as the tiles take them
+IQK_API void iqk_amx_experts_tokens(int n, int n_tok, const char * const * rows, void * out);
+
+// The product of n_rows rows (16, 32, 48 or 64) by these tokens: out[(row/16)*256 + token*16 + row%16]. With the tokens
+// up to the next multiple of 4, for which it writes values that mean nothing
+IQK_API void iqk_amx_experts_product(int n, int n_rows, int n_tok, const void * weights, const void * tokens, int offset, float * out);
 
 // 1 if iqk_amx_flash_attn can compute this attention: K and V are the same f16 rows of D values, D a multiple of 32
 IQK_API int iqk_amx_attn_fits(int type_k, int type_v, int same_rows, int Dk, int Dv, float softcap);

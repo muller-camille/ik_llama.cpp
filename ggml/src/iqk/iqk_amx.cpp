@@ -111,6 +111,25 @@ char * grow(char *& p, size_t & have, size_t want) {
     return p;
 }
 
+constexpr int k_expert_tokens = 16;   // tokens of an expert from which on it goes through the tiles
+
+// The least number of tokens of an expert for the tiles, 0 = never. GGML_AMX_EXPERTS=0 turns them off, a number above 1
+// takes the place of the one above.
+int experts_tokens() {
+    static const int least = [] {
+        const char * env = getenv("GGML_AMX_EXPERTS");
+        const int want = env && *env ? atoi(env) : 1;
+        unsigned a, b, c, d;
+        if (want <= 0 || !enabled()) return 0;
+        __cpuid_count(7, 0, a, b, c, d);
+        if (!(d >> 25 & 1)) return 0;   // AMX-INT8
+        const int n = want > 1 ? want : k_expert_tokens;
+        fprintf(stderr, "ggml: AMX-INT8 tiles for the MXFP4 experts of %d tokens or more (GGML_AMX_EXPERTS=0 turns them off)\n", n);
+        return n;
+    }();
+    return enabled() ? least : 0;
+}
+
 std::atomic<int> g_attn_forced{-1};
 
 // The attention of a batch through the tiles: only when asked for
@@ -152,7 +171,7 @@ inline void split(long nunit, int ith, int nth, long & first, long & n) {
 }
 
 #pragma GCC push_options
-#pragma GCC target("avx512f,avx512bw,avx512dq,avx512vl,avx512bf16,amx-tile,amx-bf16")
+#pragma GCC target("avx512f,avx512bw,avx512dq,avx512vl,avx512bf16,amx-tile,amx-bf16,amx-int8")
 
 namespace {
 
@@ -835,7 +854,226 @@ void iqk_amx_indexer_scores(int d, int n_head, const void * keys, const void * q
     }
 }
 
+// ----------------------------------------------------------------------------------------------------------
+// The experts, see iqk_amx.h
+//
+//   sums[token][row] = sum over 32 values of y[token] * w[row]     A: 16 tokens, 32 bytes each
+//                                                                  B: the 32 values of 16 rows, 4 values per row
+// The weights of 16 rows, block after block: 16 scales, then the 8 rows of 64 bytes of B (as a block_q8_0_r16, which
+// the usual kernels convert the weights to, but with signed values or with 12 added).
+// The tokens: the A of every block (512 bytes), then the 16 scales of every block, then its 16 d_y*sum(y).
+// ----------------------------------------------------------------------------------------------------------
+
+namespace {
+
+constexpr int k_x_block  = 576;   // bytes of a block of 16 rows of weights: 16 floats and 512 bytes
+constexpr int k_x_depth  = 32;    // blocks taken for all the rows before the next ones: 16 kB of tokens stay in the L1
+constexpr int k_x_ahead  = 2;     // blocks between a tile product and the use of its sums, which take a while to come
+
+inline void experts_tiles(int n_tok) {
+    TileConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.palette = 1;
+    for (int i = 0; i < 2; ++i) {
+        cfg.rows[i]     = n_tok; cfg.colsb[i]     = 64;   // sums
+        cfg.rows[2 + i] = n_tok; cfg.colsb[2 + i] = 32;   // tokens
+        cfg.rows[4 + i] = 8;     cfg.colsb[4 + i] = 64;   // weights
+    }
+    _tile_loadconfig(&cfg);
+}
+
+// 16 rows by NT tokens over the blocks [b0, b1). acc: [NT][16], added to. offset: acc_y too, in accy
+#define IQK_AMX_UNROLL _Pragma("GCC unroll 16")   // the loops over the tokens whole: their sums stay in registers
+
+template <int NT, bool offset>
+__attribute__((noinline))
+void experts_16rows(int b0, int b1, const char * w, const char * y, const float * dy, const float * my, float * acc, float * accy) {
+    alignas(64) int32_t sums[4][256];
+    __m512 a[NT];
+    IQK_AMX_UNROLL
+    for (int t = 0; t < NT; ++t) a[t] = _mm512_loadu_ps(acc + 16*t);
+    for (int i = b0; i < b1 + k_x_ahead; ++i) {
+        if (i < b1) {
+            const char * wi = w + (size_t)k_x_block*i + 64;
+            const char * yi = y + (size_t)512*i;
+            // two sets of tiles in turn, so that a block does not wait for the one before it
+            if (i & 1) {
+                _tile_zero(1);
+                _tile_loadd(3, yi, 32);
+                _tile_loadd(5, wi, 64);
+                if (offset) _tile_dpbsud(1, 3, 5); else _tile_dpbssd(1, 3, 5);
+                _tile_stored(1, sums[i & 3], 64);
+            } else {
+                _tile_zero(0);
+                _tile_loadd(2, yi, 32);
+                _tile_loadd(4, wi, 64);
+                if (offset) _tile_dpbsud(0, 2, 4); else _tile_dpbssd(0, 2, 4);
+                _tile_stored(0, sums[i & 3], 64);
+            }
+        }
+        const int j = i - k_x_ahead;
+        if (j >= b0) {
+            const int32_t * sj = sums[j & 3];
+            const __m512 dw = _mm512_loadu_ps((const float *)(w + (size_t)k_x_block*j));
+            IQK_AMX_UNROLL
+            for (int t = 0; t < NT; ++t) {
+                a[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512((const __m512i *)(sj + 16*t))),
+                                       _mm512_mul_ps(dw, _mm512_set1_ps(dy[16*j + t])), a[t]);
+            }
+        }
+    }
+    IQK_AMX_UNROLL
+    for (int t = 0; t < NT; ++t) _mm512_storeu_ps(acc + 16*t, a[t]);
+    if (offset) {
+        IQK_AMX_UNROLL
+        for (int t = 0; t < NT; ++t) a[t] = _mm512_loadu_ps(accy + 16*t);
+        for (int j = b0; j < b1; ++j) {
+            const __m512 dw = _mm512_loadu_ps((const float *)(w + (size_t)k_x_block*j));
+            IQK_AMX_UNROLL
+            for (int t = 0; t < NT; ++t) a[t] = _mm512_fmadd_ps(dw, _mm512_set1_ps(my[16*j + t]), a[t]);
+        }
+        IQK_AMX_UNROLL
+        for (int t = 0; t < NT; ++t) _mm512_storeu_ps(accy + 16*t, a[t]);
+    }
+}
+
+#undef IQK_AMX_UNROLL
+
+constexpr int k_x_groups = 4;     // groups of 16 rows in a product, at most
+
+template <int NT, bool offset>
+void experts_product(int nb, int n_groups, const char * weights, const char * tokens, float * out) {
+    const float * dy = (const float *)(tokens + (size_t)512*nb), * my = dy + (size_t)16*nb;
+    alignas(64) float accy[k_x_groups*256];
+    memset(out, 0, (size_t)256*n_groups*sizeof(float));
+    if (offset) memset(accy, 0, (size_t)256*n_groups*sizeof(float));
+    experts_tiles(NT);
+    for (int b0 = 0; b0 < nb; b0 += k_x_depth) {
+        const int b1 = nb - b0 < k_x_depth ? nb : b0 + k_x_depth;
+        for (int g = 0; g < n_groups; ++g) {
+            experts_16rows<NT, offset>(b0, b1, weights + (size_t)k_x_block*nb*g, tokens, dy, my, out + 256*g, accy + 256*g);
+        }
+    }
+    _tile_release();
+    if (offset) {
+        for (int g = 0; g < n_groups; ++g) {
+            for (int t = 0; t < NT; ++t) {
+                float * o = out + 256*g + 16*t;
+                _mm512_storeu_ps(o, _mm512_fmadd_ps(_mm512_set1_ps(-12.f), _mm512_loadu_ps(accy + 256*g + 16*t), _mm512_loadu_ps(o)));
+            }
+        }
+    }
+}
+
+}
+
+void iqk_amx_experts_weights(int n, int n_rows, const void * A, long strideA, int offset, int prefetch, void * out) {
+    // the values of an MXFP4 quant, times 2
+    alignas(16) static const int8_t values[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+    const __m512i table = _mm512_add_epi8(_mm512_broadcast_i32x4(_mm_load_si128((const __m128i *)values)), _mm512_set1_epi8(offset ? 12 : 0));
+    const __m512i m4  = _mm512_set1_epi8(0xf);
+    const __m512i one = _mm512_set1_epi32(1);
+    const int nb = n/32;
+    char * o = (char *)out;
+    for (int r = 0; r < n_rows; r += 16) {
+        const block_mxfp4_r8 * x0 = (const block_mxfp4_r8 *)((const char *)A + (size_t)(r + 0)*strideA);
+        const block_mxfp4_r8 * x1 = (const block_mxfp4_r8 *)((const char *)A + (size_t)(r + 8)*strideA);
+        for (int ib = 0; ib < nb; ++ib) {
+            if (prefetch > 0) {
+                for (int l = 0; l < 192; l += 64) {   // a block is 136 bytes
+                    _mm_prefetch((const char *)(x0 + ib) + prefetch + l, _MM_HINT_T0);
+                    _mm_prefetch((const char *)(x1 + ib) + prefetch + l, _MM_HINT_T0);
+                }
+            }
+            // half of 2^(e - 127), as convert_mxfp4_scales: the two smallest exponents give denormals
+            const __m512i e  = _mm512_cvtepu8_epi32(_mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)x0[ib].e), _mm_loadl_epi64((const __m128i *)x1[ib].e)));
+            const __m512i d1 = _mm512_slli_epi32(_mm512_sub_epi32(e, one), 23);
+            const __m512i d2 = _mm512_slli_epi32(_mm512_add_epi32(e, one), 21);
+            _mm512_storeu_si512((__m512i *)o, _mm512_mask_blend_epi32(_mm512_cmpgt_epi32_mask(e, one), d2, d1));
+            for (int j = 0; j < 4; ++j) {
+                const __m512i bits = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)x0[ib].qs + j)),
+                                                        _mm256_loadu_si256((const __m256i *)x1[ib].qs + j), 1);
+                _mm512_storeu_si512((__m512i *)(o + 64 + 64*j),  _mm512_shuffle_epi8(table, _mm512_and_si512(bits, m4)));
+                _mm512_storeu_si512((__m512i *)(o + 320 + 64*j), _mm512_shuffle_epi8(table, _mm512_and_si512(_mm512_srli_epi16(bits, 4), m4)));
+            }
+            o += k_x_block;
+        }
+    }
+}
+
+void iqk_amx_experts_tokens(int n, int n_tok, const char * const * rows, void * out) {
+    const int nb = n/32, nb4 = nb/4;
+    char  * y  = (char *)out;
+    float * dy = (float *)(y + (size_t)512*nb), * my = dy + (size_t)16*nb;
+    for (int t = 0; t < 16; t += 4) {
+        // 4 tokens at a time: their 4 scales and 4 sums of a block_q8_2_x4 are transposed together
+        const char * r[4];
+        for (int k = 0; k < 4; ++k) r[k] = t + k < n_tok ? rows[t + k] : nullptr;
+        if (!r[0]) break;   // the tokens up to the next multiple of 4 are there, as zeros
+        for (int ib4 = 0; ib4 < nb4; ++ib4) {
+            __m128 d[4], m[4];
+            for (int k = 0; k < 4; ++k) {
+                const block_q8_2_x4 * b = r[k] ? (const block_q8_2_x4 *)r[k] + ib4 : nullptr;
+                const __m128i v = b ? _mm_loadu_si128((const __m128i *)b->d) : _mm_setzero_si128();
+                d[k] = _mm_castsi128_ps(_mm_slli_epi32(_mm_cvtepu16_epi32(v), 16));
+                m[k] = _mm_mul_ps(d[k], _mm_cvtepi32_ps(_mm_cvtepi16_epi32(_mm_srli_si128(v, 8))));
+                for (int l = 0; l < 4; ++l) {
+                    const __m256i q = b ? _mm256_loadu_si256((const __m256i *)b->qs + l) : _mm256_setzero_si256();
+                    _mm256_storeu_si256((__m256i *)(y + (size_t)512*(4*ib4 + l) + 32*(t + k)), q);
+                }
+            }
+            _MM_TRANSPOSE4_PS(d[0], d[1], d[2], d[3]);
+            _MM_TRANSPOSE4_PS(m[0], m[1], m[2], m[3]);
+            for (int l = 0; l < 4; ++l) {
+                _mm_storeu_ps(dy + (size_t)16*(4*ib4 + l) + t, d[l]);
+                _mm_storeu_ps(my + (size_t)16*(4*ib4 + l) + t, m[l]);
+            }
+        }
+        // what is over a multiple of 4 blocks has them one by one
+        for (int ib = 4*nb4; ib < nb; ++ib) {
+            for (int k = 0; k < 4; ++k) {
+                const block_q8_2 * b = r[k] ? (const block_q8_2 *)r[k] + ib : nullptr;
+                float d = 0, m = 0;
+                if (b) {
+                    const uint32_t u = (uint32_t)b->d << 16;
+                    int16_t s;
+                    memcpy(&d, &u, sizeof(d));
+                    memcpy(&s, &b->s, sizeof(s));
+                    m = d*s;
+                }
+                dy[(size_t)16*ib + t + k] = d;
+                my[(size_t)16*ib + t + k] = m;
+                _mm256_storeu_si256((__m256i *)(y + (size_t)512*ib + 32*(t + k)), b ? _mm256_loadu_si256((const __m256i *)b->qs) : _mm256_setzero_si256());
+            }
+        }
+    }
+}
+
+void iqk_amx_experts_product(int n, int n_rows, int n_tok, const void * weights, const void * tokens, int offset, float * out) {
+    const int nb = n/32, ng = n_rows/16;
+    GGML_ASSERT(ng <= k_x_groups);
+    const char * w = (const char *)weights, * y = (const char *)tokens;
+    switch ((n_tok + 3)/4) {
+        case 1:  offset ? experts_product< 4, true>(nb, ng, w, y, out) : experts_product< 4, false>(nb, ng, w, y, out); break;
+        case 2:  offset ? experts_product< 8, true>(nb, ng, w, y, out) : experts_product< 8, false>(nb, ng, w, y, out); break;
+        case 3:  offset ? experts_product<12, true>(nb, ng, w, y, out) : experts_product<12, false>(nb, ng, w, y, out); break;
+        default: offset ? experts_product<16, true>(nb, ng, w, y, out) : experts_product<16, false>(nb, ng, w, y, out); break;
+    }
+}
+
 #pragma GCC pop_options
+
+int iqk_amx_experts(void) {
+    return experts_tokens();
+}
+
+long iqk_amx_experts_weights_size(int n, int n_rows) {
+    return (long)k_x_block*(n/32)*(n_rows/16);
+}
+
+long iqk_amx_experts_tokens_size(int n) {
+    return (512L + 2*64)*(n/32);
+}
 
 int iqk_amx_bf16(void) {
     return enabled();
@@ -899,6 +1137,12 @@ void iqk_amx_from_float(const float *, void *, int64_t) {}
 bool iqk_amx_mul_mat(long, long, long, int, const void *, long, const void *, long, float *, long, int, int) { return false; }
 int  iqk_amx_attn(void) { return 0; }
 void iqk_amx_attn_enable(int) {}
+int  iqk_amx_experts(void) { return 0; }
+long iqk_amx_experts_weights_size(int, int) { return 0; }
+long iqk_amx_experts_tokens_size(int) { return 0; }
+void iqk_amx_experts_weights(int, int, const void *, long, int, int, void *) {}
+void iqk_amx_experts_tokens(int, int, const char * const *, void *) {}
+void iqk_amx_experts_product(int, int, int, const void *, const void *, int, float *) {}
 int  iqk_amx_attn_fits(int, int, int, int, int, float) { return 0; }
 int    iqk_amx_indexer_fits(int, int) { return 0; }
 double iqk_amx_indexer_bound(int, int) { return 0; }

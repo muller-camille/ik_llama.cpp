@@ -399,6 +399,23 @@ After a short prompt it generates 23.27 tokens/s (23.23, 23.31), the text of the
 - **A token alone loses 0.25 ms** in the indexer: its rows are converted for it only. That does not show in the tokens/s. The releases after `rhel8-b5475` give it the AVX-512 kernel again; on the line through the two measured points the tiles are ahead from two tokens on.
 - What is left of a batch: the experts 38%, the attention 17%, the indexer 9%.
 
+### `rhel8-b5474` with the drafter
+
+29 Dec, 32 threads, DSpark (`n_max=4`), 5 tries, the long text read once in each pass.
+
+| | After a short prompt | After 318,961 tokens, `GGML_INDEXER_AMX=0` | After 318,961 tokens |
+|---|---|---|---|
+| Long text read, tokens/s | | 455.5 | 500.7 |
+| Time to read it | | 700 s | 637 s |
+| Generated, tokens/s (lowest, highest try) | 27.14 (23.68, 30.36) | 24.46 (23.06, 25.31) | 24.78 (23.36, 25.87) |
+| A step of the draft | 75.0 ms, 2.02 tokens (56% accepted) | 89.6 ms, 2.19 tokens (61%) | 88.4 ms, 2.19 tokens (61%) |
+| The indexer in a batch of 2048 tokens | | 781 ms of 4428 | 353 ms of 4025 |
+| in a graph of 3 tokens | | 7.97 ms of 70.52 | 6.43 ms of 69.61 |
+| Fingerprint of the first text | `37f9babf3536` | `51a083bb7e78` | `51a083bb7e78` |
+
+- **The reading gains 9.9%** with the drafter as well, and the texts are those of `rhel8-b5472`.
+- **A draft step gains 1.2 ms**, not the 2 to 3 computed beforehand: with 3 tokens the indexer is 1.24 times as fast, against 2.2 times in a batch. The 24.78 tokens/s against 24.46 are within what two runs differ by.
+
 ## Where the time goes
 
 ```
