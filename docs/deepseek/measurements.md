@@ -378,6 +378,27 @@ What a batch is made of, on average over the text:
 - **The drafter costs the reading nothing**: 458.3 tokens/s against 459.6 without it, and layers 21 to 39 are left out of as many batches, 154. The window of the drafter does not grow with the context, so this holds for any `CTX`.
 - **Between its graphs a step does what a token alone does in 0.4 ms**, ten times as long. From the code: the graph of the model is built again whenever the number of tokens of the draft changes, the one of the drafter at every step.
 
+## `rhel8-b5474`: the indexer through AMX
+
+The run of the two releases before it, 29 Dec, without the drafter, with a pass where `GGML_INDEXER_AMX=0` has the indexer in AVX-512 as before.
+
+| After 318,961 tokens | `GGML_INDEXER_AMX=0` | `rhel8-b5474` |
+|---|---|---|
+| Long text read, tokens/s | 457.0 | 505.6 |
+| Time to read it | 698 s | 631 s |
+| Generated, tokens/s (lowest, highest try) | 20.34 (20.29, 20.39) | 20.40 (20.38, 20.42) |
+| Fingerprint of the first text | `b8b8a0b5f157` | `b8b8a0b5f157` |
+| The indexer in a batch of 2048 tokens (layers 2, 8, 14) | 771 ms of 4416 | 347 ms of 3986 |
+| in the last large batch (1,510 tokens, all its layers) | 1533 ms of 4843 | 732 ms of 3936 |
+| in a graph of 6.5 tokens | 18.4 ms of 170.8 | 10.4 ms of 159.2 |
+| in a graph of one token | 3.32 ms of 48.76 | 3.56 ms of 48.61 |
+
+After a short prompt it generates 23.27 tokens/s (23.23, 23.31), the text of the releases before (`3e4ab3b2b851`).
+
+- **The reading gains 10.6%**, with the same text. The figure computed beforehand was 13%, for an indexer three times faster; it is 2.2 times faster. Since `rhel8-b5459` the reading of this text went from 348.7 to 505.6 tokens/s, 45% more, in 631 s instead of 915.
+- **A token alone loses 0.25 ms** in the indexer: its rows are converted for it only. That does not show in the tokens/s. The releases after `rhel8-b5475` give it the AVX-512 kernel again; on the line through the two measured points the tiles are ahead from two tokens on.
+- What is left of a batch: the experts 38%, the attention 17%, the indexer 9%.
+
 ## Where the time goes
 
 ```

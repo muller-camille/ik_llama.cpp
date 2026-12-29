@@ -20,8 +20,8 @@
 // GGML_INDEXER_PAR=0 finishes every token on one thread, as before; 2 takes the shared way whenever there are
 // fewer tokens than threads (for the tests).
 //
-// With the tiles of AMX (iqk_amx.h), the scores of all the rows come from them, for a batch and for the tokens
-// that all the threads finish together. A score is then known to within a bound that holds for whatever the keys
+// With the tiles of AMX (iqk_amx.h), the scores of all the rows come from them, for a batch and, from two tokens on,
+// for those that all the threads finish together. A score is then known to within a bound that holds for whatever the keys
 // and the queries are, and most rows are over the n-th highest score, or under it, by more than that. The rows
 // that the bound leaves undecided get the score of the AVX-512 kernel, and the selection goes on with the scores
 // so mended: the same rows as without the tiles, in the same order (see "The rows to compute again").
@@ -183,7 +183,10 @@ bool idx512_make_plan(const struct ggml_tensor * dst, int nth, idx512_plan & p) 
     p.par   = !p.batch && nth >= 2 && par_mode != 0 &&
               (par_mode == 2 || (4*p.n_tok <= nth && p.n_kv >= k_par_min_kv));
     // a mask of counts: a row is in view, and its score is the sum over the heads, or it is not
-    p.amx   = (p.batch || p.par) && m->type == GGML_TYPE_I32 && iqk_amx_indexer_fits(p.d, p.n_head) && idx512_amx_enabled();
+    // Not for a token alone: its rows are converted for it only, which takes longer than the products save. Measured on
+    // 2 x 16 cores after 318,961 tokens, for the 8 layers with an indexer: 3.56 ms with the tiles and 3.32 without for
+    // one token, 10.4 and 18.4 for 6.5 tokens.
+    p.amx   = (p.batch || (p.par && p.n_tok > 1)) && m->type == GGML_TYPE_I32 && iqk_amx_indexer_fits(p.d, p.n_head) && idx512_amx_enabled();
     p.tile  = !p.batch ? 1 : p.amx ? std::max(1, std::min(k_amx_tile_max, k_amx_tile_rows/p.n_kv))
                                    : std::max(1, std::min(k_tile_max,     k_tile_rows/p.n_kv));
     p.n_list = std::min(p.n_kv, std::max(4096, std::max(8*std::max(p.n_top, p.n_top_out), p.n_top*p.group_size)));

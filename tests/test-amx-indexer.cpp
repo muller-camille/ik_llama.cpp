@@ -155,7 +155,7 @@ static std::vector<rows_case> make_cases(bool large) {
         c.n_head    = large ? 32 : pick({ 1, 16, 17, 32, 40, 64 });
         c.n_kv      = large ? pick({ 8192, 12000/32*32, 20000/32*32 }) : pick({ 32, 64, 288, 1024, 2080 });
         c.n_threads = large ? 4 : pick({ 1, 2, 3, 4 });
-        c.n_tok     = large ? pick({ 1, 1, 6 }) : pick({ 1, 2, 3, 5, 9, 21 });
+        c.n_tok     = large ? pick({ 2, 3, 6 }) : pick({ 1, 2, 3, 5, 9, 21 });
         c.positive  = rng() % 3 != 0;
         c.few_visible = rng() % 6 == 0;
         c.q_scale   = rng() % 4 ? 0 : pick({ -100, -40, 20, 60, 90, 120 });   // a power of two
@@ -316,7 +316,7 @@ int main() {
     // the processes of the rows first: they start before this one has threads or tiles
     n_fail += test_rows(false, "1");
     n_fail += test_rows(false, "2");
-    n_fail += test_rows(true,  "1");
+    n_fail += test_rows(true,  "2"); // 2 or 3 tokens for the 4 threads together, as in a draft
     if (!iqk_amx_bf16()) {
         printf("no AMX-BF16 here: the tiles were not used, and their scores are not checked\n");
         return n_fail ? 1 : 0;
