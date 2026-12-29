@@ -177,6 +177,12 @@ llama_test(test-amx-gemm)
 llama_build(test-amx-attn.cpp)
 llama_test(test-amx-attn)
 
+# the last encoder-side layer of DeepSeek-V4.1 on the last tokens of a batch only, against the whole batch
+llama_build(test-replay-tail.cpp)
+llama_test(test-replay-tail)
+llama_test(test-replay-tail NAME test-replay-tail-amx-attn)
+set_tests_properties(test-replay-tail-amx-attn PROPERTIES ENVIRONMENT "GGML_AMX_ATTN=1")
+
 # the files of the prompt cache that the server keeps in a directory (--cache-ram-dir): no model needed
 llama_build(test-prompt-store.cpp)
 llama_test(test-prompt-store)
