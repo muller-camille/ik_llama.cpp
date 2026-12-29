@@ -50,10 +50,10 @@ ICI=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 MAISON=$(getent passwd "${SUDO_USER:-$(id -un)}" 2>/dev/null | cut -d: -f6 || true)
 CONF=${DEEPSEEK_CONF:-${MAISON:-$HOME}/.deepseek.conf}
 # les réglages de l'essai ne viennent pas de ~/.deepseek.conf : seules les variables du serveur (GGML_...)
-# et les threads en sont repris, pour que l'essai calcule comme le serveur habituel
+# et les threads en sont repris, et le nom du modèle (M, sinon P), pour que l'essai calcule comme le serveur habituel
 if [ -f "$CONF" ]; then
     while IFS='=' read -r nom valeur || [ -n "$nom" ]; do
-        [[ $nom =~ ^(GGML_[A-Z0-9_]+|IQK_[A-Z0-9_]+|T|TB)$ ]] || continue
+        [[ $nom =~ ^(GGML_[A-Z0-9_]+|IQK_[A-Z0-9_]+|T|TB|M|P)$ ]] || continue
         [ -n "${!nom+x}" ] || export "$nom=$valeur"
     done < "$CONF"
 fi
@@ -69,7 +69,8 @@ else
 fi
 COEURS=$(lscpu -p=core,socket 2>/dev/null | grep -v '^#' | sort -u | wc -l)
 [ "$COEURS" -gt 0 ] 2>/dev/null || COEURS=$(nproc)
-MODEL=${MODEL:-/mnt/ds0/DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-R8-00001-of-00009.gguf}
+# le modèle que deepseek.sh charge : M, sinon P (~/.deepseek.conf), sinon celui de 1017, comme profil.sh
+MODEL=${MODEL:-/mnt/ds0/${M:-${P:-DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-R8}}-00001-of-00009.gguf}
 # la copie des poids pour l'autre socket : /mnt/ds1 si le modèle y est (deux copies), sinon aucune
 if [ -z "${MIRROR+x}" ]; then
     MIRROR=/mnt/ds1
@@ -89,7 +90,7 @@ DOSSIER=/tmp/reprises-cache-$$
 INVITE=/tmp/reprises-invite-$$.json
 
 [ -x "$IK_DIR/llama-server" ] || { echo "llama-server introuvable dans $IK_DIR"; exit 1; }
-[ -f "$MODEL" ] || { echo "Modèle introuvable : $MODEL (variable MODEL)"; exit 1; }
+[ -f "$MODEL" ] || { echo "Modèle introuvable : $MODEL (variables MODEL, ou M et P comme pour deepseek.sh). Sur /mnt/ds0 :"; ls /mnt/ds0/*-00001-of-00009.gguf 2>/dev/null || echo "  aucun modèle : lancez deepseek.sh une fois pour le charger"; exit 1; }
 for n in "$CONTEXTE" "$N_PREDICT" "$N_LONG" "$CTX_ESSAI" "$UBATCH" "$T" "$PORT"; do
     [[ $n =~ ^[1-9][0-9]*$ ]] || { echo "CONTEXTE, N_PREDICT, N_LONG, CTX_ESSAI, UBATCH, T et PORT_ESSAI sont des nombres, au moins 1."; exit 1; }
 done

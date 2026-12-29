@@ -7,7 +7,7 @@ since: rhel8-b5464
   - **Going back to an older release.** `rhel8-b5464` and before refuse a marked checkpoint, or a marked conversation of the cache, and read the prompt again from its start: slower once, never wrong.
   - `LLAMA_REPLAY_LAST=0` in `~/.deepseek.conf` has these layers run in every batch, as before.
   - Checked on 18,000 random requests, resumed, interrupted, with images and with the window of a drafter (`test-replay-cuts`): no batch reads a row that was not computed. Not run with the model.
-- `reprises.sh` makes the seven requests once more with `LLAMA_REPLAY_LAST=0` and compares the texts; `ESSAI=lots` does only these two passes, about 10 minutes.
+- `reprises.sh` makes the seven requests once more with `LLAMA_REPLAY_LAST=0` and compares the texts; `ESSAI=lots` does only these two passes, about 10 minutes. It now uses the model `deepseek.sh` loads (`M`, else `P`), as `profil.sh` does; it looked for the 1017 model.
 - `profil.sh` compares `LLAMA_REPLAY_LAST=0` among its default settings.
 - `GGML_PROFILE` tells graphs apart by their operations, no longer by their number of nodes: with `rhel8-b5464` two kinds had the same number, and 149 of the 156 batches of the long text were not timed.
 - Measured with `rhel8-b5464`, on a text of 318,961 tokens: read at 392.6 tokens/s instead of 348.7 with `rhel8-b5459`, and 20.38 tokens/s generated after it instead of 19.04 ([measurements](https://github.com/muller-camille/ik_llama.cpp/blob/main/docs/deepseek/measurements.md#rhel8-b5464-on-the-same-text-of-318961-tokens)).
