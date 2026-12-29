@@ -13,6 +13,7 @@
 #if defined(__linux__)
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #endif
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -5607,6 +5608,41 @@ static bool llm_load_tensors(
         if (defer_ple_mmap) {
             ml.apply_ple_mmap_policy();
         }
+#if defined(__linux__)
+        // DeepSeek-V4.1's engram table is read a few rows at a time, at random, by get_rows: 48 rows per token in
+        // two layers. When its file is in RAM (a RAM disk: tmpfs, ramfs, hugetlbfs) the pages are there, but this
+        // process maps them one by one the first time a row is read, in the middle of a graph, on one thread:
+        // 117 us for the 24 rows of a layer in a server just started. One read per 2 MiB maps them all now
+        // (with the 2 MiB pages of deepseek.sh's RAM disk; with 4 KiB pages it maps a part). And the rows are then
+        // no longer asked for ahead of every graph (llama_prefetch_rows, one system call per row), which only
+        // matters for a table read from a disk.
+        if (ml.use_mmap && use_mmap_buffer && !defer_ple_mmap) {
+            const ggml_tensor * table = nullptr;
+            for (auto & layer : model.layers) {
+                if (layer.engram_embd) { table = layer.engram_embd; break; }
+            }
+            const auto * weight = table ? ml.get_weight(ggml_get_name(table)) : nullptr;
+            struct statfs fs;
+            if (weight && table->data && table->buffer && ggml_backend_buffer_is_host(table->buffer) &&
+                    fstatfs(ml.files[weight->idx]->file_id(), &fs) == 0 &&
+                    ((unsigned long) fs.f_type == 0x01021994ul ||     // tmpfs
+                     (unsigned long) fs.f_type == 0x858458f6ul ||     // ramfs
+                     (unsigned long) fs.f_type == 0x958458f6ul)) {    // hugetlbfs
+                const int64_t t0 = ggml_time_us();
+                const size_t n = ggml_nbytes(table);
+                volatile const char * p = (volatile const char *) table->data;
+                size_t acc = 0;
+                for (size_t i = 0; i < n; i += (size_t) 2 << 20) {
+                    acc += (size_t) p[i];
+                }
+                acc += (size_t) p[n - 1];
+                (void) acc;
+                model.engram_in_ram = true;
+                LLAMA_LOG_INFO("%s: engram table in RAM: %.1f GiB mapped in %.2f s, its rows are no longer asked for ahead of a graph\n",
+                        __func__, n/1073741824.0, (ggml_time_us() - t0)/1e6);
+            }
+        }
+#endif
 #if defined(_WIN32)
         // Without --defer-ple, fault sparse tables in synchronously (prefetch is best-effort).
         auto touch_host = [](struct ggml_tensor * t) {
@@ -6497,7 +6533,9 @@ static void llama_set_engram_rows(llama_context & lctx, const llama_batch & batc
     // the table is read lazily by get_rows, so an untouched row is a synchronous major fault
     // inside the graph; the ids are known here, before it runs, so start the reads now
     const uint32_t il = hp.engram_layer_ids[eg];
-    llama_prefetch_rows(il < model.layers.size() ? model.layers[il].engram_embd : nullptr, idx.data(), (int) idx.size());
+    if (!model.engram_in_ram) {
+        llama_prefetch_rows(il < model.layers.size() ? model.layers[il].engram_embd : nullptr, idx.data(), (int) idx.size());
+    }
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*sizeof(int32_t));
 }
 

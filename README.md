@@ -76,6 +76,7 @@ What it takes: a machine with two sockets and about 780 GiB of free memory for t
 | `CTX` | `131072` | context size in tokens |
 | `UBATCH` | `2048` | tokens of a prompt read together |
 | `GGML_AMX_ATTN` | off | `1` sends the attention of a prompt through Intel AMX too: a prompt of 12,616 tokens read at 452 tokens/s instead of 359. The answer to a request is then another text, see [Not measured yet](#not-measured-yet) |
+| `GGML_INDEXER_PAR` | on | `0`: one thread chooses the rows of the indexer for a token being written, as before `rhel8-b5459`, instead of all of them in long conversations (not yet measured) |
 | `GGML_NUMA_BARRIER` | on with two sockets | `0`: the threads wait for each other on one counter, as before `rhel8-b5447`, instead of per socket first (not yet measured) |
 | `CKPT_EVICTION` | the server's: `lcp` | which checkpoints of a conversation stay when there are 32: `lcp` keeps those where prompts part and at the end of the prompts, `variance` keeps them evenly spaced, as before `rhel8-b5450` |
 | `LLAMA_CKPT_FULL` | off | `1` keeps whole checkpoints of a conversation, as before `rhel8-b5412`, instead of the small ones (see [Not measured yet](#not-measured-yet)) |
