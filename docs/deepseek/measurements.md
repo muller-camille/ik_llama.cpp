@@ -310,8 +310,28 @@ A batch of the long text, the first ones and the 148 after them:
 | The whole graph | 4325 ms | 5867 ms |
 
 - **What slows the reading of a long text is the indexer**: 0.038 ms per token in the first 14,000 tokens, 0.745 ms on average after them, 26% of those batches. Everything else goes from 2.07 to 2.13 ms per token.
-- **Outside the graphs, a token takes 2.84 ms more than after a short prompt**, and that grows with the conversation: it was 0.71 ms more after 78,989 tokens with `rhel8-b5450`, the same 9 ns per token of the conversation. In the code, the masks with a column per cell of the cache were still gone through for every token, on one thread, when no layer reads them (`--swa-compress`); taken out after this release, not measured yet.
+- **Outside the graphs, a token takes 2.84 ms more than after a short prompt**, and that grows with the conversation: it was 0.71 ms more after 78,989 tokens with `rhel8-b5450`, the same 9 ns per token of the conversation. In the code, the masks with a column per cell of the cache were still gone through for every token, on one thread, when no layer reads them (`--swa-compress`); taken out in `rhel8-b5464` ([measured below](#rhel8-b5464-on-the-same-text-of-318961-tokens)).
 - **The indexer for a token being written** takes 3.30 ms, against 2.2 ms after 78,989 tokens with `rhel8-b5450`: 1.5 times the time for 4 times the rows. `rhel8-b5459` is the release where all the threads choose the rows; there is no pass with `GGML_INDEXER_PAR=0` at this length to compare it with.
+
+## `rhel8-b5464` on the same text of 318,961 tokens
+
+The same run of `profil.sh` as above, 29 Dec, on the release with the two changes that run led to: no walk over the cache for masks no layer reads, and layer 20 on the last 256 tokens of a batch. A pass with `LLAMA_REPLAY_BOUNDARY=0` turns the second one off.
+
+| After 318,961 tokens | `rhel8-b5459` | `rhel8-b5464`, `LLAMA_REPLAY_BOUNDARY=0` | `rhel8-b5464` |
+|---|---|---|---|
+| Long text read, tokens/s | 348.7 | 349.8 | 392.6 |
+| Generated, tokens/s (lowest, highest try) | 19.04 (19.04, 19.05) | 20.37 (20.29, 20.46) | 20.38 (20.29, 20.47) |
+| A token | 52.51 ms | 49.09 ms | 49.07 ms |
+| of which in its graph | 49.30 ms | 48.69 ms | 48.65 ms |
+| and outside the graphs | 3.20 ms | 0.40 ms | 0.42 ms |
+| Fingerprint of the first text | `5d1e3c2aeaf7` | `5d1e3c2aeaf7` | `b8b8a0b5f157` |
+
+After a short prompt `rhel8-b5464` generates 23.43 tokens/s (23.36, 23.51), 23.18 with `rhel8-b5459`, and the same text (`3e4ab3b2b851`).
+
+- **The generation gains 7%**, and the masks were the cause: a token spends 0.4 ms outside the graphs, as after a short prompt, instead of 3.2. The graph itself is 0.6 ms shorter, half of it the start of the threads, 0.03 ms after the call instead of 0.33 (likely because the wait between two graphs is now too short for them to go to sleep).
+- **The reading gains 12%** with layer 20 on the last 256 tokens, 0.64 s per batch of 2048: the text is read in 812 s instead of 912. The figure computed beforehand was 391 tokens/s.
+- **The texts are as expected**: the one of `rhel8-b5459` with `LLAMA_REPLAY_BOUNDARY=0`, another one without it. Whether the answers are as good has not been compared.
+- The profile of the batches is missing for `rhel8-b5464`: with this change the graphs of the first batches and those after them have the same number of nodes, 3294, which is what the profile tells graphs apart by, so it timed the first 7 and left out 149.
 
 ## Where the time goes
 
