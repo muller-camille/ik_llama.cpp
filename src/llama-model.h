@@ -590,6 +590,9 @@ struct llama_model {
     std::vector<uint64_t> engram_offsets;
     std::vector<uint32_t> engram_token_map;
     uint32_t              engram_pad_id = 0;
+    // the file of the engram table is in RAM (a RAM disk) and its pages were mapped at load: its rows are not
+    // asked for ahead of a graph (llama_prefetch_rows), there is nothing to read
+    bool                  engram_in_ram = false;
 
     // qwen4exp: final low-rank hyper-connection mix, plus the n-gram embedding table
     struct ggml_tensor * hc_head_norm = nullptr;
