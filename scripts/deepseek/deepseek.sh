@@ -31,6 +31,7 @@
 #            token dont le drafter est sûr à moins de 75 % (p_min). Mesuré avec rhel8-b5399 sur cinq sujets :
 #            30,4 tokens/s ; p_min=0.5, 0.3 ou 0 donnent 30,8, 30,1 et 30,6, n_max=5 30,1 (p_min=0.3) et 28,8
 #            (p_min=0). Aucun n'est plus rapide : un pas donne plus de tokens et dure d'autant plus longtemps.
+#            Avec 1214 et son drafter (rhel8-b5450) : 26,4 ; p_min=0.5, 0.3 ou 0 donnent 26,6, 26,7 et 23,9.
 #   MMPROJ   fichier de l'encodeur d'images dans NFS, vide par défaut : le modèle ne lit alors que du
 #            texte, et le serveur refuse une image (« image input is not supported »). DeepSeek-V4.1-Flash
 #            lit les images avec son encodeur, un fichier à part du dépôt du modèle : mmproj-F16.gguf

@@ -142,6 +142,19 @@ Not explained: in the graphs of 5 tokens that end a prompt (2 to 6 per pass), on
 - **Why**: a lower threshold gives more tokens per step and a step that is longer by as much. One more proposed token costs 7.5 to 8.5 ms of verification, a produced token is 33 ms of a step, so it pays when it is accepted more than about one time in four; the tokens the drafter is less than 75% sure of are accepted 15 to 30% of the time.
 - The setting of `deepseek.sh` stays.
 
+With DeepSeek-V4.1-Flash-1214 and its drafter (`dspark-DeepSeek-V4.1-Flash-1214-Q8_0-R8.gguf`), `rhel8-b5450`, 29 Dec, the same passes:
+
+| `--spec-type` | Tokens/s (lowest, highest try) | Proposed per step | Accepted | Produced per step | A step |
+|---|---|---|---|---|---|
+| `dspark:n_max=4`, as `deepseek.sh` starts it | 26.44 (23.75, 29.59) | 1.79 | 56% | 2.02 | 76.9 ms |
+| `dspark:n_max=4,p_min=0.5` | 26.59 (24.45, 31.25) | 2.56 | 47% | 2.23 | 84.4 ms |
+| `dspark:n_max=4,p_min=0.3` | 26.74 (25.00, 30.07) | 3.38 | 42% | 2.43 | 91.0 ms |
+| `dspark:n_max=4,p_min=0` | 23.93 (20.35, 31.21) | 4.00 | 31% | 2.25 | 95.9 ms |
+
+- **The same answer as with 1017: no setting is faster than the one in use.** 0.5 and 0.3 give +0.6% and +1.1%, less than 1 token/s between two passes with the draft. Without a threshold it is 9.5% slower (with 1017, +0.6%): the tokens the 1214 drafter is unsure of are accepted less often.
+- **What 1214 loses with the draft is not the threshold.** A lower one gives more tokens per step (2.23 and 2.43 instead of 2.02) and a step longer by as much (84 and 91 ms instead of 77): 26.4 to 26.7 tokens/s whatever it is, against 30.4 with 1017.
+- The setting of `deepseek.sh` stays.
+
 What a step is made of, in the pass of the setting in use (406 steps):
 
 | Part of a step | ms |
@@ -271,7 +284,7 @@ From the log of the server in use: 32 threads, the DSpark draft, a context of 1,
 - **The two-level barrier (`rhel8-b5447`) gives 0.3 to 0.6%**, below what runs of one build differ by. It stays on.
 - **The indexer top-k with candidate ids (`rhel8-b5445`)** takes 0.201 ms per prompt token instead of 0.224 to 0.228 (−10 to −12%) in the 31 to 38 batches of about 2,000 tokens, where it is 9% of a batch: about 1% of the reading, the +0.7 to +0.8% above.
 - **Fewer tokens read again with `lcp` (`rhel8-b5450`).** In both passes after the long text, `rhel8-b5427` read 11,683 more prompt tokens in large batches, about 2,900 for each of the four questions after the first, about 27 s at 430 tokens/s; `rhel8-b5450` read them in a few batches of a few tokens. The likely reason, from the code, not from a log: with `variance` the 32 checkpoints are spread evenly, about 2,500 tokens apart over 79,000, so a question went back to one up to that far before it; `lcp` keeps them closer near the end of the conversation, and from the second question on it goes back to the checkpoint kept where the questions part. The time of each try is not in the result, so this is computed from the batches, not timed.
-- **The draft with 1214.** After a short prompt the drafter proposes 1.79 tokens per step and 56% are accepted, 2.02 tokens produced per step of 77 ms: 26.2 tokens/s. With 1017 and `rhel8-b5399`, on the same five subjects, it proposed 2.16, 62% accepted, 2.35 per step of 78 ms: 30.4. Without the draft the two models run at the same speed (22.8 here, 22.9 with 1017 and `rhel8-b5379`). The setting of the draft was measured with 1017 only (above): with 1214 its drafter is less sure of its tokens, and `p_min` may cut its proposals too early.
+- **The draft with 1214.** After a short prompt the drafter proposes 1.79 tokens per step and 56% are accepted, 2.02 tokens produced per step of 77 ms: 26.2 tokens/s. With 1017 and `rhel8-b5399`, on the same five subjects, it proposed 2.16, 62% accepted, 2.35 per step of 78 ms: 30.4. Without the draft the two models run at the same speed (22.8 here, 22.9 with 1017 and `rhel8-b5379`). A lower `p_min` does not bring it back: 26.4 to 26.7 tokens/s at 0.75, 0.5 and 0.3, 23.9 without a threshold ([the settings of the draft](#the-settings-of-the-draft-rhel8-b5399)).
 
 ## Where the time goes
 
