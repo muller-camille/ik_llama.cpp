@@ -87,6 +87,10 @@ bool common_speculative_is_compat(llama_context * ctx_tgt);
 // true if the target must keep the hidden state of every prompt token
 bool common_speculative_needs_all_target_hidden(const common_speculative * spec);
 
+// The last tokens of the target that the drafter reads features of (a DFlash or DSpark drafter: the size of its window),
+// 0 for a drafter that reads none that way.
+int32_t common_speculative_target_window(const common_speculative * spec);
+
 common_speculative * common_speculative_init(
         common_params_speculative & params,
         llama_context             * ctx_tgt);

@@ -50,6 +50,26 @@ static inline llama_swa_window_view llama_swa_calc_window_view_compact(
     return result;
 }
 
+// Whether the outputs of a batch, if any, are its last tokens and at most keep of them: what a bounded decoder replay
+// needs (DeepSeek-V4.1), next to more than keep tokens.
+static inline bool llama_replay_outputs_are_tail(const int8_t * logits, int32_t n_tokens, int32_t n_outputs, int32_t keep) {
+    if (n_outputs == 0) {
+        return true;
+    }
+    if (n_outputs > keep) {
+        return false;
+    }
+    if (logits == nullptr) {
+        return n_outputs == 1;
+    }
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        if ((logits[i] != 0) != (i >= n_tokens - n_outputs)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct llama_kv_cell {
     llama_pos pos   = -1;
     // the token stored in this cell; n-gram architectures (DeepSeek-V4.1 engram)
@@ -127,6 +147,12 @@ struct llama_kv_cache {
     llama_pos pos_base_swa = 0;
 
     uint32_t live_swa() const { return head_swa - sink_rows; }
+
+    // DeepSeek-V4.1, bounded decoder replay: the decoder layers were left out of the last batch of the sequence, so the
+    // window lacks their rows. A batch of more than dsv41_replay_keep tokens masks what comes before its last tokens
+    // in these layers and reads none of them; a smaller one runs every layer on every token, and its first tokens
+    // would read them. Such a sequence can only go on with a large batch, or from nothing.
+    bool decoder_left_out = false;
 
     // computed before each graph build
     uint32_t n = 0;
@@ -371,7 +397,90 @@ struct llama_control_vector {
     }
 };
 
-struct llama_context {
+// What building a graph leaves in the context, and what filling its inputs and reading its results then goes by: the
+// input tensors, and what the builder decided. All of it belongs to one graph. A context that keeps several graphs
+// (llama_context::graph_slots) swaps it as a whole, so a member that a builder sets has to be in here, or in the list
+// of llama_context::graph_slot::swap.
+struct llama_graph_state {
+    // input tensors
+    struct ggml_tensor * inp_tokens = nullptr;      // I32 [n_batch]
+    std::vector<struct ggml_tensor *> inp_engram_rows; // I32 [n_cols*n_batch], one per engram layer
+    std::vector<struct ggml_tensor *> inp_engram_gate_ids; // I32 [hc]: 0..hc-1, dequantizes the gate scales via get_rows
+    struct ggml_tensor * inp_engram_gate_mask = nullptr; // F32 [n_batch]: 0 at image tokens (engram gate shut), 1 elsewhere
+    struct ggml_tensor * inp_embd = nullptr;        // F32 [n_embd, n_batch]
+    struct ggml_tensor * inp_pos = nullptr;         // I32 [n_batch]
+    struct ggml_tensor * inp_out_ids = nullptr;     // I32 [n_outputs]
+    struct ggml_tensor * inp_KQ_mask = nullptr;     // F32 [kv_size, n_batch]
+    struct ggml_tensor * inp_KQ_mask_swa = nullptr; // F32 [kv_size, n_batch]
+    struct ggml_tensor * inp_KQ_mask_swa_win = nullptr; // F32 [SWA W_view, n_batch]
+    struct ggml_tensor * inp_K_shift = nullptr;     // I32 [kv_size]
+    struct ggml_tensor * inp_mean = nullptr;        // F32 [n_batch, n_batch]
+    struct ggml_tensor * inp_cls = nullptr;         // I32 [n_batch]
+    struct ggml_tensor * inp_s_copy = nullptr;      // I32 [kv_size]
+    struct ggml_tensor * inp_s_mask = nullptr;      // F32 [1, n_kv]
+    struct ggml_tensor * inp_s_seq = nullptr;       // I32 [n_kv, n_batch]
+    struct ggml_tensor * inp_s_seq_qnext = nullptr; // I32 [1, n_batch]
+    struct ggml_tensor * inp_ssm_ids = nullptr;     // I32 [n_seqs] — ssm_scan source state ids (Mamba-2 / Nemotron-H)
+    struct ggml_tensor * inp_ple_rows = nullptr; // I32 [ple_n_heads * n_batch], qwen4exp n-gram rows
+    struct ggml_tensor * inp_pos_bucket = nullptr;    // I32 [n_batch|n_kv, n_batch]
+    struct ggml_tensor * inp_embd_enc = nullptr;      // F32 [n_embd, n_outputs_enc]
+    struct ggml_tensor * inp_KQ_mask_cross = nullptr; // F32 [n_outputs_enc, n_batch]
+    struct ggml_tensor * inp_scale = nullptr; // F32 [n_tokens]
+    struct ggml_tensor * inp_mtp_states = nullptr;
+    struct ggml_tensor * inp_mtp_carry = nullptr; // F32 [n_embd, nextn-1] per-head hidden at the last committed position
+    struct ggml_tensor * inp_dsa_sink = nullptr; // F32 [n_kv, n_tokens] per-sequence attention-sink boost for DSA indexer top-k
+    struct ggml_tensor * inp_kpool_cells     = nullptr; // I32 [kpool*n_pool] cell index of each pool member (pool b, member j at [b*kpool+j])
+    struct ggml_tensor * inp_kpool_bias      = nullptr; // F32 [n_pool, n_tokens] 0 if pool complete & visible to query, else -inf
+    struct ggml_tensor * inp_kpool_tail      = nullptr; // I32 [kpool-1, n_tokens] trailing incomplete pool cells (null when kpool==1)
+    struct ggml_tensor * inp_kpool_ape_slots = nullptr; // I32 [kpool] identity [0..kpool-1], gathers the ape rows in order
+    struct ggml_tensor * inp_msa_cells       = nullptr; // I32 [n_kv] identity, MiniMax-M3 expands selected blocks to cells with it
+    struct ggml_tensor * inp_msa_bias        = nullptr; // F32 [n_blocks, 1, n_tokens] forces each query's own block into the selection
+
+    // Qwen sparse attention: everything that depends on cache layout is computed on the host,
+    // so the graph only gathers, pools and scores. One entry per distinct compress ratio.
+    struct qsa_input {
+        int32_t ratio    = 0;
+        struct ggml_tensor * cell_blk  = nullptr; // I32 [n_kv]           block each cell belongs to
+        struct ggml_tensor * bias      = nullptr; // F32 [n_kv, n_tokens] causal mask plus the tail boost
+        // only the blocks this ubatch writes into are pooled again; the rest are read from kp_l
+        struct ggml_tensor * win_blocks = nullptr; // I32 [n_win]         which block each entry rebuilds
+        struct ggml_tensor * win_cells  = nullptr; // I32 [ratio*n_win]   member cells of those blocks
+        struct ggml_tensor * win_pos    = nullptr; // I32 [4*n_win]       mrope position of those blocks
+        struct ggml_tensor * head_w     = nullptr; // F32 [n_idx_h, n_tokens] all ones; the head sum is unweighted
+        struct ggml_tensor * cut_mask   = nullptr;
+    };
+    std::vector<qsa_input> inp_qsa;
+
+    // per-graph memo of Hadamard-rotated activations (prism.hadamard folded weights):
+    // several folded weights consume the same input activation; rotate it once per graph.
+    // Keyed by content (signs tensor + transform params), not by the per-weight transform
+    // pointer, so weights sharing one rotation reuse a single rotated tensor.
+    std::map<std::tuple<const struct ggml_tensor *, const struct ggml_tensor *, int64_t, int64_t, int64_t, int64_t>, struct ggml_tensor *> hadamard_memo;
+
+    struct swa_window_view_state {
+        bool active       = false;
+        bool compacted    = false;
+        int32_t n_kv      = 0;
+        int32_t n_tokens  = 0;
+        uint32_t window   = 0;
+        uint32_t pad      = 0;
+        int64_t w_view    = 0;
+        int64_t win_off   = 0;
+    } swa_window_view;
+
+    // keep slice chosen by the builder for this ubatch, read by the capture row accounting
+    struct dsv41_replay_state {
+        bool    active   = false;
+        int64_t keep     = 0;
+        bool    left_out = false; // the decoder layers were left out: the graph only writes the rows before them
+    } dsv41_replay;
+};
+
+// Whether the graphs of small batches are kept side by side, for the model and for its drafter: LLAMA_GRAPH_SLOTS=0
+// keeps the last one only, as before
+bool llama_graph_slots_enabled();
+
+struct llama_context : public llama_graph_state {
 
     struct periodic_tg_completion_state {
         bool pending = false;
@@ -455,8 +564,9 @@ struct llama_context {
     std::vector<std::set<llama_seq_id>> seq_ids_enc;
 
     // memory buffers used to evaluate the model
-    std::vector<uint8_t> buf_compute_meta;
+    llama_graph_meta buf_compute_meta;
     ggml_backend_sched_t sched = nullptr;
+    size_t sched_max_nodes = 0;
 
     static bool sched_copy_moe_cache(ggml_backend_t backend, const ggml_tensor * src,
             ggml_tensor * dst, ggml_cgraph * graph, ggml_backend_sched_copy_phase phase, void * user_data);
@@ -493,7 +603,22 @@ struct llama_context {
             std::vector<float> kq_mask_swa_data;
         };
 
-        struct kv_runtime_state {
+        // the graph that writes rows into the cache of the drafter, with what it needs to be computed again
+        struct cache_graph_state {
+            llama_graph_meta cache_compute_meta;
+            ggml_backend_sched_t cache_sched = nullptr;
+            int32_t cache_reserved_rows = 0;
+            ggml_cgraph * cache_graph = nullptr;
+            int32_t cache_graph_rows = 0;
+            int32_t cache_graph_write_pos = 0;
+            struct ggml_tensor * cache_input_target_features = nullptr;
+            struct ggml_tensor * cache_input_pos_ctx = nullptr;
+            struct ggml_tensor * cache_input_rows = nullptr;
+        };
+
+        struct kv_runtime_state : public cache_graph_state {
+            // the graphs for other numbers of rows, put aside: a draft appends as many as it had tokens accepted
+            std::vector<cache_graph_state> cache_graphs_aside;
             std::vector<struct ggml_tensor *> k_ctx_cache;
             std::vector<struct ggml_tensor *> v_ctx_cache;
             struct ggml_context * cache_ctx = nullptr;
@@ -503,20 +628,11 @@ struct llama_context {
             int32_t cache_write_pos = 0;
             int32_t cache_n_filled = 0;
             int32_t cache_update_rows = 0;
-            int32_t cache_reserved_rows = 0;
             int32_t cache_view_write_pos = 0;
             int32_t cache_view_n_filled = 0;
             uint64_t cache_applied_window_version = 0;
             bool cache_valid = false;
             bool cache_view_valid = false;
-            std::vector<uint8_t> cache_compute_meta;
-            ggml_backend_sched_t cache_sched = nullptr;
-            ggml_cgraph * cache_graph = nullptr;
-            int32_t cache_graph_rows = 0;
-            int32_t cache_graph_write_pos = 0;
-            struct ggml_tensor * cache_input_target_features = nullptr;
-            struct ggml_tensor * cache_input_pos_ctx = nullptr;
-            struct ggml_tensor * cache_input_rows = nullptr;
             struct ggml_tensor * kq_mask_tensor = nullptr;
             struct ggml_tensor * kq_mask_swa_tensor = nullptr;
             struct ggml_tensor * draft_tail_rows_tensor = nullptr;
@@ -702,55 +818,6 @@ struct llama_context {
     };
     dsv4_runtime dsv4;
 
-    // input tensors
-    struct ggml_tensor * inp_tokens;      // I32 [n_batch]
-    std::vector<struct ggml_tensor *> inp_engram_rows; // I32 [n_cols*n_batch], one per engram layer
-    std::vector<struct ggml_tensor *> inp_engram_gate_ids; // I32 [hc]: 0..hc-1, dequantizes the gate scales via get_rows
-    struct ggml_tensor * inp_engram_gate_mask = nullptr; // F32 [n_batch]: 0 at image tokens (engram gate shut), 1 elsewhere
-    struct ggml_tensor * inp_embd;        // F32 [n_embd, n_batch]
-    struct ggml_tensor * inp_pos;         // I32 [n_batch]
-    struct ggml_tensor * inp_out_ids;     // I32 [n_outputs]
-    struct ggml_tensor * inp_KQ_mask;     // F32 [kv_size, n_batch]
-    struct ggml_tensor * inp_KQ_mask_swa; // F32 [kv_size, n_batch]
-    struct ggml_tensor * inp_KQ_mask_swa_win = nullptr; // F32 [SWA W_view, n_batch]
-    struct ggml_tensor * inp_K_shift;     // I32 [kv_size]
-    struct ggml_tensor * inp_mean;        // F32 [n_batch, n_batch]
-    struct ggml_tensor * inp_cls;         // I32 [n_batch]
-    struct ggml_tensor * inp_s_copy;      // I32 [kv_size]
-    struct ggml_tensor * inp_s_mask;      // F32 [1, n_kv]
-    struct ggml_tensor * inp_s_seq;       // I32 [n_kv, n_batch]
-    struct ggml_tensor * inp_s_seq_qnext; // I32 [1, n_batch]
-    struct ggml_tensor * inp_ssm_ids;     // I32 [n_seqs] — ssm_scan source state ids (Mamba-2 / Nemotron-H)
-    struct ggml_tensor * inp_ple_rows = nullptr; // I32 [ple_n_heads * n_batch], qwen4exp n-gram rows
-    struct ggml_tensor * inp_pos_bucket;    // I32 [n_batch|n_kv, n_batch]
-    struct ggml_tensor * inp_embd_enc;      // F32 [n_embd, n_outputs_enc]
-    struct ggml_tensor * inp_KQ_mask_cross; // F32 [n_outputs_enc, n_batch]
-    struct ggml_tensor * inp_scale = nullptr; // F32 [n_tokens]
-    struct ggml_tensor * inp_mtp_states = nullptr;
-    struct ggml_tensor * inp_mtp_carry = nullptr; // F32 [n_embd, nextn-1] per-head hidden at the last committed position
-    struct ggml_tensor * inp_dsa_sink = nullptr; // F32 [n_kv, n_tokens] per-sequence attention-sink boost for DSA indexer top-k
-    struct ggml_tensor * inp_kpool_cells     = nullptr; // I32 [kpool*n_pool] cell index of each pool member (pool b, member j at [b*kpool+j])
-    struct ggml_tensor * inp_kpool_bias      = nullptr; // F32 [n_pool, n_tokens] 0 if pool complete & visible to query, else -inf
-    struct ggml_tensor * inp_kpool_tail      = nullptr; // I32 [kpool-1, n_tokens] trailing incomplete pool cells (null when kpool==1)
-    struct ggml_tensor * inp_kpool_ape_slots = nullptr; // I32 [kpool] identity [0..kpool-1], gathers the ape rows in order
-    struct ggml_tensor * inp_msa_cells       = nullptr; // I32 [n_kv] identity, MiniMax-M3 expands selected blocks to cells with it
-    struct ggml_tensor * inp_msa_bias        = nullptr; // F32 [n_blocks, 1, n_tokens] forces each query's own block into the selection
-
-    // Qwen sparse attention: everything that depends on cache layout is computed on the host,
-    // so the graph only gathers, pools and scores. One entry per distinct compress ratio.
-    struct qsa_input {
-        int32_t ratio    = 0;
-        struct ggml_tensor * cell_blk  = nullptr; // I32 [n_kv]           block each cell belongs to
-        struct ggml_tensor * bias      = nullptr; // F32 [n_kv, n_tokens] causal mask plus the tail boost
-        // only the blocks this ubatch writes into are pooled again; the rest are read from kp_l
-        struct ggml_tensor * win_blocks = nullptr; // I32 [n_win]         which block each entry rebuilds
-        struct ggml_tensor * win_cells  = nullptr; // I32 [ratio*n_win]   member cells of those blocks
-        struct ggml_tensor * win_pos    = nullptr; // I32 [4*n_win]       mrope position of those blocks
-        struct ggml_tensor * head_w     = nullptr; // F32 [n_idx_h, n_tokens] all ones; the head sum is unweighted
-        struct ggml_tensor * cut_mask   = nullptr;
-    };
-    std::vector<qsa_input> inp_qsa;
-
     // the pooled block keys no longer match the raw indexer keys and the next built graph must
     // pool every block; set on state restore and defrag, cleared by that graph's host fill
     bool qsa_pooled_stale = false;
@@ -758,28 +825,10 @@ struct llama_context {
     // token at each position of a sequence, read by the PLE n-gram hash
     std::map<llama_seq_id, std::vector<llama_token>> ple_hist;
 
-    // per-graph memo of Hadamard-rotated activations (prism.hadamard folded weights):
-    // several folded weights consume the same input activation; rotate it once per graph.
-    // Keyed by content (signs tensor + transform params), not by the per-weight transform
-    // pointer, so weights sharing one rotation reuse a single rotated tensor.
-    std::map<std::tuple<const struct ggml_tensor *, const struct ggml_tensor *, int64_t, int64_t, int64_t, int64_t>, struct ggml_tensor *> hadamard_memo;
-
-    struct swa_window_view_state {
-        bool active       = false;
-        bool compacted    = false;
-        int32_t n_kv      = 0;
-        int32_t n_tokens  = 0;
-        uint32_t window   = 0;
-        uint32_t pad      = 0;
-        int64_t w_view    = 0;
-        int64_t win_off   = 0;
-    } swa_window_view;
-
-    // keep slice chosen by the builder for this ubatch, read by the capture row accounting
-    struct dsv41_replay_state {
-        bool    active = false;
-        int64_t keep   = 0;
-    } dsv41_replay;
+    // set by llama_decode for the graph of an ubatch: it may leave out the decoder layers
+    bool dsv41_leave_out    = false;
+    // llama_set_replay_next(), for the next llama_decode only
+    bool dsv41_next_replays = false;
 
     // multi-head MTP chaining state: head k's output row at the last committed position,
     // written back after each warmup/update decode and fed into the next MTP graph through
@@ -799,8 +848,27 @@ struct llama_context {
     int32_t mtp_step_idx = 0;
     int32_t mtp_n_heads = 0;
 
+    // Drops every graph that is kept, and leaves the context with its own scheduler
     void reset_scheduler();
+    // Whether the graph at hand, or this one (fits_graph), can be computed again for this batch
     bool can_reuse_graph(const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash);
+    bool fits_graph(const Prev & kept, const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash) const;
+    // The graph that was built for this batch is the one at hand, to be computed again when it fits
+    void keep_graph(ggml_cgraph * graph, const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash);
+    ggml_cgraph * kept_graph() const;
+
+    // A draft to verify has another number of tokens at almost every step, and with it another graph. The graphs of
+    // small batches are kept side by side, each with a scheduler, the memory of its tensors and what building it left
+    // in the context. The one at hand is in the context itself, as when there is only one; the others are here.
+    // Slot 0 is the scheduler of the context, for everything but these small batches.
+    struct graph_slot;
+    std::vector<std::unique_ptr<graph_slot>> graph_slots;
+    size_t   graph_slot_at_hand = 0;
+    uint64_t graph_slot_clock   = 0;
+    void use_graph_slot(size_t i);
+    void choose_graph_slot(const llama_batch & u_batch, uint64_t seq_fingerprint, uint64_t model_state_hash);
+    // the graphs that are kept are not to be computed again
+    void drop_graphs();
 
     struct CacheCopy {
         ggml_tensor * cpy = nullptr;

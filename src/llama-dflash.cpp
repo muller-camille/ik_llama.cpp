@@ -57,6 +57,42 @@ static ggml_backend_t llama_backend_for_tensor(const llama_context & lctx, const
     return nullptr;
 }
 
+// A draft appends one row to the cache of the drafter per token of the step before that was kept: 1 to 5 with 4
+// tokens proposed at most. The graph that writes n rows is kept for each of these numbers, with its scheduler. Its
+// rows, their positions and where they go are inputs, for a drafter of DeepSeek-V4. More rows than that come from a
+// prompt: they have one place for all of them, and the graph in it is only good for the same number again.
+static void llama_dflash_use_cache_graph(llama_context & lctx, int32_t n_rows) {
+    constexpr int32_t max_rows = 16;
+    using graph_state = llama_context::dflash_runtime::cache_graph_state;
+
+    auto & kv = lctx.dflash.kv;
+    if (!lctx.model.hparams.dflash_dsv4 || n_rows <= 0 || kv.cache_graph == nullptr || lctx.backends.size() != 1 ||
+            !lctx.cparams.graph_reuse || !llama_graph_slots_enabled()) {
+        return;
+    }
+    auto place = [](int32_t rows) { return std::min(rows, max_rows + 1); };
+    if (place(kv.cache_graph_rows) == place(n_rows)) {
+        return;
+    }
+    for (graph_state & aside : kv.cache_graphs_aside) {
+        if (place(aside.cache_graph_rows) == place(n_rows)) {
+            std::swap(aside, static_cast<graph_state &>(kv));
+            return;
+        }
+    }
+    // empty: it gets a scheduler and a graph where there is none yet. There are max_rows + 1 places at most.
+    kv.cache_graphs_aside.emplace_back();
+    std::swap(kv.cache_graphs_aside.back(), static_cast<graph_state &>(kv));
+}
+
+static void llama_dflash_free_cache_graphs(llama_context & lctx) {
+    auto & kv = lctx.dflash.kv;
+    for (auto & aside : kv.cache_graphs_aside) {
+        ggml_backend_sched_free(aside.cache_sched);
+    }
+    kv.cache_graphs_aside.clear();
+}
+
 bool llama_context::ensure_dflash_kv_cache_tensors(int32_t cross_ctx) {
     const int32_t target_cross_ctx = std::max<int32_t>(1, cross_ctx);
     const int32_t target_token_capacity = std::max<int32_t>(
@@ -85,6 +121,7 @@ bool llama_context::ensure_dflash_kv_cache_tensors(int32_t cross_ctx) {
         }
 
         free_dflash_kv_cache_tensors();
+        drop_graphs(); // they read and write the tensors that are gone
         if (dflash.kv.cache_sched != nullptr) {
             ggml_backend_sched_free(dflash.kv.cache_sched);
             dflash.kv.cache_sched = nullptr;
@@ -178,6 +215,7 @@ bool llama_context::ensure_dflash_kv_cache_tensors(int32_t cross_ctx) {
 }
 
 void llama_context::free_dflash_kv_cache_tensors() {
+    llama_dflash_free_cache_graphs(*this);
     auto release_vector = [](auto & v) {
         using vec_type = std::decay_t<decltype(v)>;
         vec_type().swap(v);
@@ -496,6 +534,8 @@ bool llama_prepare_dflash_graph_inputs(
     const int32_t update_rows = cache_plan.cache_up_to_date
             ? 0
         : (cache_plan.rebuild_cache ? n_rows : cache_plan.append_rows);
+    int64_t t_prof = ggml_profile_since(nullptr, 0);
+    llama_dflash_use_cache_graph(lctx, update_rows);
     const size_t max_nodes = lctx.model.max_nodes((int) std::max<int32_t>(1, cross_ctx)) + 24 * lctx.model.hparams.n_layer;
     const size_t meta_size = ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false);
     if (lctx.dflash.kv.cache_compute_meta.size() != meta_size) {
@@ -567,6 +607,7 @@ bool llama_prepare_dflash_graph_inputs(
                  lctx.dflash.kv.cache_graph_write_pos == lctx.dflash.kv.cache_write_pos);
         if (can_reuse_kv_graph) {
             gf_kv = lctx.dflash.kv.cache_graph;
+            ggml_profile_since("graph that feeds the drafter: kept", t_prof);
         } else {
             gf_kv = llm_build_context::llama_build_graph_dflash_kv_cache(lctx);
             if (gf_kv == nullptr || lctx.dflash.kv.cache_input_target_features == nullptr ||
@@ -582,6 +623,7 @@ bool llama_prepare_dflash_graph_inputs(
             lctx.dflash.kv.cache_graph = gf_kv;
             lctx.dflash.kv.cache_graph_rows = update_rows;
             lctx.dflash.kv.cache_graph_write_pos = lctx.dflash.kv.cache_write_pos;
+            ggml_profile_since("graph that feeds the drafter: built", t_prof);
         }
 
         ggml_backend_t kv_feature_backend = llama_backend_for_tensor(lctx, lctx.dflash.kv.cache_input_target_features);

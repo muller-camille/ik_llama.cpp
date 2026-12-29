@@ -16,6 +16,20 @@
 #include <cinttypes>
 #include <cstring>
 #include <string>
+#include <cstdint>
+#include <memory>
+#include <new>
+#include <utility>
+
+// The memory of the tensors of a graph has room for 65536 nodes and a graph takes a few thousand: it is not cleared, so
+// that the system only gives the part in use.
+template <typename T>
+struct llama_no_init_allocator : public std::allocator<T> {
+    template <typename U> struct rebind { using other = llama_no_init_allocator<U>; };
+    template <typename U> void construct(U * p) noexcept { ::new (static_cast<void *>(p)) U; }
+    template <typename U, typename... Args> void construct(U * p, Args &&... args) { ::new (static_cast<void *>(p)) U(std::forward<Args>(args)...); }
+};
+using llama_graph_meta = std::vector<uint8_t, llama_no_init_allocator<uint8_t>>;
 
 #ifdef __GNUC__
 #ifdef __MINGW32__

@@ -836,6 +836,25 @@ extern "C" {
     //       cannot read such a state: llama_state_seq_set_data() would refuse it
     LLAMA_API int32_t llama_state_seq_prefix_check(struct llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id);
 
+    // DeepSeek-V4.1 with --swa-compress reads a prompt with its decoder layers on the last N tokens of a batch only
+    // (dsv41_replay_keep). A batch of more than N tokens that has no output can leave them out altogether when another
+    // such batch of the sequence follows: that one does not read their rows.
+    //
+    // N, or 0 where batches are not read that way.
+    LLAMA_API int32_t llama_replay_keep(const struct llama_context * ctx);
+    // Says that the batch after the next llama_decode() goes on with the sequence and has more than N tokens: that
+    // llama_decode() may leave out the decoder layers. Holds for that one call. LLAMA_REPLAY_LAST=0 in the environment
+    // has them run in every batch all the same.
+    LLAMA_API void    llama_set_replay_next(struct llama_context * ctx, bool next_replays);
+    // Whether the last llama_decode() left them out.
+    LLAMA_API bool    llama_replay_left_out(const struct llama_context * ctx);
+    // The tokens the next batch of the sequence must have: N + 1 when they were left out of the last one, else 1.
+    // llama_decode() refuses a smaller batch.
+    LLAMA_API int32_t llama_replay_batch_min(const struct llama_context * ctx);
+    // The same of a state made with llama_state_seq_get_data(): whether a sequence it is restored into can only go on
+    // with a batch of more than N tokens. Versions that do not know such states refuse them.
+    LLAMA_API bool    llama_state_seq_needs_replay(const uint8_t * src, size_t size);
+
     LLAMA_API llama_pos llama_kv_cache_swa_rewind_floor(const struct llama_context * ctx);
 
     LLAMA_API llama_pos llama_kv_cache_n_swa(const struct llama_context * ctx);

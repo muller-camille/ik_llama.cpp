@@ -38,7 +38,7 @@ llm_build_context::llm_build_context(
     bool   warmup,
     int    n_outputs_,
     bool   clear_lctx_inputs,
-    std::vector<uint8_t> * buf_compute_meta_override) :
+    llama_graph_meta * buf_compute_meta_override) :
         model            (lctx.model),
         lctx             (lctx),
         hparams          (model.hparams),

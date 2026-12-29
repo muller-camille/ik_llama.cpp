@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-impl.h"
+#include <memory>
 #include <map>
 #include <regex>
 #include <string>
@@ -127,7 +128,10 @@ struct llama_grammar {
     // note: allow null vocab for testing (not great)
     const llama_vocab* vocab;
 
-    const llama_grammar_rules  rules;  // TODO: shared ptr
+    // The rules do not change once the grammar is parsed, and the stacks point into them. The copies of a grammar
+    // share them: with a draft there are one or two copies per step, and the grammar of the tools of a request can
+    // have thousands of elements.
+    const std::shared_ptr<const llama_grammar_rules> rules;
     llama_grammar_stacks stacks;
 
     // buffer for partially generated UTF-8 sequence from accepted tokens

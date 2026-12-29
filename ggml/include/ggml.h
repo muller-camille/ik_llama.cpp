@@ -965,6 +965,11 @@ extern "C" {
     GGML_API void    ggml_time_init(void); // call this once at the beginning of the program
     GGML_API int64_t ggml_time_ms(void);
     GGML_API int64_t ggml_time_us(void);
+
+    // For the report of GGML_PROFILE=1: what the calling thread does between two graphs. Adds the time since t0 to
+    // the line `what` (a string that stays where it is) and returns the time now, for the next one; with what = NULL
+    // it only returns the time. Without GGML_PROFILE it does nothing and returns 0. One thread at a time.
+    GGML_API int64_t ggml_profile_since(const char * what, int64_t t0);
     GGML_API int64_t ggml_cycles(void);
     GGML_API int64_t ggml_cycles_per_ms(void);
 

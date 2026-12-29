@@ -79,6 +79,7 @@ static void server_prompt_checkpoint_update(server_prompt_checkpoint & ckpt, lla
     if (n != checkpoint_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", checkpoint_size, n);
     }
+    ckpt.needs_replay = llama_state_seq_needs_replay(ckpt.data.data(), ckpt.data.size());
 }
 
 static void log_text(const gpt_params & params_base, const std::string & text) {
@@ -3075,6 +3076,7 @@ static size_t load_checkpoints_from_file(const std::string & filename, std::list
             if (data_len > 0) {
                 checkpoint.data.resize(data_len);
                 file.read(reinterpret_cast<char *>(checkpoint.data.data()), data_len * sizeof(uint8_t));
+                checkpoint.needs_replay = llama_state_seq_needs_replay(checkpoint.data.data(), checkpoint.data.size());
             }
             checkpoints.push_back(checkpoint);
         }
@@ -4062,6 +4064,45 @@ void server_context::create_checkpoint_at_interval(server_slot & slot) {
     }
 }
 
+server_prompt_cuts server_context::prompt_cuts(const server_slot & slot, int32_t n_past, int32_t n_room) const {
+    int32_t run_end = std::max(0, n_past);
+    while (run_end < slot.n_prompt_tokens && slot.prompt_tokens[run_end] != LLAMA_TOKEN_NULL) {
+        ++run_end;
+    }
+    const bool ckpt = params_base.do_checkpoint;
+    return {
+        /*.n_prompt   =*/ slot.n_prompt_tokens,
+        /*.run_end    =*/ run_end,
+        /*.n_batch    =*/ n_room,
+        /*.n_past_lcp =*/ ckpt ? slot.n_past_lcp : -1,
+        /*.n_past_msg =*/ ckpt ? slot.n_past_msg : -1,
+        /*.tolerance  =*/ ckpt ? params_base.ctx_checkpoints_tolerance : -1,
+        /*.last_alone =*/ slot.n_buffer != 0 && params_base.can_ban_phrases && llama_model_has_recurrent(model),
+    };
+}
+
+bool server_context::leave_out_decoder(int32_t n_tokens) const {
+    const int32_t keep = llama_replay_keep(ctx);
+    if (keep <= 0 || slots.size() != 1 || n_tokens != batch.n_tokens) {
+        return false;
+    }
+    const auto & slot = slots.front();
+    // more of the prompt to come, and no checkpoint wanted here: one where prompts part, or at the end of the prompt,
+    // is one that a request with few new tokens goes back to
+    if (slot.state != SLOT_STATE_IDLE || slot.command != SLOT_COMMAND_LOAD_PROMPT || slot.embedding || slot.ga_n != 1 ||
+            slot.do_checkpoint || slot.do_rewind_chekpoint || slot.n_past_prompt >= slot.n_prompt_tokens) {
+        return false;
+    }
+    // the drafter reads the last rows of the decoder layers, keep of each batch: what its window holds in the end has
+    // to come from batches that have them
+    const int32_t window = slot.spec ? common_speculative_target_window(slot.spec) : 0;
+    if (slot.spec && window <= 0 && server_speculative_uses_target_features(slot.params.speculative)) {
+        return false;
+    }
+    return server_prompt_leave_out(prompt_cuts(slot, slot.n_past_prompt, llama_n_batch(ctx)), slot.n_past_prompt, keep,
+            (window + keep - 1)/keep);
+}
+
 void server_context::apply_checkpoint(server_slot & slot) {
     // checkpoints hold KV positions, which start after the server-wide system prompt; cache_tokens positions do not
     // (ikawrakow/ik_llama.cpp#3067)
@@ -4070,9 +4111,16 @@ void server_context::apply_checkpoint(server_slot & slot) {
     const bool has_new_tokens = (slot.n_past < slot.prompt_tokens.size());
     const auto pos_min_thold = std::max(0, pos_next - (has_new_tokens ? 0 : 1) - llama_kv_cache_n_swa(ctx));
     const bool is_openpangu = llama_model_is_openpangu(model);
-    if (slot.n_past > 0 && slot.n_past < slot.cache_tokens.n_tokens()) {
+    // DeepSeek-V4.1: the prompt before this one was interrupted, or saved, after a batch without the decoder layers.
+    // This one goes on from there only with a large batch; otherwise from a checkpoint, as if it left the cached one.
+    const int32_t replay_keep = llama_replay_keep(ctx);
+    const auto room_at = [&](int32_t n_past_prompt) {
+        return server_prompt_batch_room(prompt_cuts(slot, n_past_prompt, llama_n_batch(ctx)), n_past_prompt);
+    };
+    const bool too_short = llama_replay_batch_min(ctx) > 1 && room_at(slot.n_past_prompt) < llama_replay_batch_min(ctx);
+    if (slot.n_past > 0 && (slot.n_past < slot.cache_tokens.n_tokens() || too_short)) {
         int32_t pos_min = llama_kv_cache_seq_pos_min(slot.ctx, slot.id);
-        if (pos_min >= pos_min_thold) {
+        if (pos_min >= pos_min_thold || too_short) {
             SLT_WRN(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d\n", slot.n_past, (int)slot.cache_tokens.size(), slot.id, pos_min);
             // Drop checkpoints invalidated by the rewind.
             for (auto ck = slot.server_cached_prompt.checkpoints.begin(); ck != slot.server_cached_prompt.checkpoints.end();) {
@@ -4093,7 +4141,16 @@ void server_context::apply_checkpoint(server_slot & slot) {
             }
 
             const auto usable = [&](const auto & cur) {
-                return cur.pos_max <= pos_next && (cur.pos_min < pos_min_thold || cur.pos_min == 0);
+                if (cur.pos_max > pos_next || !(cur.pos_min < pos_min_thold || cur.pos_min == 0)) {
+                    return false;
+                }
+                if (cur.needs_replay) {
+                    // where the prompt would go on, as below once it is restored
+                    const llama_pos pos_c = std::min(pos_next, std::max(cur.pos_min + 1, cur.pos_max));
+                    const int32_t n_c = slot.cache_tokens.size_up_to_pos(std::max<llama_pos>(0, pos_c - pos_base));
+                    return room_at(slot.cache_tokens.get_common_prefix_first_n(ctx, slot.prompt_tokens, n_c, true).second) > replay_keep;
+                }
+                return true;
             };
             auto it = std::find_if(
                 slot.server_cached_prompt.checkpoints.rbegin(),
@@ -4667,6 +4724,8 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                     }
                     slot.n_prompt_tokens_cache = slot.n_past_prompt;
                     slot.n_prompt_tokens_processed = 0;
+                    slot.n_prompt_batches  = 0;
+                    slot.n_prompt_left_out = 0;
                     // GET /progress: the size of the prompt and what was reused, before the first batch is read
                     publish_progress();
                 }
@@ -4696,7 +4755,13 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                 slot.cache_tokens.keep_first(slot.n_past);
                 int p0 = (int)system_tokens.size() + slot.n_past;
                 p0 = system_tokens.size() + slot.cache_tokens.pos_next();
-                const bool trimmed = common_speculative_trim_sequence(slot.spec, ctx, slot.id, p0);
+                bool trimmed = common_speculative_trim_sequence(slot.spec, ctx, slot.id, p0);
+                if (trimmed && llama_replay_batch_min(ctx) > 1 && slot.n_past_prompt < slot.n_prompt_tokens &&
+                        server_prompt_batch_room(prompt_cuts(slot, slot.n_past_prompt, n_batch - batch.n_tokens), slot.n_past_prompt) < llama_replay_batch_min(ctx)) {
+                    // apply_checkpoint() and leave_out_decoder() see to it that this does not happen
+                    SLT_ERR(slot, "the tokens left to read after position %d are too few to go on without the rows of the decoder layers: the prompt is read again from its start\n", p0);
+                    trimmed = false;
+                }
                 if (!trimmed) {
                     // could not partially delete (likely using a non-Transformer model)
                     common_speculative_clear_sequence_kv(slot.spec, ctx, slot.id);
@@ -4772,9 +4837,13 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                 int32_t ga_w = slot.ga_w;
                 const int32_t prompt_batch_i0 = batch.n_tokens;
 
+                // where this batch ends: for a checkpoint, at an image, or when it is full
+                const int32_t n_batch_end = server_prompt_batch_end(prompt_cuts(slot, slot.n_past_prompt, n_batch - batch.n_tokens),
+                        slot.n_past_prompt, llama_replay_batch_min(ctx));
+
                 // add prompt tokens for processing in the current batch
                 // TODO: the self-extend stuff here is a mess - simplify and/or abstract it somehow
-                while (slot.n_past_prompt < slot.n_prompt_tokens && batch.n_tokens < n_batch) {
+                while (slot.n_past_prompt < n_batch_end) {
                     // get next token to process
                     llama_token cur_tok = slot.prompt_tokens[slot.n_past_prompt];
                     if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -4800,15 +4869,15 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                     slot.n_past++;
                     slot.image_just_processed = false;
                     // lcp: a root checkpoint where the prompt left the cached one, or before its last chat message
-                    if (params_base.do_checkpoint && slot.n_past_lcp > 0 && slot.n_past_prompt == slot.n_past_lcp) {
-                        slot.do_checkpoint = true;
-                        slot.do_checkpoint_lcp = true;
-                        slot.n_past_lcp = -1;
-                    }
-                    if (params_base.do_checkpoint && slot.n_past_msg > 0 && slot.n_past_prompt == slot.n_past_msg) {
-                        slot.do_checkpoint = true;
-                        slot.do_checkpoint_lcp = true;
-                        slot.n_past_msg = -1;
+                    // (not in the middle of a batch that has to be large: server_prompt_batch_end)
+                    for (int32_t * n_past_root : { &slot.n_past_lcp, &slot.n_past_msg }) {
+                        if (params_base.do_checkpoint && *n_past_root > 0 && slot.n_past_prompt == *n_past_root) {
+                            if (slot.n_past_prompt == n_batch_end) {
+                                slot.do_checkpoint = true;
+                                slot.do_checkpoint_lcp = true;
+                            }
+                            *n_past_root = -1;
+                        }
                     }
                     if (params_base.do_checkpoint && slot.n_prompt_tokens - slot.n_past_prompt == params_base.ctx_checkpoints_tolerance) {
                         slot.do_checkpoint = true;
@@ -4951,6 +5020,7 @@ void server_context::speculative_decoding_accept() {
             ban_set_ptr = &ban_set;
         }
 
+        int64_t t_prof = ggml_profile_since(nullptr, 0);
         try {
             ids = slot.draft_proposal_dists.empty()
                 ? common_sampler_sample_and_accept_n(slot.ctx_sampling, ctx, slot.i_batch_dft, slot.drafted, false, ban_set_ptr)
@@ -4969,6 +5039,8 @@ void server_context::speculative_decoding_accept() {
             slot.draft_proposal_dists.clear();
             continue;
         }
+
+        t_prof = ggml_profile_since("draft: tokens sampled from the logits of the model", t_prof);
 
         std::vector<int32_t> accepted_output_indices;
         if (server_speculative_uses_target_features(slot.params.speculative)) {
@@ -5022,6 +5094,7 @@ void server_context::speculative_decoding_accept() {
             continue;
         }
         slot.spec_target_only = false;
+        t_prof = ggml_profile_since("draft: what was kept and what was refused, in the caches", t_prof);
 
         bool rewind_failed = false;
         for (size_t i = 0; i < ids.size(); ++i) {
@@ -5071,6 +5144,7 @@ void server_context::speculative_decoding_accept() {
             }
 
         }
+        ggml_profile_since("draft: tokens turned into text and sent", t_prof);
         if (rewind_failed) {
             continue;
         }
@@ -5461,6 +5535,7 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
             return n;
         };
 
+        llama_set_replay_next(ctx, leave_out_decoder(n_tokens));
         const int ret = server_decode(ctx, batch_view);
         if (ret != 0) {
             if (n_batch == 1 || ret < 0) {
@@ -5507,6 +5582,16 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
             continue; // continue loop of n_batch
         }
 
+        for (auto & slot : slots) {
+            if (server_slot_prompt_batch_overlaps(slot, i, i + n_tokens)) {
+                slot.n_prompt_batches++;
+                slot.n_prompt_left_out += llama_replay_left_out(ctx);
+                if (slot.n_prompt_left_out > 0 && slot.command != SLOT_COMMAND_LOAD_PROMPT) {
+                    SLT_INF(slot, "prompt read in %d batches, %d of them without the decoder layers\n", slot.n_prompt_batches, slot.n_prompt_left_out);
+                }
+            }
+        }
+
     if (server_speculative_uses_target_features(params_base.speculative)) {
         for (auto & slot : slots) {
             if (!slot.spec || !server_speculative_uses_target_features(slot.params.speculative)) {
@@ -5514,6 +5599,12 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
             }
 
             if (slot.spec_prompt_warmup_failed) {
+                continue;
+            }
+
+            // the decoder layers were left out of this batch: there is nothing of them to read, and what the drafter
+            // reads in the end comes from later batches (leave_out_decoder)
+            if (llama_replay_left_out(ctx)) {
                 continue;
             }
 
@@ -5820,7 +5911,8 @@ void server_context::update_slots() {
                 llama_rewind_ckpt_discard(slot.ctx, { LLAMA_CHECKPOINT_REWIND, 0,  n <0 ? 0 : n  }, slot.id);
                 create_rewind_checkpoint(slot); // snapshot before speculative decoding
             }
-            if (common_speculative_before_draft(
+            const int64_t t_prof = ggml_profile_since(nullptr, 0);
+            const bool saved = common_speculative_before_draft(
                     slot.spec,
                     model,
                     ctx,
@@ -5830,7 +5922,9 @@ void server_context::update_slots() {
                     n_past_pre_spec,
                     slot.sampled,
                     max_tokens,
-                    ckpt_mode)) {
+                    ckpt_mode);
+            ggml_profile_since("draft: checkpoint of the state and of the sampler", t_prof);
+            if (saved) {
                 const common_speculative_checkpoint * ckpt = common_speculative_get_checkpoint(slot.spec);
                 GGML_ASSERT(ckpt != nullptr);
                 const char * mode_name = ckpt->mode == LLAMA_SPEC_CKPT_PER_STEP ? "per-step" :

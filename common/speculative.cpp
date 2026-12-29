@@ -1296,6 +1296,11 @@ bool common_speculative_needs_all_target_hidden(const common_speculative * spec)
     return true;
 }
 
+int32_t common_speculative_target_window(const common_speculative * spec) {
+    const auto * dflash_state = common_speculative_get_dflash_state(spec);
+    return dflash_state != nullptr ? dflash_state->cross_ctx : 0;
+}
+
 // initialization of the speculative decoding system
 //
 common_speculative * common_speculative_init(
@@ -2660,14 +2665,10 @@ static bool common_speculative_checkpoint_save(
         return false;
     }
 
-    ckpt.sampler = common_sampler_init(model, sparams);
+    ckpt.sampler = sampler_src != nullptr ? common_sampler_copy(sampler_src) : common_sampler_init(model, sparams);
     if (ckpt.sampler == nullptr) {
         common_speculative_checkpoint_discard(ckpt, ctx);
         return false;
-    }
-
-    if (sampler_src != nullptr) {
-        common_sampler_clone(sampler_src, ckpt.sampler);
     }
 
     return true;

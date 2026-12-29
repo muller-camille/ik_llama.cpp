@@ -331,7 +331,90 @@ After a short prompt `rhel8-b5464` generates 23.43 tokens/s (23.36, 23.51), 23.1
 - **The generation gains 7%**, and the masks were the cause: a token spends 0.4 ms outside the graphs, as after a short prompt, instead of 3.2. The graph itself is 0.6 ms shorter, half of it the start of the threads, 0.03 ms after the call instead of 0.33 (likely because the wait between two graphs is now too short for them to go to sleep).
 - **The reading gains 12%** with layer 20 on the last 256 tokens, 0.64 s per batch of 2048: the text is read in 812 s instead of 912. The figure computed beforehand was 391 tokens/s.
 - **The texts are as expected**: the one of `rhel8-b5459` with `LLAMA_REPLAY_BOUNDARY=0`, another one without it. Whether the answers are as good has not been compared.
-- The profile of the batches is missing for `rhel8-b5464`: with this change the graphs of the first batches and those after them have the same number of nodes, 3294, which is what the profile tells graphs apart by, so it timed the first 7 and left out 149.
+- The profile of the batches is missing for `rhel8-b5464`: with this change the graphs of the first batches and those after them have the same number of nodes, 3294, which is what the profile tells graphs apart by, so it timed the first 7 and left out 149. The pass with `LLAMA_REPLAY_LAST=0` [below](#rhel8-b5472-layers-21-to-39-in-the-last-large-batch-only) has them: it computes the same.
+
+## `rhel8-b5472`: layers 21 to 39 in the last large batch only
+
+The same run again, 29 Dec, with a pass where `LLAMA_REPLAY_LAST=0` has these layers run in every batch, as `rhel8-b5464` does.
+
+| After 318,961 tokens | `rhel8-b5472`, `LLAMA_REPLAY_LAST=0` | `rhel8-b5472` |
+|---|---|---|
+| Long text read, tokens/s | 390.0 | 459.6 |
+| Time to read it | 818 s | 694 s |
+| Generated, tokens/s (lowest, highest try) | 20.51 (20.35, 20.67) | 20.45 (20.37, 20.54) |
+| Fingerprint of the first text | `b8b8a0b5f157` | `b8b8a0b5f157` |
+
+After a short prompt it generates 23.15 tokens/s (23.02, 23.29), the text of the releases before (`3e4ab3b2b851`). With `rhel8-b5459` the long text was read at 348.7 tokens/s, in 915 s: the two changes together give 32%.
+
+What a batch is made of, on average over the text:
+
+| Part of a batch graph | `LLAMA_REPLAY_LAST=0`, 148 batches | Without layers 21 to 39, 154 batches |
+|---|---|---|
+| The experts | 1797 ms | 1516 ms |
+| The indexer | 996 ms | 753 ms |
+| The attention | 770 ms | 673 ms |
+| Everything else | 1677 ms | 1450 ms |
+| The whole graph | 5242 ms | 4391 ms |
+
+- **The reading gains 18%**, with the same text. The figure computed beforehand was 461 tokens/s.
+- **Going back to a checkpoint gives the same texts.** `ESSAI=lots ./reprises.sh` on this release: the seven texts are the same with these layers in every batch and in the last large one only, after 5 returns to a checkpoint, none refused, and 3 conversations read back from a file; 5 batches were read without the layers. The checkpoints and the files have the same size (85.140 and 594.257 MiB at most).
+- Not tried on the server: a prompt interrupted while it is read, then gone on with (`test-replay-cuts` covers it on random requests).
+
+### `rhel8-b5472` with the drafter
+
+29 Dec, 32 threads, DSpark (`n_max=4`), 5 tries, the long text read once. The pass with `LLAMA_REPLAY_LAST=0` was not finished.
+
+| | After a short prompt | After 318,961 tokens |
+|---|---|---|
+| Long text read, tokens/s | | 458.3 |
+| Generated, tokens/s (lowest, highest try) | 27.08 (24.64, 30.46) | 24.34 (22.92, 25.25) |
+| A step of the draft | 75.0 ms, 2.02 tokens (56% accepted) | 90.0 ms, 2.19 tokens (61%) |
+| of which in graphs | 70.5 ms | 86.0 ms |
+| and outside them | 4.5 ms | 4.0 ms |
+| the indexer | | 7.9 ms |
+| the attention of the 37 first layers | 2.7 ms | 7.5 ms |
+| Fingerprint of the first text | `37f9babf3536` | `51a083bb7e78` |
+
+- **The drafter costs the reading nothing**: 458.3 tokens/s against 459.6 without it, and layers 21 to 39 are left out of as many batches, 154. The window of the drafter does not grow with the context, so this holds for any `CTX`.
+- **Between its graphs a step does what a token alone does in 0.4 ms**, ten times as long. From the code: the graph of the model is built again whenever the number of tokens of the draft changes, the one of the drafter at every step.
+
+## `rhel8-b5474`: the indexer through AMX
+
+The run of the two releases before it, 29 Dec, without the drafter, with a pass where `GGML_INDEXER_AMX=0` has the indexer in AVX-512 as before.
+
+| After 318,961 tokens | `GGML_INDEXER_AMX=0` | `rhel8-b5474` |
+|---|---|---|
+| Long text read, tokens/s | 457.0 | 505.6 |
+| Time to read it | 698 s | 631 s |
+| Generated, tokens/s (lowest, highest try) | 20.34 (20.29, 20.39) | 20.40 (20.38, 20.42) |
+| Fingerprint of the first text | `b8b8a0b5f157` | `b8b8a0b5f157` |
+| The indexer in a batch of 2048 tokens (layers 2, 8, 14) | 771 ms of 4416 | 347 ms of 3986 |
+| in the last large batch (1,510 tokens, all its layers) | 1533 ms of 4843 | 732 ms of 3936 |
+| in a graph of 6.5 tokens | 18.4 ms of 170.8 | 10.4 ms of 159.2 |
+| in a graph of one token | 3.32 ms of 48.76 | 3.56 ms of 48.61 |
+
+After a short prompt it generates 23.27 tokens/s (23.23, 23.31), the text of the releases before (`3e4ab3b2b851`).
+
+- **The reading gains 10.6%**, with the same text. The figure computed beforehand was 13%, for an indexer three times faster; it is 2.2 times faster. Since `rhel8-b5459` the reading of this text went from 348.7 to 505.6 tokens/s, 45% more, in 631 s instead of 915.
+- **A token alone loses 0.25 ms** in the indexer: its rows are converted for it only. That does not show in the tokens/s. The releases after `rhel8-b5475` give it the AVX-512 kernel again; on the line through the two measured points the tiles are ahead from two tokens on.
+- What is left of a batch: the experts 38%, the attention 17%, the indexer 9%.
+
+### `rhel8-b5474` with the drafter
+
+29 Dec, 32 threads, DSpark (`n_max=4`), 5 tries, the long text read once in each pass.
+
+| | After a short prompt | After 318,961 tokens, `GGML_INDEXER_AMX=0` | After 318,961 tokens |
+|---|---|---|---|
+| Long text read, tokens/s | | 455.5 | 500.7 |
+| Time to read it | | 700 s | 637 s |
+| Generated, tokens/s (lowest, highest try) | 27.14 (23.68, 30.36) | 24.46 (23.06, 25.31) | 24.78 (23.36, 25.87) |
+| A step of the draft | 75.0 ms, 2.02 tokens (56% accepted) | 89.6 ms, 2.19 tokens (61%) | 88.4 ms, 2.19 tokens (61%) |
+| The indexer in a batch of 2048 tokens | | 781 ms of 4428 | 353 ms of 4025 |
+| in a graph of 3 tokens | | 7.97 ms of 70.52 | 6.43 ms of 69.61 |
+| Fingerprint of the first text | `37f9babf3536` | `51a083bb7e78` | `51a083bb7e78` |
+
+- **The reading gains 9.9%** with the drafter as well, and the texts are those of `rhel8-b5472`.
+- **A draft step gains 1.2 ms**, not the 2 to 3 computed beforehand: with 3 tokens the indexer is 1.24 times as fast, against 2.2 times in a batch. The 24.78 tokens/s against 24.46 are within what two runs differ by.
 
 ## Where the time goes
 

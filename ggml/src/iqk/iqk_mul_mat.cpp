@@ -155,6 +155,36 @@ struct MulMat {
         else if (op == GGML_UNARY_OP_SWIGLU_OAI) swiglu_oai(n, src, dst);
         else GGML_ABORT("fatal error");
     }
+    // n rows of the gate product of a token: b is added to them, act = their activation
+    inline static void finish_gate(ggml_unary_op op, int n, float * x, float * act, const float * b, float limit, float situ_beta) {
+        if (b) {
+            for (int j = 0; j < n; ++j) x[j] += b[j];
+        }
+        if (op == GGML_UNARY_OP_SITU_GLU) {
+            situ(n, x, act, situ_beta);
+        } else {
+            activate(op, n, x, act);
+            if (limit > 1e-6f) {
+                for (int j = 0; j < n; ++j) act[j] = std::min(act[j], limit);
+            }
+        }
+    }
+    // the same rows of the up product, in place: the result is their product by act
+    inline static void finish_up(ggml_unary_op op, int n, float * result, const float * act, const float * b, float limit, float situ_beta_linear) {
+        if (b) {
+            for (int j = 0; j < n; ++j) result[j] += b[j];
+        }
+        if (op == GGML_UNARY_OP_SITU_GLU) {
+            if (situ_beta_linear > 0.0f) {
+                situ_up(n, result, result, situ_beta_linear);
+            }
+        } else if (op == GGML_UNARY_OP_SWIGLU_OAI) {
+            clamp_oai(n, result);
+        } else if (limit > 1e-6f) {
+            for (int j = 0; j < n; ++j) result[j] = std::max(-limit, std::min(limit, result[j]));
+        }
+        for (int j = 0; j < n; ++j) result[j] *= act[j];
+    }
     inline void mul_mat_up_gate_NxM(int n, const void * vx_up, const void * vx_gate, size_t bx,
             const float * up_b, const float * gate_b,
             DataInfo& info, int nrc_x, int nrc_y, int unary_op, float limit,
@@ -178,38 +208,12 @@ struct MulMat {
             this_info.x_end = gate_end;
             func(n, (const void *)((const char *)vx_gate + ix*bx), bx, this_info, this_nrc_x);
             for (int ky = 0; ky < ny; ++ky) {
-                if (gate_b) {
-                    auto b = gate_b + ix;
-                    auto x = this_info.dst_row(ky);
-                    for (int j = 0; j < this_nrc_x; ++j) x[j] += b[j];
-                }
-                if (op == GGML_UNARY_OP_SITU_GLU) {
-                    situ(this_nrc_x, this_info.dst_row(ky), tmp + ky*xstep, situ_beta);
-                } else {
-                    activate(op, this_nrc_x, this_info.dst_row(ky), tmp + ky*xstep);
-                }
-                if (op != GGML_UNARY_OP_SITU_GLU && limit > 1e-6f) {
-                    for (int j = 0; j < this_nrc_x; ++j) tmp[ky*xstep + j] = std::min(tmp[ky*xstep + j], limit);
-                }
+                finish_gate(op, this_nrc_x, this_info.dst_row(ky), tmp + ky*xstep, gate_b ? gate_b + ix : nullptr, limit, situ_beta);
             }
             this_info.x_end = up_end;
             func(n, (const void *)((const char *)vx_up + ix*bx), bx, this_info, this_nrc_x);
             for (int ky = 0; ky < ny; ++ky) {
-                auto result = this_info.dst_row(ky);
-                if (up_b) {
-                    auto b = up_b + ix;
-                    for (int j = 0; j < this_nrc_x; ++j) result[j] += b[j];
-                }
-                if (op == GGML_UNARY_OP_SITU_GLU) {
-                    if (situ_beta_linear > 0.0f) {
-                        situ_up(this_nrc_x, result, result, situ_beta_linear);
-                    }
-                } else if (op == GGML_UNARY_OP_SWIGLU_OAI) {
-                    clamp_oai(this_nrc_x, result);
-                } else if (limit > 1e-6f) {
-                    for (int j = 0; j < this_nrc_x; ++j) result[j] = std::max(-limit, std::min(limit, result[j]));
-                }
-                for (int j = 0; j < this_nrc_x; ++j) result[j] *= tmp[ky*xstep + j];
+                finish_up(op, this_nrc_x, this_info.dst_row(ky), tmp + ky*xstep, up_b ? up_b + ix : nullptr, limit, situ_beta_linear);
             }
         };
         if (func16 && nrc_y >= 16) {
@@ -1127,12 +1131,84 @@ extern "C" IQK_API bool iqk_mul_mat_4d(long Nx, long Ny, long ne00,
     return true;
 }
 
+// The product of an expert, or its up and gate products, with the tiles of AMX: iqk_amx.h, iqk_amx_experts_product().
+// The results are those of the kernels of MXFP4_R8, bit for bit.
+
+namespace {
+
+inline bool expert_through_amx(long Nx, long Ny, long ne00, int typeA, int typeB, const void * row_mapping) {
+#ifdef HAVE_FANCY_SIMD
+    // the kernels of the builds without AVX-512 add in another order
+    if (typeA != GGML_TYPE_MXFP4_R8 || typeB != GGML_TYPE_Q8_2_X4 || !row_mapping || Nx%16 != 0 || ne00%32 != 0) return false;
+    const int least = iqk_amx_experts();
+    return least > 0 && Ny >= least;
+#else
+    (void)Nx; (void)Ny; (void)ne00; (void)typeA; (void)typeB; (void)row_mapping;
+    return false;
+#endif
+}
+
+// Rows [first_x, first_x + nrc_x) for the Ny tokens of info. Agate = nullptr: the product by A alone, else what
+// MulMat::mul_mat_up_gate_NxM computes. info.s is the place of row first_x.
+void expert_amx(int n, int Ny, int first_x, int nrc_x, const char * A, const char * Agate, size_t strideA, const DataInfo & info,
+        const float * up_b, const float * gate_b, ggml_unary_op op, float limit, float situ_beta, float situ_beta_linear) {
+    constexpr int k_rows = 64;     // of a matrix at a time: with their weights in the L2 cache, all the tokens
+    constexpr int k_tok  = 16;
+    // from the number of tokens at which the usual kernels go over to Q8_0_R16, the values have no offset
+    const int offset = MulMat::is_dequant_better(GGML_TYPE_MXFP4_R8, Ny) == GGML_TYPE_MXFP4_R8;
+    const int pf     = iqk_prefetch_distance();
+
+    const size_t w_size = iqk_amx_experts_weights_size(n, k_rows);
+    auto& f = thread_local_work_buffer();
+    if (const size_t want = 2*w_size + iqk_amx_experts_tokens_size(n); f.size() < want) f.resize(want);
+    char * w_up = f.data(), * w_gate = w_up + w_size, * tokens = w_gate + w_size;
+    alignas(64) float out[k_rows*k_tok], act[k_rows*k_tok];
+
+    for (int ix = 0; ix < nrc_x; ix += k_rows) {
+        const int nx = std::min(k_rows, nrc_x - ix);
+        if (Agate) iqk_amx_experts_weights(n, nx, Agate + (first_x + ix)*strideA, strideA, offset, pf, w_gate);
+        iqk_amx_experts_weights(n, nx, A + (first_x + ix)*strideA, strideA, offset, pf, w_up);
+        for (int iy = 0; iy < Ny; iy += k_tok) {
+            const int ny = std::min(k_tok, Ny - iy);
+            const char * rows[k_tok];
+            for (int k = 0; k < ny; ++k) rows[k] = info.src1_row(iy + k);
+            iqk_amx_experts_tokens(n, ny, rows, tokens);
+            if (Agate) {
+                iqk_amx_experts_product(n, nx, ny, w_gate, tokens, offset, out);
+                for (int k = 0; k < ny; ++k) {
+                    float x[k_rows];
+                    for (int g = 0; g < nx/16; ++g) memcpy(x + 16*g, out + 256*g + 16*k, 16*sizeof(float));
+                    MulMat::finish_gate(op, nx, x, act + k_rows*k, gate_b ? gate_b + first_x + ix : nullptr, limit, situ_beta);
+                }
+            }
+            iqk_amx_experts_product(n, nx, ny, w_up, tokens, offset, out);
+            for (int k = 0; k < ny; ++k) {
+                float * result = info.dst_row(iy + k) + ix;
+                for (int g = 0; g < nx/16; ++g) memcpy(result + 16*g, out + 256*g + 16*k, 16*sizeof(float));
+                if (Agate) {
+                    MulMat::finish_up(op, nx, result, act + k_rows*k, up_b ? up_b + first_x + ix : nullptr, limit, situ_beta_linear);
+                }
+            }
+        }
+    }
+}
+
+}
+
 extern "C" IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
         float * C, long nb1, long nb2, const void * vrow_mapping, int ith, int nth) {
     const mmid_row_mapping * row_mapping = (const mmid_row_mapping *)vrow_mapping;
     assert(row_mapping != nullptr);
+
+    if (expert_through_amx(Nx, Ny, ne00, typeA, typeB, row_mapping)) {
+        int first, n;
+        split_units(Nx/16, ith, nth, first, n);
+        DataInfo info{C + 16*first, (const char *)B, nb1/sizeof(float), (size_t)strideB, 0, ne11, row_mapping, nb2/sizeof(float)};
+        expert_amx(ne00, Ny, 16*first, 16*n, (const char *)A, nullptr, strideA, info, nullptr, nullptr, GGML_UNARY_OP_SILU, 0, 0, 0);
+        return true;
+    }
 
     MulMat mm;
 
@@ -1216,6 +1292,15 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
     //assert(row_mapping != nullptr);
     size_t row_size_qx = strideA;
     size_t row_size_qy = strideB;
+
+    if (expert_through_amx(Nx, Ny, ne00, typeA, typeB, row_mapping)) {
+        int first, n;
+        split_units(Nx/16, ith, nth, first, n);
+        DataInfo info{C + 16*first, (const char *)B, nb1/sizeof(float), (size_t)strideB, 0, ne11, row_mapping, nb2/sizeof(float)};
+        expert_amx(ne00, Ny, 16*first, 16*n, (const char *)Aup, (const char *)Agate, strideA, info,
+                (const float *)up_b_c, (const float *)gate_b_c, ggml_unary_op(unary_op), limit, situ_beta, situ_beta_linear);
+        return true;
+    }
 
     MulMat mm;
 

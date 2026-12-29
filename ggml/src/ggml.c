@@ -31861,11 +31861,13 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
 //
 // With the environment variable GGML_PROFILE=1, a table of the time per kind of node is printed to stderr when
 // the process exits. Every thread times its work on each node and its wait at the barrier that follows.
-// Graphs with the same number of nodes and threads are added up, graphs of one token apart from batches.
+// Graphs of the same operations in the same order, on as many threads, are added up, graphs of one token apart from
+// batches. (Up to rhel8-b5464 graphs of as many nodes were taken for the same kind, and those with other operations
+// than the first one were left out: most batches of a long prompt, once two kinds happened to have 3294 nodes.)
 // The first graph of each kind is left out: it warms up the memory.
 //
 
-#define GGML_PROF_MAX_GROUPS 16
+#define GGML_PROF_MAX_GROUPS 32
 #define GGML_PROF_MAX_LABELS 512
 #define GGML_PROF_LABEL_SIZE 96
 
@@ -31880,7 +31882,7 @@ struct ggml_prof_group {
     bool      single;      // graphs of one token
     int64_t   n_seen;      // graphs of this kind
     int64_t   n_graphs;    // graphs that were timed
-    int64_t   n_other;     // graphs with other operations than the first one: not timed
+    int64_t   n_other;     // graphs of as many nodes with other operations, once there is no room for more kinds: not timed
     int64_t   n_tokens;
     int64_t   total_ns;    // time in ggml_graph_compute
     uint16_t * op;         // [n_nodes] operation of each node
@@ -31998,6 +32000,15 @@ static int ggml_prof_label(const struct ggml_tensor * node) {
 
 static void ggml_prof_report(void);
 
+static bool ggml_prof_same_ops(const struct ggml_prof_group * g, const struct ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (cgraph->nodes[i]->op != (enum ggml_op)g->op[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // the profile this graph adds to, NULL if it is not timed
 static struct ggml_prof_group * ggml_prof_begin(const struct ggml_cgraph * cgraph, int n_threads) {
     static int enabled = -1;
@@ -32013,10 +32024,15 @@ static struct ggml_prof_group * ggml_prof_begin(const struct ggml_cgraph * cgrap
 
     ggml_critical_section_start();
     struct ggml_prof_group * g = NULL;
+    struct ggml_prof_group * as_large = NULL; // as many nodes, other operations
     for (int i = 0; i < g_prof_n_groups && !g; ++i) {
         struct ggml_prof_group * gi = &g_prof_groups[i];
         if (gi->n_nodes == n_nodes && gi->n_threads == n_threads && gi->single == single) {
-            g = gi;
+            if (ggml_prof_same_ops(gi, cgraph)) {
+                g = gi;
+            } else {
+                as_large = gi;
+            }
         }
     }
     if (!g && g_prof_n_groups < GGML_PROF_MAX_GROUPS) {
@@ -32043,18 +32059,12 @@ static struct ggml_prof_group * ggml_prof_begin(const struct ggml_cgraph * cgrap
         }
     }
     const bool first = g && g->n_seen++ == 0;
+    if (!g && as_large) {
+        as_large->n_other++;
+    }
     ggml_critical_section_end();
 
-    if (!g || first) {
-        return NULL;
-    }
-    for (int i = 0; i < n_nodes; ++i) {
-        if (cgraph->nodes[i]->op != (enum ggml_op)g->op[i]) {
-            g->n_other++;
-            return NULL;
-        }
-    }
-    return g;
+    return first ? NULL : g;
 }
 
 static void ggml_prof_end(struct ggml_prof_group * g, const struct ggml_cgraph * cgraph, int64_t total_ns) {
@@ -32074,6 +32084,35 @@ struct ggml_prof_row {
     int64_t work_min_ns;
     int64_t work_max_ns;
 };
+
+// What the thread that calls the graphs does between them, see ggml_profile_since
+#define GGML_PROF_MAX_SPANS 32
+static struct { const char * what; int64_t ns, n; } g_prof_spans[GGML_PROF_MAX_SPANS];
+static int g_prof_n_spans = 0;
+
+int64_t ggml_profile_since(const char * what, int64_t t0) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_PROFILE");
+        enabled = env && atoi(env) != 0;
+    }
+    if (!enabled) {
+        return 0;
+    }
+    const int64_t now = ggml_prof_ns();
+    if (what && t0 > 0) {
+        int i = 0;
+        while (i < g_prof_n_spans && strcmp(g_prof_spans[i].what, what) != 0) ++i;
+        if (i == g_prof_n_spans && i < GGML_PROF_MAX_SPANS) {
+            g_prof_spans[g_prof_n_spans++].what = what;
+        }
+        if (i < g_prof_n_spans) {
+            g_prof_spans[i].ns += now - t0;
+            g_prof_spans[i].n  += 1;
+        }
+    }
+    return now;
+}
 
 static void ggml_prof_report(void) {
     bool legend = false;
@@ -32205,6 +32244,15 @@ static void ggml_prof_report(void) {
         fprintf(stderr, "\n");
 
         free(row_of); free(rows); free(work); free(thread_work);
+    }
+    if (g_prof_n_spans > 0) {
+        fprintf(stderr, "ggml_profile:\n");
+        fprintf(stderr, "ggml_profile: outside the nodes of the graphs, on the thread that calls them:\n");
+        fprintf(stderr, "ggml_profile:    times  ms each  ms in all\n");
+        for (int i = 0; i < g_prof_n_spans; ++i) {
+            const double ms = 1e-6*g_prof_spans[i].ns;
+            fprintf(stderr, "ggml_profile: %8lld %8.3f %10.1f  %s\n", (long long)g_prof_spans[i].n, ms/g_prof_spans[i].n, ms, g_prof_spans[i].what);
+        }
     }
 #if GGML_USE_IQK_MULMAT
     iqk_fa_report();

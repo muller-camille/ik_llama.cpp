@@ -468,6 +468,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
         }
 
         result.reserve((size_t) n_keep);
+        const int64_t t_prof = ggml_profile_since(nullptr, 0);
         const bool want_prob = params.p_min > 0.0f;
         for (int32_t i = 0; i < n_keep; ++i) {
             llama_token id = llama_get_dflash_draft_token_ith(ctx_dft, i);
@@ -485,6 +486,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
             }
             result.push_back(id);
         }
+        ggml_profile_since("draft: how sure the drafter is of its tokens", t_prof);
 
         generated_tokens += (uint64_t) result.size();
 
