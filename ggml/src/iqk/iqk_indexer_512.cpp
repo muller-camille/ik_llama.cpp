@@ -13,8 +13,12 @@
 // either sorts them by row or sums over them.
 //
 // A batch with at least as many tokens as threads: a thread takes whole tokens, in tiles. With fewer tokens
-// the threads share the rows of every token, wait for each other once, and each token is then finished by one
-// thread.
+// the threads share the rows of every token and wait for each other once. Each token is then finished by one
+// thread, or, with few tokens and many rows (one token of a decode, the few of a draft to verify), by all the
+// threads together, each over the rows it scored: they agree on the key of the n-th highest score four bits
+// at a time, eight rounds of one wait each, and write their rows where one thread alone would have put them.
+// GGML_INDEXER_PAR=0 finishes every token on one thread, as before; 2 takes the shared way whenever there are
+// fewer tokens than threads (for the tests).
 
 #include "iqk_indexer_512.h"
 
@@ -36,23 +40,47 @@ namespace {
 constexpr int k_unit      = 32;      // key rows converted and multiplied together
 constexpr int k_tile_max  = 8;       // tokens a thread computes the scores of together
 constexpr int k_tile_rows = 131072;  // rows x tokens of a tile: its scores stay in the L2 cache
+constexpr int k_par_min_kv = 8192;   // rows from which all the threads finish the tokens together
+constexpr int k_cnt       = 32;      // counters of a token and a thread in a round: 17 used, two cache lines
 
 inline bool idx512_enabled() {
     static const bool on = [] { const char * e = getenv("GGML_INDEXER_512"); return !(e && e[0] == '0'); }();
     return on;
 }
 
+// 0: every token finished by one thread; 1: by all the threads when there are few tokens and many rows; 2: by
+// all the threads whenever there are fewer tokens than threads
+inline int idx512_par_mode() {
+    static const int mode = [] {
+        const char * e = getenv("GGML_INDEXER_PAR");
+        return e && e[0] == '0' ? 0 : e && e[0] == '2' ? 2 : 1;
+    }();
+    return mode;
+}
+
+// What a thread knows of a token once the threads agree on its cut: the key of the n-th highest value, how
+// many values are over it, and the places where this thread writes its values.
+struct idx512_cut {
+    uint32_t thr;
+    int      n_over;        // values over thr, all threads
+    int      n_at;          // values at thr that are taken
+    int      over_before;   // values over thr in the rows of the threads before this one
+    int      eq_before;     // values at thr in the rows of the threads before this one
+};
+
 struct idx512_plan {
     int    d, n_head, n_chunk, n_kv, n_tok, n_top;
     int    group_size, n_b, n_top_out;   // group_size > 0: groups of rows are chosen first
     int    tile;
     bool   batch;                         // a thread takes whole tokens
+    bool   par;                           // fewer tokens than threads, finished by all the threads together
     const struct ggml_tensor * bk;        // the blocks each token keeps (ggml_indexer_topk_set_block_keep), or NULL
     int    bk_block, bk_words;            // rows of a block, words of a token's bitmap of blocks
     // the slice of a thread, in bytes from its start
-    size_t off_qt, off_w, off_kf, off_keys, off_tmp, off_out, off_group, off_kept, off_score, off_bk;
+    size_t off_qt, off_w, off_kf, off_keys, off_tmp, off_out, off_group, off_kept, off_score, off_bk, off_cut;
     size_t per_thread;
     size_t shared;                        // the scores of every token, when the threads share the rows
+    size_t off_sh_group, off_sh_cnt;      // with par: the best row of every group, and the counts of a round
 };
 
 inline size_t idx512_pad(size_t n) {
@@ -111,6 +139,9 @@ bool idx512_make_plan(const struct ggml_tensor * dst, int nth, idx512_plan & p) 
 
     p.batch = p.n_tok >= nth;
     p.tile  = p.batch ? std::max(1, std::min(k_tile_max, k_tile_rows/p.n_kv)) : 1;
+    const int par_mode = idx512_par_mode();
+    p.par   = !p.batch && nth >= 2 && par_mode != 0 &&
+              (par_mode == 2 || (4*p.n_tok <= nth && p.n_kv >= k_par_min_kv));
 
     size_t off = 0;
     p.off_qt    = off; off += idx512_pad(sizeof(float)*p.tile*p.n_chunk*p.d*32);
@@ -123,8 +154,12 @@ bool idx512_make_plan(const struct ggml_tensor * dst, int nth, idx512_plan & p) 
     p.off_kept  = off; off += idx512_pad(sizeof(uint32_t)*((p.n_b + 31)/32));
     p.off_score = off; off += p.batch ? idx512_pad(sizeof(float)*p.tile*p.n_kv) : 0;
     p.off_bk    = off; off += idx512_pad(sizeof(uint32_t)*p.tile*p.bk_words);
+    p.off_cut   = off; off += p.par ? idx512_pad(sizeof(idx512_cut)*p.n_tok) : 0;
     p.per_thread = off;
-    p.shared     = p.batch ? 0 : idx512_pad(sizeof(float)*p.n_tok*p.n_kv);
+    size_t sh = p.batch ? 0 : idx512_pad(sizeof(float)*p.n_tok*p.n_kv);
+    p.off_sh_group = sh; sh += p.par ? idx512_pad(sizeof(float)*(size_t) p.n_tok*p.n_b) : 0;
+    p.off_sh_cnt   = sh; sh += p.par ? 2*sizeof(uint32_t)*k_cnt*(size_t) p.n_tok*nth : 0;
+    p.shared     = sh;
     return true;
 }
 
@@ -446,6 +481,185 @@ void idx512_finish(const idx512_plan & p, struct ggml_tensor * dst, int iq, floa
     std::memcpy((char *) top_k_out->data + (size_t) iq*top_k_out->nb[1], out, sizeof(int32_t)*p.n_top_out);
 }
 
+// The key of a value, as idx512_select orders them
+inline __m512i idx512_key(__m512 x) {
+    const __m512i xi = _mm512_castps_si512(x);
+    return _mm512_xor_si512(xi, _mm512_or_si512(_mm512_srai_epi32(xi, 31), _mm512_set1_epi32((int) 0x80000000u)));
+}
+
+inline uint32_t idx512_key1(float x) {
+    uint32_t u;
+    std::memcpy(&u, &x, sizeof(u));
+    return u ^ ((uint32_t) ((int32_t) u >> 31) | 0x80000000u);
+}
+
+// cnt[v], v = 0..16: how many keys of the n values reach base + (v << shift). With d = (key - base) >> shift for
+// the keys that reach base, that is how many have d >= v; d is held at 16 at most, and is under 16 for every key
+// when base + (16 << shift) does not fit in 32 bits.
+inline void idx512_count_digits(const float * x, int n, uint32_t base, int shift, uint32_t * cnt) {
+    __m512i acc[17];
+    for (int v = 0; v < 17; ++v) acc[v] = _mm512_setzero_si512();
+    const __m512i vb  = _mm512_set1_epi32((int) base);
+    const __m512i one = _mm512_set1_epi32(1);
+    const __m512i top = _mm512_set1_epi32(16);
+    const __m128i sh  = _mm_cvtsi32_si128(shift);
+    for (int j = 0; j < n; j += 16) {
+        const __mmask16 valid = n - j >= 16 ? (__mmask16) 0xffff : (__mmask16) ((1u << (n - j)) - 1);
+        const __m512i key = idx512_key(_mm512_maskz_loadu_ps(valid, x + j));
+        const __mmask16 in = _mm512_mask_cmpge_epu32_mask(valid, key, vb);
+        const __m512i d = _mm512_min_epu32(_mm512_srl_epi32(_mm512_sub_epi32(key, vb), sh), top);
+        acc[0] = _mm512_mask_add_epi32(acc[0], in, acc[0], one);
+        for (int v = 1; v < 17; ++v) {
+            acc[v] = _mm512_mask_add_epi32(acc[v], _mm512_mask_cmpge_epu32_mask(in, d, _mm512_set1_epi32(v)), acc[v], one);
+        }
+    }
+    for (int v = 0; v < 17; ++v) cnt[v] = (uint32_t) _mm512_reduce_add_epi32(acc[v]);
+}
+
+// The cut of every token for the n_top highest of its n values (n > n_top), the threads sharing the values:
+// the values of token iq are at xs + iq*x_stride, this thread has [i0, i1) of them. The key of the n_top-th
+// highest is the highest key that n_top keys reach, as in idx512_select, found four bits at a time: in a round
+// every thread counts its keys at least base + (v << shift) for v = 0..16, and every thread adds up the counts of
+// all of them and takes the highest v that n_top keys reach. The counts of a round go to one of two buffers in
+// turn: a thread writes those of the next round only after every thread got past the wait of this one, and so
+// after it read the counts of the round before.
+void idx512_par_cut(const idx512_plan & p, const float * xs, size_t x_stride, int n_top, int i0, int i1,
+        uint32_t * cnt, idx512_cut * cut, barrier_t barrier, void * barrier_data, int ith, int nth) {
+    const size_t buf_size = (size_t) k_cnt*p.n_tok*nth;
+    for (int iq = 0; iq < p.n_tok; ++iq) cut[iq].thr = 0;
+    for (int round = 0; round < 8; ++round) {
+        const int shift = 28 - 4*round;
+        uint32_t * buf = cnt + (size_t) (round & 1)*buf_size;
+        for (int iq = 0; iq < p.n_tok; ++iq) {
+            idx512_count_digits(xs + (size_t) iq*x_stride + i0, i1 - i0, cut[iq].thr, shift,
+                    buf + ((size_t) iq*nth + ith)*k_cnt);
+        }
+        barrier(barrier_data);
+        for (int iq = 0; iq < p.n_tok; ++iq) {
+            const uint32_t * c = buf + (size_t) iq*nth*k_cnt;
+            uint32_t tot[17] = {};
+            for (int j = 0; j < nth; ++j) {
+                for (int v = 0; v < 17; ++v) tot[v] += c[(size_t) j*k_cnt + v];
+            }
+            int vs = 0;   // tot[0] >= n_top: the keys reach the base of the round
+            for (int v = 15; v > 0; --v) {
+                if (tot[v] >= (uint32_t) n_top) { vs = v; break; }
+            }
+            cut[iq].thr += (uint32_t) vs << shift;
+            if (round == 7) {
+                // the counts at thr and thr + 1 of every thread give the places
+                cut[iq].n_over = (int) tot[vs + 1];
+                cut[iq].n_at   = n_top - cut[iq].n_over;
+                int over = 0, eq = 0;
+                for (int j = 0; j < ith; ++j) {
+                    over += (int) c[(size_t) j*k_cnt + vs + 1];
+                    eq   += (int) (c[(size_t) j*k_cnt + vs] - c[(size_t) j*k_cnt + vs + 1]);
+                }
+                cut[iq].over_before = over;
+                cut[iq].eq_before   = eq;
+            }
+        }
+    }
+}
+
+// The places of this thread's values among the n_top highest, into out, where idx512_select puts them: the
+// values over the cut in increasing order, then the first ones at it. chosen(i, yes) is told for every value.
+template <typename F>
+inline void idx512_par_write(const float * x, int i0, int i1, const idx512_cut & cut, int32_t * out, F && chosen) {
+    int pos_over = cut.over_before;
+    int pos_eq   = cut.n_over + cut.eq_before;
+    int eq_left  = cut.n_at - cut.eq_before;
+    for (int i = i0; i < i1; ++i) {
+        const uint32_t key = idx512_key1(x[i]);
+        if (key > cut.thr) {
+            out[pos_over++] = i;
+            chosen(i, true);
+        } else if (key == cut.thr && eq_left > 0) {
+            out[pos_eq++] = i;
+            --eq_left;
+            chosen(i, true);
+        } else {
+            chosen(i, false);
+        }
+    }
+}
+
+// idx512_finish for every token, by all the threads: this one scored the rows [r0, r1) of every token, and the
+// scores are in `scores`, n_kv per token. The rows and groups it gives are those of idx512_finish, in its order.
+void idx512_par_finish(const idx512_plan & p, struct ggml_tensor * dst, float * scores, void * work_buffer, char * slice,
+        int r0, int r1, barrier_t barrier, void * barrier_data, int ith, int nth) {
+    auto cnt = (uint32_t *)((char *) work_buffer + p.off_sh_cnt);
+    auto cut = (idx512_cut *)(slice + p.off_cut);
+    const size_t buf_size = (size_t) k_cnt*p.n_tok*nth;
+    auto ids_of = [dst](int iq) { return (int32_t *)((char *) dst->data + (size_t) iq*dst->nb[1]); };
+    auto no_mark = [](int, bool) {};
+
+    if (p.group_size == 0) {
+        idx512_par_cut(p, scores, p.n_kv, p.n_top, r0, r1, cnt, cut, barrier, barrier_data, ith, nth);
+        for (int iq = 0; iq < p.n_tok; ++iq) {
+            idx512_par_write(scores + (size_t) iq*p.n_kv, r0, r1, cut[iq], ids_of(iq), no_mark);
+        }
+        return;
+    }
+
+    // the best row of every group of this thread, and its last group with a row in view
+    const int gs = p.group_size, g0 = r0/gs, g1 = r1/gs;
+    auto groups = (float *)((char *) work_buffer + p.off_sh_group);
+    uint32_t * last = cnt + buf_size;   // the second buffer: the first round writes the first one
+    for (int iq = 0; iq < p.n_tok; ++iq) {
+        float * group = groups + (size_t) iq*p.n_b;
+        idx512_group_max(g1 - g0, gs, scores + (size_t) iq*p.n_kv + r0, group + g0);
+        int b_last = -1;
+        for (int b = g1 - 1; b >= g0; --b) {
+            if (group[b] > -INFINITY) { b_last = b; break; }
+        }
+        last[((size_t) iq*nth + ith)*k_cnt] = (uint32_t) (b_last + 1);
+    }
+    barrier(barrier_data);
+    // the last group with a row in view of all the threads is always among the chosen ones
+    for (int iq = 0; iq < p.n_tok; ++iq) {
+        int b_last = -1;
+        for (int j = 0; j < nth; ++j) b_last = std::max(b_last, (int) last[((size_t) iq*nth + j)*k_cnt] - 1);
+        if (b_last >= g0 && b_last < g1) groups[(size_t) iq*p.n_b + b_last] = FLT_MAX;
+    }
+
+    auto top_k_out = dst->src[5];
+    if (p.n_top >= p.n_b) {
+        for (int iq = 0; iq < p.n_tok; ++iq) {
+            int32_t * ids = ids_of(iq);
+            for (int b = g0; b < g1; ++b) ids[b] = b;
+        }
+    } else {
+        idx512_par_cut(p, groups, p.n_b, p.n_top, g0, g1, cnt, cut, barrier, barrier_data, ith, nth);
+        for (int iq = 0; iq < p.n_tok; ++iq) {
+            float * score = scores + (size_t) iq*p.n_kv;
+            // the rows of the groups that are not chosen are out of the rows chosen next
+            idx512_par_write(groups + (size_t) iq*p.n_b, g0, g1, cut[iq], ids_of(iq), [&](int b, bool yes) {
+                if (!yes && top_k_out) {
+                    float * s = score + (size_t) b*gs;
+                    for (int i = 0; i < gs; ++i) s[i] = -INFINITY;
+                }
+            });
+        }
+    }
+    if (!top_k_out) {
+        return;
+    }
+    // then the best rows of the chosen groups
+    auto rows_of = [top_k_out](int iq) { return (int32_t *)((char *) top_k_out->data + (size_t) iq*top_k_out->nb[1]); };
+    if (p.n_top_out >= p.n_kv) {
+        for (int iq = 0; iq < p.n_tok; ++iq) {
+            int32_t * rows = rows_of(iq);
+            for (int i = r0; i < r1; ++i) rows[i] = i;
+        }
+        return;
+    }
+    idx512_par_cut(p, scores, p.n_kv, p.n_top_out, r0, r1, cnt, cut, barrier, barrier_data, ith, nth);
+    for (int iq = 0; iq < p.n_tok; ++iq) {
+        idx512_par_write(scores + (size_t) iq*p.n_kv, r0, r1, cut[iq], rows_of(iq), no_mark);
+    }
+}
+
 }
 
 bool iqk_indexer512_usable(const struct ggml_tensor * dst) {
@@ -545,6 +759,11 @@ void iqk_indexer512(struct ggml_tensor * dst, void * work_buffer, barrier_t barr
         }
     }
     barrier(barrier_data);
+    if (p.par) {
+        // by all the threads together, each over the rows it scored
+        idx512_par_finish(p, dst, scores, work_buffer, slice, u0*k_unit, u1*k_unit, barrier, barrier_data, ith, nth);
+        return;
+    }
     // and the tokens are finished one per thread
     for (int iq = ith; iq < p.n_tok; iq += nth) {
         idx512_finish(p, dst, iq, scores + (size_t) iq*p.n_kv, slice);
