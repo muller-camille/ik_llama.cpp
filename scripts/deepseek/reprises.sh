@@ -22,15 +22,20 @@
 # rhel8-b5412. Un serveur tel quel fait ensuite les requêtes 4 à 7 sur le même cache : à la requête 4 il
 # reprend la conversation du fichier et rend ses points de reprise petits, et les requêtes 5 et 6 reviennent
 # à ces points de reprise rendus petits.
-# Les textes produits doivent être les mêmes dans les trois cas, requête par requête : le script compare leurs
+# Une quatrième passe fait les sept requêtes avec LLAMA_REPLAY_LAST=0 : sans cela, le serveur ne calcule les
+# couches 21 à 39 que dans le dernier grand lot d'un prompt, et un point de reprise fait entre deux lots n'a pas
+# leurs lignes ; il ne sert qu'à une requête qui a encore plus de 256 tokens à lire après lui. Les requêtes 2 et 4
+# à 7 reviennent à de tels points.
+# Les textes produits doivent être les mêmes dans tous les cas, requête par requête : le script compare leurs
 # empreintes et le dit. Il donne aussi la taille des points de reprise et du fichier dans chaque cas, et
 # combien de retours à un point de reprise ont eu lieu (s'il n'y en a eu aucun, l'essai ne prouve rien).
 #
 # Le serveur habituel peut rester en marche : l'essai se fait à côté, et les deux sont plus lents pendant
-# ce temps (un quart d'heure environ). Le résultat est écrit dans reprises-resultat.txt, dans le dossier
+# ce temps (vingt minutes environ ; ESSAI=lots ne fait que la première et la quatrième passe, en dix minutes). Le résultat est écrit dans reprises-resultat.txt, dans le dossier
 # où vous lancez le script : c'est ce fichier qu'il faut envoyer. Il ne contient ni nom de machine ni nom
 # d'utilisateur.
 #
+#   ESSAI        tout (par défaut), ou lots : seulement les passes avec et sans les couches 21 à 39 dans chaque lot
 #   CONTEXTE     tokens du texte long, 12000 par défaut
 #   N_PREDICT    tokens des réponses courtes, 96 par défaut
 #   N_LONG       tokens de la réponse de la requête 1, 400 par défaut
@@ -53,7 +58,9 @@ if [ -f "$CONF" ]; then
     done < "$CONF"
 fi
 # la première passe est celle des petits points de reprise, quoi que dise l'environnement
-unset LLAMA_CKPT_FULL
+unset LLAMA_CKPT_FULL LLAMA_REPLAY_LAST
+ESSAI=${ESSAI:-tout}
+case $ESSAI in tout|lots) ;; *) echo "ESSAI vaut tout ou lots."; exit 1 ;; esac
 if [ $# -gt 0 ] && [ -d "$1" ]; then
     IK_DIR=$1
     shift
@@ -181,6 +188,7 @@ REFUS=0
 TAILLE_POINT=-
 TAILLE_FICHIER=-
 RENDUS=
+SANS_DECODEUR=0
 N_PASSE=0
 passe() {
     local nom=$1 var=${2:-} de=${3:-1} a=${4:-7} pret=0 i quoi=
@@ -233,10 +241,12 @@ passe() {
     arreter
 
     RETOURS=$(grep -c "restored context checkpoint" "$LOG" || true)
+    # « prompt read in 6 batches, 4 of them without the decoder layers »
+    SANS_DECODEUR=$(grep -o "[0-9]* of them without the decoder layers" "$LOG" | awk '{ n += $1 } END { print n + 0 }' || true)
     REFUS=$(grep -c -e "failed to restore context checkpoint" -e "dropping context checkpoint (" -e "was not restored" "$LOG" || true)
     TAILLE_POINT=$(grep -o "created context checkpoint.*size = [0-9.]* MiB" "$LOG" | grep -o "size = [0-9.]*" | cut -d' ' -f3 | sort -g | tail -1 || true)
     TAILLE_FICHIER=$(grep -o "written to .* checkpoints, [0-9.]* MiB" "$LOG" | grep -o "[0-9.]* MiB$" | cut -d' ' -f1 | sort -g | tail -1 || true)
-    dire "retours à un point de reprise : $RETOURS ; refusés ou échoués : $REFUS"
+    dire "retours à un point de reprise : $RETOURS ; refusés ou échoués : $REFUS ; lots lus sans les couches 21 à 39 : $SANS_DECODEUR"
     dire "plus gros point de reprise : ${TAILLE_POINT:--} Mio ; plus gros fichier du cache : ${TAILLE_FICHIER:--} Mio"
     dire "$(grep -c "read .* checkpoints from the file" "$LOG" || true) conversation(s) reprise(s) d'un fichier"
     # « 32 whole checkpoints made small: 1500.000 MiB instead of 9000.000 MiB, in 3000.00 ms (0 stay whole) »
@@ -266,6 +276,45 @@ PETITS_RETOURS=$RETOURS
 PETITS_REFUS=$REFUS
 PETITS_POINT=${TAILLE_POINT:--}
 PETITS_FICHIER=${TAILLE_FICHIER:--}
+PETITS_SANS=$SANS_DECODEUR
+
+passe "couches 21 à 39 dans chaque lot" LLAMA_REPLAY_LAST=0 || { dire "L'essai n'a pas pu se faire."; exit 1; }
+dire ""
+dire "=== couches 21 à 39 : au dernier grand lot seulement, ou dans chaque lot"
+dire "requête   au dernier     dans chaque"
+LOTS_DIFFERENTS=0
+LOTS_MANQUANTS=0
+for i in 0 1 2 3 4 5 6; do
+    a=${PETITS[$i]:-pas-de-reponse}
+    b=${EMPREINTES[$i]:-pas-de-reponse}
+    marque=""
+    if [ "$a" = pas-de-reponse ] || [ "$b" = pas-de-reponse ]; then
+        LOTS_MANQUANTS=$((LOTS_MANQUANTS + 1))
+        marque="  <- pas de réponse"
+    elif [ "$a" != "$b" ]; then
+        LOTS_DIFFERENTS=$((LOTS_DIFFERENTS + 1))
+        marque="  <- différents"
+    fi
+    dire "$(printf '%7d   %-13s  %-13s%s' "$((i + 1))" "$a" "$b" "$marque")"
+done
+if [ "$LOTS_MANQUANTS" -gt 0 ]; then
+    dire "LOTS : $LOTS_MANQUANTS requête(s) sans réponse, l'essai est à refaire."
+elif [ "$PETITS_SANS" -eq 0 ] || [ "$PETITS_RETOURS" -eq 0 ]; then
+    dire "LOTS : aucun lot n'a été lu sans les couches 21 à 39, ou aucun retour à un point de reprise n'a eu lieu : l'essai ne prouve rien."
+elif [ "$SANS_DECODEUR" -ne 0 ]; then
+    dire "LOTS : LLAMA_REPLAY_LAST=0 n'a pas été suivi par ce llama-server, l'essai ne prouve rien."
+elif [ "$LOTS_DIFFERENTS" -eq 0 ] && [ "$PETITS_REFUS" -eq 0 ]; then
+    dire "LOTS : les mêmes textes, avec $PETITS_SANS lots lus sans les couches 21 à 39 et $PETITS_RETOURS retours à un point de reprise."
+elif [ "$LOTS_DIFFERENTS" -eq 0 ]; then
+    dire "LOTS : les mêmes textes, mais $PETITS_REFUS point(s) de reprise refusé(s) : à regarder."
+else
+    dire "LOTS : $LOTS_DIFFERENTS texte(s) différent(s) : à signaler. LLAMA_REPLAY_LAST=0 dans ~/.deepseek.conf calcule ces couches dans chaque lot, comme avant."
+fi
+if [ "$ESSAI" = lots ]; then
+    echo ""
+    echo "Résultat dans $OUT"
+    exit 0
+fi
 
 passe "points de reprise entiers" LLAMA_CKPT_FULL=1 || { dire "L'essai n'a pas pu se faire."; exit 1; }
 ENTIERS=("${EMPREINTES[@]}")

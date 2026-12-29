@@ -66,6 +66,9 @@
 #              - LLAMA_REPLAY_BOUNDARY=0 fait calculer à la couche 20, pendant la lecture d'un prompt, l'attention et
 #                les experts de tous les tokens d'un lot, comme jusqu'à rhel8-b5459, au lieu des 256 derniers, les
 #                seuls que lisent les couches suivantes ; l'écart grandit avec le contexte (CONTEXTE=100000)
+#              - LLAMA_REPLAY_LAST=0 fait calculer les couches 21 à 39 dans chaque lot d'un prompt (pour ses 256
+#                derniers tokens), comme jusqu'à rhel8-b5464, au lieu du dernier grand lot seulement ; il faut un
+#                texte de plusieurs lots pour voir l'écart
 #              Hors de la liste par défaut, la demande des poids en avance se règle aussi :
 #              IQK_PREFETCH=<octets>[,<octets>[,<niveau>]] : la distance à laquelle les noyaux demandent les
 #              poids (4096 par défaut), une deuxième demande plus loin, vers le cache L2 (0 = aucune), et le
@@ -185,7 +188,7 @@ if [ "$RAPIDE" = 1 ]; then
     ESSAIS=${ESSAIS:-2}
     LECTURES=${LECTURES:-1}
 fi
-VARS=${VARS-GGML_AMX=0 GGML_AMX_ATTN=1 UBATCH=512 UBATCH=4096 GGML_INDEXER_512=0 GGML_FA_ROW_GROUPS=-1 GGML_LAZY_CONCAT=0 GGML_FA_SKIP_MASKED=0 GGML_SHARE_ROWS=0 GGML_HC_PROJ=0 GGML_SERIAL_NODES=0 IQK_PREFETCH=0 GGML_NUMA_BARRIER=0 GGML_INDEXER_PAR=0 LLAMA_REPLAY_BOUNDARY=0}
+VARS=${VARS-GGML_AMX=0 GGML_AMX_ATTN=1 UBATCH=512 UBATCH=4096 GGML_INDEXER_512=0 GGML_FA_ROW_GROUPS=-1 GGML_LAZY_CONCAT=0 GGML_FA_SKIP_MASKED=0 GGML_SHARE_ROWS=0 GGML_HC_PROJ=0 GGML_SERIAL_NODES=0 IQK_PREFETCH=0 GGML_NUMA_BARRIER=0 GGML_INDEXER_PAR=0 LLAMA_REPLAY_BOUNDARY=0 LLAMA_REPLAY_LAST=0}
 CONTEXTE=${CONTEXTE:-16000}
 CTX=${CTX:-131072}
 UBATCH=${UBATCH:-2048}
