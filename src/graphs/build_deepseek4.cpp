@@ -2190,7 +2190,7 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
         ggml_tensor * hca_kq_mask_seg, ggml_tensor * hca_n_visible_seg, int il,
         ggml_tensor ** comp_kv_ptr, ggml_tensor ** comp_mask_ptr,
         ggml_tensor ** topk_carry, ggml_tensor * hc_pre_in, ggml_tensor ** hc_pre_out,
-        ggml_tensor ** cand_carry, int32_t n_tail = 0) {
+        ggml_tensor ** cand_carry, int32_t n_tail = 0, bool cache_only = false) {
 
     ggml_tensor * residual = inpL;
     ggml_tensor * post = nullptr;
@@ -2211,7 +2211,7 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
 
     // n_tail > 0: only the last n_tail tokens of the segment attend, and what is returned (with *hc_pre_out, *topk_carry
     // and *cand_carry) is about them; the masks are given for them. Every token still writes its rows to the caches,
-    // which are all made from the input of the layer.
+    // which are all made from the input of the layer. cache_only: they write them and that is all, nothing is returned.
     const auto n_tokens_kv = llm.n_tokens_seg;
     const auto n_tokens    = n_tail > 0 ? n_tail : n_tokens_kv;
     const auto n_head      = llm.n_head;
@@ -2373,6 +2373,10 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
     }
     if (il < (int64_t) kv_self.v_l.size() && kv_self.v_l[il] != nullptr) {
         llm.llm_build_kv_store(lctx, ctx0, hparams, cparams, kv_self, gf, nullptr, kv, n_tokens_kv, llm.kv_head, cb, il);
+    }
+
+    if (cache_only) {
+        return nullptr;
     }
 
     ggml_tensor * const read_idxs = plan_addressed ? lctx.dsv4.inputs.raw_k_read_idxs : nullptr;
@@ -2931,23 +2935,6 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
     const int32_t replay_keep = cparams.dsv41_replay_keep > 0 && hparams.dsv41_has_replay_segment()
         ? cparams.dsv41_replay_keep : 0;
     const int32_t replay_boundary = replay_keep > 0 ? hparams.dsv41_replay_boundary : -1;
-    auto replay_outputs_are_tail = [&]() {
-        if (n_outputs == 0) {
-            return true;
-        }
-        if (n_outputs > replay_keep) {
-            return false;
-        }
-        if (batch.logits == nullptr) {
-            return n_outputs == 1;
-        }
-        for (int32_t i = 0; i < n_tokens; ++i) {
-            if ((batch.logits[i] != 0) != (i >= n_tokens - n_outputs)) {
-                return false;
-            }
-        }
-        return true;
-    };
     const int64_t n_embd_head = hparams.n_embd_head_k(0);
     const int64_t n_embd_head_rope = hparams.n_rot;
     const int64_t n_embd_head_nope = n_embd_head - n_embd_head_rope;
@@ -2990,8 +2977,13 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
 
     lctx.dsv41_replay = {};
     const bool replay = replay_keep > 0 && !worst_case && n_tokens > replay_keep &&
-        KQ_mask_swa_win != nullptr && lctx.swa_window_view.active && replay_outputs_are_tail();
+        KQ_mask_swa_win != nullptr && lctx.swa_window_view.active &&
+        llama_replay_outputs_are_tail(batch.logits, n_tokens, n_outputs, replay_keep);
     const int32_t keep_off = replay ? n_tokens - replay_keep : 0;
+
+    // Another large batch follows, which reads no row of the decoder layers: the graph ends with the cache rows of the
+    // boundary layer.
+    const bool left_out = replay && lctx.dsv41_leave_out && n_outputs == 0;
 
     // The layers after the boundary read of the boundary layer its output on the last replay_keep tokens and its cache
     // rows, and those rows are made from the input of the layer: its queries, indexer, attention and experts are only
@@ -3010,7 +3002,7 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
         const int64_t col_floor = keep_from - ((int64_t) kv_self.pos_base_swa + wv.win_off - (int64_t) kv_self.sink_rows);
         const int64_t c0 = std::max<int64_t>(0, std::min<int64_t>(wv.w_view, col_floor));
         GGML_ASSERT(wv.w_view - c0 > 0);
-        lctx.dsv41_replay = { true, replay_keep };
+        lctx.dsv41_replay = { true, replay_keep, left_out };
         // full width: the f16 concat takes only a contiguous source of even width
         ggml_tensor * keep = ggml_view_2d(ctx0, KQ_mask_swa_win, KQ_mask_swa_win->ne[0], replay_keep,
                 KQ_mask_swa_win->nb[1], (size_t) keep_off*KQ_mask_swa_win->nb[1]);
@@ -3123,7 +3115,7 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
         }
 
         // the mean of the streams is for the draft model, which reads a few layers only
-        if (lctx.dflash.capture && llama_dflash_capture_layer_requested(lctx.dflash.capture->layer_ids, il)) {
+        if (lctx.dflash.capture && !left_out && llama_dflash_capture_layer_requested(lctx.dflash.capture->layer_ids, il)) {
             ggml_tensor * capture = dsv4_hc_mean_for_capture(ctx0, inpL);
             cb(capture, "l_out", il);
             ggml_build_forward_expand(gf, capture);
@@ -3132,6 +3124,13 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
         }
 
         ggml_tensor * hc_attn_pre = nullptr;
+        if (left_out && il == replay_boundary) {
+            ds4_attention_v41(gf, ctx0, *this, mask_views, inpL, &append_csa_state, &append_csa_score,
+                    inp_pos, KQ_mask, KQ_mask_swa_win, nullptr, nullptr,
+                    il, &comp_kv, &comp_mask, &topk_carry, hc_pre_mix, &hc_attn_pre, cand_carry, 0, true);
+            build_inp_out_ids(); // of no output: llama_set_inputs wants one where outputs are skipped
+            return gf;
+        }
         inpL = ds4_attention_v41(gf, ctx0, *this, mask_views, inpL,
                 &append_csa_state, &append_csa_score,
                 inp_pos, KQ_mask, seg ? KQ_mask_swa_win_keep : tail ? KQ_mask_swa_win_tail : KQ_mask_swa_win,

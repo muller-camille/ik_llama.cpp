@@ -50,6 +50,26 @@ static inline llama_swa_window_view llama_swa_calc_window_view_compact(
     return result;
 }
 
+// Whether the outputs of a batch, if any, are its last tokens and at most keep of them: what a bounded decoder replay
+// needs (DeepSeek-V4.1), next to more than keep tokens.
+static inline bool llama_replay_outputs_are_tail(const int8_t * logits, int32_t n_tokens, int32_t n_outputs, int32_t keep) {
+    if (n_outputs == 0) {
+        return true;
+    }
+    if (n_outputs > keep) {
+        return false;
+    }
+    if (logits == nullptr) {
+        return n_outputs == 1;
+    }
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        if ((logits[i] != 0) != (i >= n_tokens - n_outputs)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct llama_kv_cell {
     llama_pos pos   = -1;
     // the token stored in this cell; n-gram architectures (DeepSeek-V4.1 engram)
@@ -127,6 +147,12 @@ struct llama_kv_cache {
     llama_pos pos_base_swa = 0;
 
     uint32_t live_swa() const { return head_swa - sink_rows; }
+
+    // DeepSeek-V4.1, bounded decoder replay: the decoder layers were left out of the last batch of the sequence, so the
+    // window lacks their rows. A batch of more than dsv41_replay_keep tokens masks what comes before its last tokens
+    // in these layers and reads none of them; a smaller one runs every layer on every token, and its first tokens
+    // would read them. Such a sequence can only go on with a large batch, or from nothing.
+    bool decoder_left_out = false;
 
     // computed before each graph build
     uint32_t n = 0;
@@ -777,9 +803,14 @@ struct llama_context {
 
     // keep slice chosen by the builder for this ubatch, read by the capture row accounting
     struct dsv41_replay_state {
-        bool    active = false;
-        int64_t keep   = 0;
+        bool    active   = false;
+        int64_t keep     = 0;
+        bool    left_out = false; // the decoder layers were left out: the graph only writes the rows before them
     } dsv41_replay;
+    // set by llama_decode for the graph of an ubatch: it may leave out the decoder layers
+    bool dsv41_leave_out    = false;
+    // llama_set_replay_next(), for the next llama_decode only
+    bool dsv41_next_replays = false;
 
     // multi-head MTP chaining state: head k's output row at the last committed position,
     // written back after each warmup/update decode and fed into the next MTP graph through

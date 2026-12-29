@@ -671,6 +671,7 @@ static inline uint64_t model_state_hash(const llama_context & lctx) {
     mix(lctx.dsv4.raw.read_dst_idxs.size());
     // graphs of per-step checkpointed batches keep the per-token compressor state rows (llama_dsv4_spec_ckpt_capture_rows)
     mix(llama_dsv4_per_step_capture_active(lctx, { LLAMA_CHECKPOINT_SPEC, 0, 0 }) ? 1 : 0);
+    mix(lctx.dsv41_leave_out ? 1 : 0);
     //mix(lctx.dsv4.lid_plan.n_kv > lctx.model.hparams.indexer_top_k);
     //for (auto n_vis : lctx.dsv4.hca_plan.n_visible) mix(n_vis > 0);
     return h;
@@ -1247,6 +1248,9 @@ static llama_pos llama_kv_openpangu_state_pos(const llama_kv_cache & cache, llam
 static constexpr uint32_t LLAMA_OPENPANGU_PARTIAL_LAYOUT_MAGIC = 0x50414732u; // "PAG2"
 static constexpr uint32_t LLAMA_OPENPANGU_PARTIAL_STATE_MAGIC  = 0x50414731u; // "PAG1"
 static constexpr uint32_t LLAMA_SWA_COMPACT_LAYOUT_MAGIC       = 0x53574143u; // "SWAC"
+// the same layout, for a sequence of DeepSeek-V4.1 that lacks the rows of its decoder layers (decoder_left_out). A
+// version that does not know it refuses the state, instead of going on without the rows.
+static constexpr uint32_t LLAMA_SWA_COMPACT_NO_DECODER_MAGIC   = 0x5357414eu; // "SWAN"
 // the first word of a partial state that leaves its compressed rows in place (PREFIX_IN_PLACE), followed by the
 // mark of the sequence it was made on: a reader that does not know it stops at this word
 static constexpr uint32_t LLAMA_PREFIX_IN_PLACE_MAGIC          = 0x49584650u; // "PFXI"
@@ -1331,6 +1335,7 @@ static bool llama_kv_cache_init(
             cache.window_swa   = hparams.n_swa;
             cache.head_swa     = cache.sink_rows;
             cache.pos_base_swa = 0;
+            cache.decoder_left_out = false;
         } else {
             if (model.supports_dflash_swa_compress()) {
                 LLAMA_LOG_INFO("%s: --swa-compress uses the DFlash custom cache, ordinary KV bookkeeping has no compactable layers\n", __func__);
@@ -2777,6 +2782,7 @@ static void llama_kv_cache_clear(struct llama_kv_cache & cache) {
     cache.cells_disordered = false;
     cache.head_swa     = cache.sink_rows;
     cache.pos_base_swa = 0;
+    cache.decoder_left_out = false;
 
     for (auto & buf : cache.bufs) {
         ggml_backend_buffer_clear(buf, 0);
@@ -2875,6 +2881,9 @@ static bool llama_kv_cache_seq_rm(
     if (compact_apply) {
         cache.head_swa     = compact_head;
         cache.pos_base_swa = compact_base;
+        if (p0 == 0) {
+            cache.decoder_left_out = false;
+        }
     }
 
     return true;
@@ -8140,6 +8149,14 @@ static bool prepare_mtp_graph_inputs(
 // return positive int on warning
 // return negative int on error
 //
+static bool llama_replay_last_only() {
+    static const bool enabled = [] () -> bool {
+        const char * env = std::getenv("LLAMA_REPLAY_LAST");
+        return !(env != nullptr && strcmp(env, "0") == 0);
+    }();
+    return enabled;
+}
+
 static int llama_decode_internal(
          llama_context & lctx,
            llama_batch   batch_all) { // TODO: rename back to batch
@@ -8160,6 +8177,11 @@ static int llama_decode_internal(
     const auto & cparams = lctx.cparams;
 
     llama_begin_dflash_capture_batch(&lctx, (int32_t) n_tokens_all, true);
+
+    const int32_t replay_keep         = llama_replay_keep(&lctx);
+    const bool    replay_next         = replay_keep > 0 && lctx.dsv41_next_replays && llama_replay_last_only();
+    lctx.dsv41_next_replays = false;
+    lctx.dsv41_leave_out    = false;
 
     GGML_ASSERT((!batch_all.token && batch_all.embd) || (batch_all.token && !batch_all.embd)); // NOLINT
 
@@ -8390,6 +8412,21 @@ static int llama_decode_internal(
             u_batch.seq_id = seq_id_arr.data();
         }
 
+        // DeepSeek-V4.1, bounded decoder replay
+        if (replay_keep > 0) {
+            const bool replays = (int32_t) n_tokens > replay_keep &&
+                llama_replay_outputs_are_tail(u_batch.logits, n_tokens, lctx.n_outputs, replay_keep);
+            const int64_t n_left = (int64_t) n_tokens_all - cur_token - n_tokens;
+            lctx.dsv41_leave_out = replays && replay_next && lctx.n_outputs == 0 && u_batch.token != nullptr &&
+                (n_left == 0 || std::min<int64_t>(n_ubatch, n_left) > replay_keep);
+            if (!replays && kv_self.decoder_left_out) {
+                LLAMA_LOG_ERROR("%s: a batch of %u tokens at position %d needs the rows of the decoder layers, which were left "
+                        "out of the batch before it: the sequence can only go on with more than %d tokens\n",
+                        __func__, n_tokens, u_batch.pos[0], replay_keep);
+                return -1;
+            }
+        }
+
         // non-causal masks do not use the KV cache
         if (hparams.causal_attn) {
             int32_t ret = llama_kv_cache_update(&lctx);
@@ -8556,7 +8593,7 @@ static int llama_decode_internal(
         tim1 = ggml_time_us();
 #endif
         if (lctx.dflash.capture) {
-            llama_begin_dflash_capture_batch(&lctx, lctx.dsv41_replay.active
+            llama_begin_dflash_capture_batch(&lctx, lctx.dsv41_replay.left_out ? 0 : lctx.dsv41_replay.active
                     ? (int32_t) lctx.dsv41_replay.keep : (int32_t) n_tokens, false);
         }
         //fprintf(stderr, "%s: setting inputs\n", __func__);
@@ -8595,6 +8632,9 @@ static int llama_decode_internal(
             if (kv_self.any_compacted()) {
                 kv_self.head_swa += n_tokens;
                 GGML_ASSERT(kv_self.head_swa <= kv_self.size_swa);
+            }
+            if (replay_keep > 0 && lctx.dsv41_replay.active) {
+                kv_self.decoder_left_out = lctx.dsv41_replay.left_out;
             }
 
             // Ensure kv cache head points to a valid index.
@@ -12196,6 +12236,45 @@ bool llama_state_seq_any_n_ctx(const struct llama_context * ctx) {
     return llama_model_is_deepseek4(&ctx->model) && hparams.dsv4_shared_streams && llama_hparams::is_v41_separate();
 }
 
+int32_t llama_replay_keep(const struct llama_context * ctx) {
+    if (ctx == nullptr || !ctx->kv_self.any_compacted() || !ctx->model.hparams.dsv41_has_replay_segment() ||
+        (int64_t) ctx->cparams.n_ubatch <= ctx->cparams.dsv41_replay_keep) {
+        return 0;
+    }
+    return std::max(0, ctx->cparams.dsv41_replay_keep);
+}
+
+void llama_set_replay_next(struct llama_context * ctx, bool next_replays) {
+    if (ctx != nullptr) {
+        ctx->dsv41_next_replays = next_replays;
+    }
+}
+
+bool llama_replay_left_out(const struct llama_context * ctx) {
+    return ctx != nullptr && ctx->dsv41_replay.left_out;
+}
+
+int32_t llama_replay_batch_min(const struct llama_context * ctx) {
+    return ctx != nullptr && ctx->kv_self.decoder_left_out ? llama_replay_keep(ctx) + 1 : 1;
+}
+
+bool llama_state_seq_needs_replay(const uint8_t * src, size_t size) {
+    uint32_t magic = 0;
+    if (src == nullptr || size < sizeof(magic)) {
+        return false;
+    }
+    memcpy(&magic, src, sizeof(magic));
+    if (magic == LLAMA_PREFIX_IN_PLACE_MAGIC) {
+        const llama_prefix_mark mark;
+        const size_t head = sizeof(magic) + sizeof(mark.pos_max) + sizeof(mark.n) + sizeof(mark.h1) + sizeof(mark.h2);
+        if (size < head + sizeof(magic)) {
+            return false;
+        }
+        memcpy(&magic, src + head, sizeof(magic));
+    }
+    return magic == LLAMA_SWA_COMPACT_NO_DECODER_MAGIC;
+}
+
 llama_pos llama_kv_cache_swa_rewind_floor(const struct llama_context * ctx) {
     if (!ctx || !ctx->kv_self.any_compacted() || ctx->kv_self.pos_base_swa == 0) {
         return 0;
@@ -12979,7 +13058,8 @@ struct llama_data_write {
 
         if (kv_self.any_compacted()) {
             const uint32_t live_rows = kv_self.live_swa();
-            write(&LLAMA_SWA_COMPACT_LAYOUT_MAGIC, sizeof(LLAMA_SWA_COMPACT_LAYOUT_MAGIC));
+            const uint32_t layout_magic = kv_self.decoder_left_out ? LLAMA_SWA_COMPACT_NO_DECODER_MAGIC : LLAMA_SWA_COMPACT_LAYOUT_MAGIC;
+            write(&layout_magic, sizeof(layout_magic));
             write(&kv_self.size_swa, sizeof(kv_self.size_swa));
             write(&live_rows, sizeof(live_rows));
             write(&kv_self.pos_base_swa, sizeof(kv_self.pos_base_swa));
@@ -13966,7 +14046,8 @@ struct llama_data_read {
         struct llama_kv_cache & kv_self = ctx->kv_self;
 
         const bool compacted    = kv_self.any_compacted();
-        const bool compact_blob = cell_count == LLAMA_SWA_COMPACT_LAYOUT_MAGIC;
+        const bool no_decoder   = cell_count == LLAMA_SWA_COMPACT_NO_DECODER_MAGIC;
+        const bool compact_blob = cell_count == LLAMA_SWA_COMPACT_LAYOUT_MAGIC || no_decoder;
         if (compacted != compact_blob) {
             throw std::runtime_error("failed to restore kv cache: incompatible compacted sliding-window layout");
         }
@@ -13976,6 +14057,9 @@ struct llama_data_read {
         llama_pos restore_pos_base = 0;
         uint32_t  restore_head_swa = 0;
         if (compact_blob) {
+            if (no_decoder && llama_replay_keep(ctx) <= 0) {
+                throw std::runtime_error("failed to restore kv cache: the state lacks the rows of the decoder layers, and this context needs them in every batch");
+            }
             read_to(&restore_size_swa, sizeof(restore_size_swa));
             read_to(&restore_live,     sizeof(restore_live));
             read_to(&restore_pos_base, sizeof(restore_pos_base));
@@ -13999,6 +14083,7 @@ struct llama_data_read {
         if (res && compact_blob) {
             kv_self.pos_base_swa = restore_pos_base;
             kv_self.head_swa     = restore_head_swa;
+            kv_self.decoder_left_out = no_decoder;
         }
         res = res && read_kv_cache_data(ctx, cell_count, seq_id, flags);
 

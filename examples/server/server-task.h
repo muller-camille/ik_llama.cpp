@@ -397,6 +397,10 @@ struct server_prompt_checkpoint {
     // prompt_end is (server-ckpt-lcp.h)
     bool is_lcp_root = false;
 
+    // DeepSeek-V4.1: made after a batch without the decoder layers; a sequence it is restored into can only go on with
+    // more than llama_replay_keep() tokens (server-replay.h). Read from data, which says it too.
+    bool needs_replay = false;
+
     std::vector<uint8_t> data;
 
     // disk-spill location when data was offloaded (empty = resident / no spill)

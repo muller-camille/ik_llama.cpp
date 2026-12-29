@@ -2,6 +2,7 @@
 #include "server-decision.h"
 #include "server-queue.h"
 #include "server-progress.h"
+#include "server-replay.h"
 #include "speculative.h"
 #include "json-schema-to-grammar.h"
 #include <nlohmann/json_fwd.hpp>
@@ -48,6 +49,8 @@ struct server_slot {
     int32_t n_past_prompt = 0;
     int32_t n_past_lcp = -1;   // lcp: where the prompt leaves the cached one, for a root checkpoint there (-1: none)
     int32_t n_past_msg = -1;   // lcp: before the last chat message of a prompt read from its start (-1: none)
+    int32_t n_prompt_batches  = 0; // batches of the prompt read so far, and those without the decoder layers of
+    int32_t n_prompt_left_out = 0; //   DeepSeek-V4.1 (server-replay.h)
     int32_t n_decoded = 0;
     int32_t n_remaining = -1;
     int32_t n_discarded_prompt = 0;
@@ -418,6 +421,12 @@ struct server_context {
     bool apply_control_vectors_internal();
 
     bool create_checkpoint(server_slot & slot, bool prompt_end = false);
+
+    // where the batches of the slot's prompt end, from the token n_past on, with n_room tokens left in the batch
+    server_prompt_cuts prompt_cuts(const server_slot & slot, int32_t n_past, int32_t n_room) const;
+
+    // DeepSeek-V4.1: whether the batch about to be decoded can leave out the decoder layers (server-replay.h)
+    bool leave_out_decoder(int32_t n_tokens) const;
 
     void apply_checkpoint(server_slot & slot);
 

@@ -1329,6 +1329,7 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
             cur.prompt_end = c.prompt_end;
             cur.is_lcp_root = c.lcp_root;
             cur.data       = std::move(c.data);
+            cur.needs_replay = llama_state_seq_needs_replay(cur.data.data(), cur.data.size());
         }
         LLAMA_LOG_INFO(" - read %.3f MiB and %zu checkpoints from the file in %.2f ms\n", size / (1024.0 * 1024.0), prompt.checkpoints.size(), (ggml_time_us() - t_start) / 1000.0);
     }
