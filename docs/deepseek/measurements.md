@@ -185,7 +185,7 @@ From the log of the server in use, not from a run of `profil.sh`: 32 threads, th
 | A conversation of 13,787 tokens: state, file with 8 checkpoints | 101 MiB, 929 MiB, written in 344 ms, read back in 662 ms |
 | An image of 212 tokens | encoder 811 ms, read by the model in 898 ms |
 
-- **A prompt is read slower as the conversation grows**: about 390 tokens/s in the first 120,000 tokens, 220 after 370,000. Where that time goes at this length is not profiled.
+- **A prompt is read slower as the conversation grows**: about 390 tokens/s in the first 120,000 tokens, 220 after 370,000. Most of that is the indexer, profiled since on [a text of 318,961 tokens](#a-text-of-318961-tokens-rhel8-b5459).
 - **A checkpoint is the whole state**: 3.43 MiB more per 1000 tokens, the compressed rows of the conversation, over a part of 30 to 90 MiB. This is what `rhel8-b5412` takes out of a checkpoint.
 - **The file had no room**, the conversation was not kept when its owner went to another one, and it was read again from token 8192 on the way back.
 
@@ -285,6 +285,33 @@ From the log of the server in use: 32 threads, the DSpark draft, a context of 1,
 - **The indexer top-k with candidate ids (`rhel8-b5445`)** takes 0.201 ms per prompt token instead of 0.224 to 0.228 (−10 to −12%) in the 31 to 38 batches of about 2,000 tokens, where it is 9% of a batch: about 1% of the reading, the +0.7 to +0.8% above.
 - **Fewer tokens read again with `lcp` (`rhel8-b5450`).** In both passes after the long text, `rhel8-b5427` read 11,683 more prompt tokens in large batches, about 2,900 for each of the four questions after the first, about 27 s at 430 tokens/s; `rhel8-b5450` read them in a few batches of a few tokens. The likely reason, from the code, not from a log: with `variance` the 32 checkpoints are spread evenly, about 2,500 tokens apart over 79,000, so a question went back to one up to that far before it; `lcp` keeps them closer near the end of the conversation, and from the second question on it goes back to the checkpoint kept where the questions part. The time of each try is not in the result, so this is computed from the batches, not timed.
 - **The draft with 1214.** After a short prompt the drafter proposes 1.79 tokens per step and 56% are accepted, 2.02 tokens produced per step of 77 ms: 26.2 tokens/s. With 1017 and `rhel8-b5399`, on the same five subjects, it proposed 2.16, 62% accepted, 2.35 per step of 78 ms: 30.4. Without the draft the two models run at the same speed (22.8 here, 22.9 with 1017 and `rhel8-b5379`). A lower `p_min` does not bring it back: 26.4 to 26.7 tokens/s at 0.75, 0.5 and 0.3, 23.9 without a threshold ([the settings of the draft](#the-settings-of-the-draft-rhel8-b5399)).
+
+## A text of 318,961 tokens (`rhel8-b5459`)
+
+`profil.sh`, 29 Dec: 32 threads, no draft, `GGML_AMX_ATTN=1`, batches of 2048 tokens, `CONTEXTE=400000 CTX=524288`, 2 tries of 200 tokens per pass; the long text is read once. The first text of the short pass has the fingerprint it had with `rhel8-b5427` and `rhel8-b5450` (`3e4ab3b2b851`).
+
+| | After a short prompt | After 318,961 tokens |
+|---|---|---|
+| Generated, tokens/s (lowest, highest try) | 23.18 (22.90, 23.47) | 19.04 (19.04, 19.05) |
+| A token | 43.14 ms | 52.51 ms |
+| of which in its graph | 42.78 ms | 49.30 ms |
+| and outside the graphs | 0.36 ms | 3.20 ms |
+| of the graph, the indexer | | 3.30 ms |
+| Long text read | | 348.7 tokens/s |
+
+A batch of the long text, the first ones and the 148 after them:
+
+| Part of a batch graph | First 7 batches | The 148 after |
+|---|---|---|
+| The experts (`ffn_up_exps` with its gate, `ffn_down_exps`) | 1827 ms | 1864 ms |
+| The indexer | 77 ms | 1520 ms |
+| The attention | 694 ms | 773 ms |
+| Everything else | 1727 ms | 1710 ms |
+| The whole graph | 4325 ms | 5867 ms |
+
+- **What slows the reading of a long text is the indexer**: 0.038 ms per token in the first 14,000 tokens, 0.745 ms on average after them, 26% of those batches. Everything else goes from 2.07 to 2.13 ms per token.
+- **Outside the graphs, a token takes 2.84 ms more than after a short prompt**, and that grows with the conversation: it was 0.71 ms more after 78,989 tokens with `rhel8-b5450`, the same 9 ns per token of the conversation. In the code, the masks with a column per cell of the cache were still gone through for every token, on one thread, when no layer reads them (`--swa-compress`); taken out after this release, not measured yet.
+- **The indexer for a token being written** takes 3.30 ms, against 2.2 ms after 78,989 tokens with `rhel8-b5450`: 1.5 times the time for 4 times the rows. `rhel8-b5459` is the release where all the threads choose the rows; there is no pass with `GGML_INDEXER_PAR=0` at this length to compare it with.
 
 ## Where the time goes
 
