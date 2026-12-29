@@ -245,6 +245,34 @@ From the log of the server in use: 32 threads, the DSpark draft, a context of 1,
 - **At 12,000 tokens a whole checkpoint is only 30% larger** (97 MiB on average against 75): what it carries more is the compressed rows, 22.5 MiB on average here, which grow by 3.4 MiB per 1000 tokens. In the conversations of the cache, 96,233 to 803,007 tokens long, they are most of a whole checkpoint.
 - **Making them small took 0.36 s for 584 MiB.** For the conversations of the cache (8,914 to 42,270 MiB of checkpoints each) the time is in the log line `whole checkpoints made small`; it is not measured yet.
 
+## `rhel8-b5427` against `rhel8-b5450`
+
+`profil.sh` of `rhel8-b5450` run on both releases, 29 Dec: DeepSeek-V4.1-Flash-1214 and its drafter (`dspark-DeepSeek-V4.1-Flash-1214-Q8_0-R8.gguf`), `COPIES=2`, 32 threads, batches of 2048 tokens, 5 tries of 200 tokens per pass on five subjects. The long text (`CONTEXTE=100000`) is 78,989 tokens, read once per pass (`LECTURES=1`); the four tries after the first ask other questions on it. The same run on `rhel8-b5450` with `GGML_NUMA_BARRIER=0`, after the long text.
+
+| Pass | `rhel8-b5427` | `rhel8-b5450` | Change |
+|---|---|---|---|
+| Without the draft, short prompt | 22.79 (22.52, 23.28) | 23.34 (22.72, 23.75) | +2.4% |
+| Without the draft, after 78,989 tokens | 20.20 (20.07, 20.37) | 20.57 (20.33, 20.75) | +1.8% |
+| With the draft, short prompt | 26.16 (23.68, 29.73) | 26.43 (23.59, 29.74) | +1.0% |
+| With the draft, after 78,989 tokens | 24.95 (23.25, 26.55) | 24.90 (23.45, 26.73) | −0.2% |
+| Long text read, without and with the draft | 428.1 and 428.7 | 431.7 and 431.9 | +0.8% and +0.7% |
+| A step of the draft, short prompt | 77.7 ms, 2.02 tokens (56% accepted) | 76.9 ms, 2.02 tokens (56%) | |
+| A step of the draft, after 78,989 tokens | 91.8 ms, 2.28 tokens (65%) | 91.1 ms, 2.26 tokens (63%) | |
+| Prompt tokens in graphs of about 2,000 tokens, pass after the long text, with or without the draft | 7 × 2048 and 38 × 1931.3: 87,725 | 7 × 2048 and 31 × 1990.5: 76,042 | −11,683 |
+| Graphs of a few prompt tokens, same passes | 4 of 5.0 tokens | 7 of 5.7 tokens | |
+
+| `GGML_NUMA_BARRIER=0` on `rhel8-b5450`, after 78,989 tokens | Read | Generated |
+|---|---|---|
+| Without the draft | 430.3 instead of 431.7 (−0.3%) | 20.49 instead of 20.57 (−0.4%) |
+| With the draft | 429.9 instead of 431.9 (−0.5%) | 24.76 instead of 24.90 (−0.6%) |
+
+- **The same texts.** The fingerprints of the first text of each pass are the same on both releases (`3e4ab3b2b851`, `fc0e6f199ad9`, `37f9babf3536`, `1537c54da51f`), and with `GGML_NUMA_BARRIER=0`: the eight releases between the two leave what the model computes as it was.
+- **The generation moves by less than the 3% that runs of one build differ by**, with one part that is not noise: after 78,989 tokens, the time of a token outside the graphs goes from about 1.64 ms to 1.14 ms (49.50 ms per token against 47.86 in the graphs of one token, then 48.61 against 47.48), and after a short prompt it stays at 0.43 ms. That is the engram lookup of `rhel8-b5438`, which went over every cell of the cache on one thread between two graphs.
+- **The two-level barrier (`rhel8-b5447`) gives 0.3 to 0.6%**, below what runs of one build differ by. It stays on.
+- **The indexer top-k with candidate ids (`rhel8-b5445`)** takes 0.201 ms per prompt token instead of 0.224 to 0.228 (−10 to −12%) in the 31 to 38 batches of about 2,000 tokens, where it is 9% of a batch: about 1% of the reading, the +0.7 to +0.8% above.
+- **Fewer tokens read again with `lcp` (`rhel8-b5450`).** In both passes after the long text, `rhel8-b5427` read 11,683 more prompt tokens in large batches, about 2,900 for each of the four questions after the first, about 27 s at 430 tokens/s; `rhel8-b5450` read them in a few batches of a few tokens. The likely reason, from the code, not from a log: with `variance` the 32 checkpoints are spread evenly, about 2,500 tokens apart over 79,000, so a question went back to one up to that far before it; `lcp` keeps them closer near the end of the conversation, and from the second question on it goes back to the checkpoint kept where the questions part. The time of each try is not in the result, so this is computed from the batches, not timed.
+- **The draft with 1214.** After a short prompt the drafter proposes 1.79 tokens per step and 56% are accepted, 2.02 tokens produced per step of 77 ms: 26.2 tokens/s. With 1017 and `rhel8-b5399`, on the same five subjects, it proposed 2.16, 62% accepted, 2.35 per step of 78 ms: 30.4. Without the draft the two models run at the same speed (22.8 here, 22.9 with 1017 and `rhel8-b5379`). The setting of the draft was measured with 1017 only (above): with 1214 its drafter is less sure of its tokens, and `p_min` may cut its proposals too early.
+
 ## Where the time goes
 
 ```
