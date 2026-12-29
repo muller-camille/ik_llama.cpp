@@ -66,6 +66,9 @@
 #              - GGML_INDEXER_AMX=0 fait calculer les scores de l'indexeur en AVX-512, comme jusqu'à rhel8-b5472, au
 #                lieu des tuiles AMX : les mêmes lignes, donc le même texte ; l'écart grandit avec le contexte
 #                (CONTEXTE=100000)
+#              - LLAMA_GRAPH_SLOTS=0 ne garde que le dernier graphe, comme jusqu'à rhel8-b5474 : avec le drafter, qui
+#                propose un autre nombre de tokens presque à chaque pas, il est alors reconstruit à chaque fois. Sans
+#                drafter rien ne change : cette passe ne se fait qu'avec lui
 #              - LLAMA_REPLAY_BOUNDARY=0 fait calculer à la couche 20, pendant la lecture d'un prompt, l'attention et
 #                les experts de tous les tokens d'un lot, comme jusqu'à rhel8-b5459, au lieu des 256 derniers, les
 #                seuls que lisent les couches suivantes ; l'écart grandit avec le contexte (CONTEXTE=100000)
@@ -191,7 +194,7 @@ if [ "$RAPIDE" = 1 ]; then
     ESSAIS=${ESSAIS:-2}
     LECTURES=${LECTURES:-1}
 fi
-VARS=${VARS-GGML_AMX=0 GGML_AMX_ATTN=1 UBATCH=512 UBATCH=4096 GGML_INDEXER_512=0 GGML_FA_ROW_GROUPS=-1 GGML_LAZY_CONCAT=0 GGML_FA_SKIP_MASKED=0 GGML_SHARE_ROWS=0 GGML_HC_PROJ=0 GGML_SERIAL_NODES=0 IQK_PREFETCH=0 GGML_NUMA_BARRIER=0 GGML_INDEXER_PAR=0 GGML_INDEXER_AMX=0 LLAMA_REPLAY_BOUNDARY=0 LLAMA_REPLAY_LAST=0}
+VARS=${VARS-GGML_AMX=0 GGML_AMX_ATTN=1 UBATCH=512 UBATCH=4096 GGML_INDEXER_512=0 GGML_FA_ROW_GROUPS=-1 GGML_LAZY_CONCAT=0 GGML_FA_SKIP_MASKED=0 GGML_SHARE_ROWS=0 GGML_HC_PROJ=0 GGML_SERIAL_NODES=0 IQK_PREFETCH=0 GGML_NUMA_BARRIER=0 GGML_INDEXER_PAR=0 GGML_INDEXER_AMX=0 LLAMA_GRAPH_SLOTS=0 LLAMA_REPLAY_BOUNDARY=0 LLAMA_REPLAY_LAST=0}
 CONTEXTE=${CONTEXTE:-16000}
 CTX=${CTX:-131072}
 UBATCH=${UBATCH:-2048}
@@ -336,12 +339,12 @@ if [ -n "$DRAFT" ]; then
 fi
 CONTEXTES="0"
 [ "$CONTEXTE" -le 0 ] || CONTEXTES="0 $CONTEXTE"
-# un réglage du drafter (SPEC=...) ne se mesure qu'avec lui : une passe, et aucune sans drafter
+# un réglage qui ne joue qu'avec le drafter (SPEC=..., LLAMA_GRAPH_SLOTS=0) ne se mesure qu'avec lui : une passe, et aucune sans drafter
 N_VARS=0
 for var in $VARS; do
     for draft in "${DRAFTERS[@]}"; do
         case $var in
-            SPEC=*) [ -n "$draft" ] || continue ;;
+            SPEC=*|LLAMA_GRAPH_SLOTS=*) [ -n "$draft" ] || continue ;;
         esac
         N_VARS=$((N_VARS + 1))
     done
@@ -593,7 +596,7 @@ done
 for var in $VARS; do
     for draft in "${DRAFTERS[@]}"; do
         case $var in
-            SPEC=*) [ -n "$draft" ] || continue ;;
+            SPEC=*|LLAMA_GRAPH_SLOTS=*) [ -n "$draft" ] || continue ;;
         esac
         passe "$(reference "$draft")" "$draft" "${CONTEXTES##* }" "$var" || true
     done

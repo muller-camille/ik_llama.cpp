@@ -5020,6 +5020,7 @@ void server_context::speculative_decoding_accept() {
             ban_set_ptr = &ban_set;
         }
 
+        int64_t t_prof = ggml_profile_since(nullptr, 0);
         try {
             ids = slot.draft_proposal_dists.empty()
                 ? common_sampler_sample_and_accept_n(slot.ctx_sampling, ctx, slot.i_batch_dft, slot.drafted, false, ban_set_ptr)
@@ -5038,6 +5039,8 @@ void server_context::speculative_decoding_accept() {
             slot.draft_proposal_dists.clear();
             continue;
         }
+
+        t_prof = ggml_profile_since("draft: tokens sampled from the logits of the model", t_prof);
 
         std::vector<int32_t> accepted_output_indices;
         if (server_speculative_uses_target_features(slot.params.speculative)) {
@@ -5091,6 +5094,7 @@ void server_context::speculative_decoding_accept() {
             continue;
         }
         slot.spec_target_only = false;
+        t_prof = ggml_profile_since("draft: what was kept and what was refused, in the caches", t_prof);
 
         bool rewind_failed = false;
         for (size_t i = 0; i < ids.size(); ++i) {
@@ -5140,6 +5144,7 @@ void server_context::speculative_decoding_accept() {
             }
 
         }
+        ggml_profile_since("draft: tokens turned into text and sent", t_prof);
         if (rewind_failed) {
             continue;
         }
@@ -5906,7 +5911,8 @@ void server_context::update_slots() {
                 llama_rewind_ckpt_discard(slot.ctx, { LLAMA_CHECKPOINT_REWIND, 0,  n <0 ? 0 : n  }, slot.id);
                 create_rewind_checkpoint(slot); // snapshot before speculative decoding
             }
-            if (common_speculative_before_draft(
+            const int64_t t_prof = ggml_profile_since(nullptr, 0);
+            const bool saved = common_speculative_before_draft(
                     slot.spec,
                     model,
                     ctx,
@@ -5916,7 +5922,9 @@ void server_context::update_slots() {
                     n_past_pre_spec,
                     slot.sampled,
                     max_tokens,
-                    ckpt_mode)) {
+                    ckpt_mode);
+            ggml_profile_since("draft: checkpoint of the state and of the sampler", t_prof);
+            if (saved) {
                 const common_speculative_checkpoint * ckpt = common_speculative_get_checkpoint(slot.spec);
                 GGML_ASSERT(ckpt != nullptr);
                 const char * mode_name = ckpt->mode == LLAMA_SPEC_CKPT_PER_STEP ? "per-step" :

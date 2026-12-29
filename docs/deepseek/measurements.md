@@ -358,7 +358,25 @@ What a batch is made of, on average over the text:
 
 - **The reading gains 18%**, with the same text. The figure computed beforehand was 461 tokens/s.
 - **Going back to a checkpoint gives the same texts.** `ESSAI=lots ./reprises.sh` on this release: the seven texts are the same with these layers in every batch and in the last large one only, after 5 returns to a checkpoint, none refused, and 3 conversations read back from a file; 5 batches were read without the layers. The checkpoints and the files have the same size (85.140 and 594.257 MiB at most).
-- Not tried on the server: a prompt interrupted while it is read, then gone on with (`test-replay-cuts` covers it on random requests), and the reading with the drafter.
+- Not tried on the server: a prompt interrupted while it is read, then gone on with (`test-replay-cuts` covers it on random requests).
+
+### `rhel8-b5472` with the drafter
+
+29 Dec, 32 threads, DSpark (`n_max=4`), 5 tries, the long text read once. The pass with `LLAMA_REPLAY_LAST=0` was not finished.
+
+| | After a short prompt | After 318,961 tokens |
+|---|---|---|
+| Long text read, tokens/s | | 458.3 |
+| Generated, tokens/s (lowest, highest try) | 27.08 (24.64, 30.46) | 24.34 (22.92, 25.25) |
+| A step of the draft | 75.0 ms, 2.02 tokens (56% accepted) | 90.0 ms, 2.19 tokens (61%) |
+| of which in graphs | 70.5 ms | 86.0 ms |
+| and outside them | 4.5 ms | 4.0 ms |
+| the indexer | | 7.9 ms |
+| the attention of the 37 first layers | 2.7 ms | 7.5 ms |
+| Fingerprint of the first text | `37f9babf3536` | `51a083bb7e78` |
+
+- **The drafter costs the reading nothing**: 458.3 tokens/s against 459.6 without it, and layers 21 to 39 are left out of as many batches, 154. The window of the drafter does not grow with the context, so this holds for any `CTX`.
+- **Between its graphs a step does what a token alone does in 0.4 ms**, ten times as long. From the code: the graph of the model is built again whenever the number of tokens of the draft changes, the one of the drafter at every step.
 
 ## Where the time goes
 

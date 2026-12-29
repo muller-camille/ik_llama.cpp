@@ -2665,14 +2665,10 @@ static bool common_speculative_checkpoint_save(
         return false;
     }
 
-    ckpt.sampler = common_sampler_init(model, sparams);
+    ckpt.sampler = sampler_src != nullptr ? common_sampler_copy(sampler_src) : common_sampler_init(model, sparams);
     if (ckpt.sampler == nullptr) {
         common_speculative_checkpoint_discard(ckpt, ctx);
         return false;
-    }
-
-    if (sampler_src != nullptr) {
-        common_sampler_clone(sampler_src, ckpt.sampler);
     }
 
     return true;

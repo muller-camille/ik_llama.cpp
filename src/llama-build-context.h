@@ -144,7 +144,7 @@ struct llm_build_context {
 
     const llm_build_cb & cb;
 
-    std::vector<uint8_t> & buf_compute_meta;
+    llama_graph_meta & buf_compute_meta;
 
     struct ggml_context * ctx0 = nullptr;
 
@@ -164,7 +164,7 @@ struct llm_build_context {
     bool   warmup,
     int    n_outputs = 0,
     bool   clear_lctx_inputs = true,
-    std::vector<uint8_t> * buf_compute_meta_override = nullptr);
+    llama_graph_meta * buf_compute_meta_override = nullptr);
 
     void init();
 

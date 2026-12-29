@@ -249,6 +249,12 @@ void llama_sampling_set_rng_seed(struct common_sampler * ctx, uint32_t seed) {
     ctx->speculative_rng.seed(ctx->speculative_seed);
 }
 
+common_sampler * common_sampler_copy(common_sampler * src) {
+    common_sampler * result = new common_sampler(); // every pointer null, every number 0
+    common_sampler_clone(src, result);
+    return result;
+}
+
 void common_sampler_clone(common_sampler * src, common_sampler * dst) {
     dst->params = src->params;
     dst->mirostat_mu = src->mirostat_mu;

@@ -93,6 +93,7 @@ int32_t llama_get_dflash_visible_cross_ctx(
 
 void llama_set_dflash_dspark(struct llama_context * ctx, bool enabled) {
     if (ctx != nullptr) {
+        if (ctx->dflash.dspark != enabled) ctx->drop_graphs();
         ctx->dflash.dspark = enabled;
     }
 }
@@ -644,6 +645,7 @@ bool llama_set_dflash_capture_layers(
     capture->prev_cb_eval = ctx->cparams.cb_eval;
     capture->prev_cb_eval_user_data = ctx->cparams.cb_eval_user_data;
     ctx->dflash.capture = std::move(capture);
+    ctx->drop_graphs(); // the graph has a node per layer that is captured
     ctx->dflash.feature_view_buffer.clear();
 
     ctx->cparams.cb_eval = llama_dflash_capture_eval_callback;
@@ -672,6 +674,7 @@ void llama_clear_dflash_capture(struct llama_context * ctx) {
 
     ctx->dflash.capture.reset();
     ctx->dflash.feature_view_buffer.clear();
+    ctx->drop_graphs();
 
     if (ctx->cparams.cb_eval == llama_dflash_capture_eval_callback && ctx->cparams.cb_eval_user_data == ctx) {
         ctx->cparams.cb_eval = prev_cb_eval;

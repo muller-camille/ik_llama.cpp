@@ -32085,6 +32085,35 @@ struct ggml_prof_row {
     int64_t work_max_ns;
 };
 
+// What the thread that calls the graphs does between them, see ggml_profile_since
+#define GGML_PROF_MAX_SPANS 32
+static struct { const char * what; int64_t ns, n; } g_prof_spans[GGML_PROF_MAX_SPANS];
+static int g_prof_n_spans = 0;
+
+int64_t ggml_profile_since(const char * what, int64_t t0) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_PROFILE");
+        enabled = env && atoi(env) != 0;
+    }
+    if (!enabled) {
+        return 0;
+    }
+    const int64_t now = ggml_prof_ns();
+    if (what && t0 > 0) {
+        int i = 0;
+        while (i < g_prof_n_spans && strcmp(g_prof_spans[i].what, what) != 0) ++i;
+        if (i == g_prof_n_spans && i < GGML_PROF_MAX_SPANS) {
+            g_prof_spans[g_prof_n_spans++].what = what;
+        }
+        if (i < g_prof_n_spans) {
+            g_prof_spans[i].ns += now - t0;
+            g_prof_spans[i].n  += 1;
+        }
+    }
+    return now;
+}
+
 static void ggml_prof_report(void) {
     bool legend = false;
     for (int ig = 0; ig < g_prof_n_groups; ++ig) {
@@ -32215,6 +32244,15 @@ static void ggml_prof_report(void) {
         fprintf(stderr, "\n");
 
         free(row_of); free(rows); free(work); free(thread_work);
+    }
+    if (g_prof_n_spans > 0) {
+        fprintf(stderr, "ggml_profile:\n");
+        fprintf(stderr, "ggml_profile: outside the nodes of the graphs, on the thread that calls them:\n");
+        fprintf(stderr, "ggml_profile:    times  ms each  ms in all\n");
+        for (int i = 0; i < g_prof_n_spans; ++i) {
+            const double ms = 1e-6*g_prof_spans[i].ns;
+            fprintf(stderr, "ggml_profile: %8lld %8.3f %10.1f  %s\n", (long long)g_prof_spans[i].n, ms/g_prof_spans[i].n, ms, g_prof_spans[i].what);
+        }
     }
 #if GGML_USE_IQK_MULMAT
     iqk_fa_report();

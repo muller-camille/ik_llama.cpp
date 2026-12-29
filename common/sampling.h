@@ -323,6 +323,10 @@ void llama_sampling_set_rng_seed(struct common_sampler * ctx, uint32_t seed);
 // Copy the sampler context
 void common_sampler_clone(common_sampler * src, common_sampler * dst);
 
+// A sampler in the state of src: what common_sampler_init and common_sampler_clone give, without parsing the grammar of
+// the request and compiling its triggers only to put copies of those of src in their place
+common_sampler * common_sampler_copy(common_sampler * src);
+
 // Get the last sampled token
 llama_token llama_sampling_last(common_sampler * ctx);
 
