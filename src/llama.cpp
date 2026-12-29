@@ -7184,7 +7184,11 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 }
             };
 
-            if (n_kv >= 1024 && n_tokens >= 32) {
+            if (!data && !data_f16 && !data_swa && !data_swa_f16) {
+                // Every layer reads the mask of the window filled above (DeepSeek-V4 with --swa-compress): there is no
+                // mask with a column per cell to fill. Without this test the loops below still looked up every cell
+                // of the conversation for every token of the batch, on one thread below 32 tokens, and wrote nothing.
+            } else if (n_kv >= 1024 && n_tokens >= 32) {
                 int n_thread = std::max(1, int(std::thread::hardware_concurrency()/2));
                 int npt = (n_kv + n_thread - 1)/n_thread;
                 auto compute = [&batch, &mask_kv_self, &hparams, &cparams, &noalibi_f16, n_tokens, n_kv, n_swa_eff, npt, data, data_swa, data_f16, data_swa_f16] (int ith) {
@@ -7521,7 +7525,9 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 }
             }
 
-            if (cparams.flash_attn && hparams.causal_attn && !lctx.is_encoding) {
+            if (!data && !data_f16 && !data_swa && !data_swa_f16) {
+                // only the mask of the window, filled above
+            } else if (cparams.flash_attn && hparams.causal_attn && !lctx.is_encoding) {
                 const ggml_half h_inf  = ggml_fp32_to_fp16(-INFINITY);
                 const ggml_half h_zero = ggml_fp32_to_fp16(0.f);
                 for (int j = 0; j < n_tokens; ++j) {

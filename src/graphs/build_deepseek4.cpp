@@ -2190,7 +2190,7 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
         ggml_tensor * hca_kq_mask_seg, ggml_tensor * hca_n_visible_seg, int il,
         ggml_tensor ** comp_kv_ptr, ggml_tensor ** comp_mask_ptr,
         ggml_tensor ** topk_carry, ggml_tensor * hc_pre_in, ggml_tensor ** hc_pre_out,
-        ggml_tensor ** cand_carry) {
+        ggml_tensor ** cand_carry, int32_t n_tail = 0) {
 
     ggml_tensor * residual = inpL;
     ggml_tensor * post = nullptr;
@@ -2209,9 +2209,13 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
     const int64_t n_embd_head_rope = hparams.n_rot;
     const int64_t hc = hparams.dsv4_hc_mult;
 
-    const auto n_tokens = llm.n_tokens_seg;
-    const auto n_head   = llm.n_head;
-    const auto n_kv     = llm.n_kv;
+    // n_tail > 0: only the last n_tail tokens of the segment attend, and what is returned (with *hc_pre_out, *topk_carry
+    // and *cand_carry) is about them; the masks are given for them. Every token still writes its rows to the caches,
+    // which are all made from the input of the layer.
+    const auto n_tokens_kv = llm.n_tokens_seg;
+    const auto n_tokens    = n_tail > 0 ? n_tail : n_tokens_kv;
+    const auto n_head      = llm.n_head;
+    const auto n_kv        = llm.n_kv;
 
     ggml_tensor * cur = build_hc_pre(ctx0, llm, hparams, llm.n_embd, hparams.f_norm_rms_eps, inpL,
             layer.hc_attn_fn,
@@ -2222,6 +2226,27 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
 
     cur = llm.llm_build_norm(ctx0, cur, hparams, layer.attn_norm, nullptr, LLM_NORM_RMS, llm.cb, il);
     cb(cur, "attn_norm", il);
+
+    ggml_tensor * const cur_kv     = cur;       // of every token: what the rows of the caches are made from
+    ggml_tensor * const inp_pos_kv = inp_pos;
+    if (n_tokens != n_tokens_kv) {
+        GGML_ASSERT(n_tokens < n_tokens_kv && kv_self.is_compacted((int) il));
+        const size_t off = (size_t) (n_tokens_kv - n_tokens);
+        GGML_ASSERT(cur->ne[1] == n_tokens_kv && residual->ne[2] == n_tokens_kv && post->ne[1] == n_tokens_kv &&
+                comb->ne[2] == n_tokens_kv && inp_pos->ne[0] % n_tokens_kv == 0);
+        const int64_t n_pos_per_tok = inp_pos->ne[0]/n_tokens_kv;
+        cur      = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], off*cur->nb[1]);
+        inp_pos  = ggml_view_1d(ctx0, inp_pos, n_tokens*n_pos_per_tok, off*n_pos_per_tok*inp_pos->nb[0]);
+        residual = ggml_view_3d(ctx0, residual, residual->ne[0], residual->ne[1], n_tokens,
+                residual->nb[1], residual->nb[2], off*residual->nb[2]);
+        post     = ggml_view_2d(ctx0, post, post->ne[0], n_tokens, post->nb[1], off*post->nb[1]);
+        comb     = ggml_view_3d(ctx0, comb, comb->ne[0], comb->ne[1], n_tokens, comb->nb[1], comb->nb[2], off*comb->nb[2]);
+        if (hc_pre_out != nullptr && *hc_pre_out != nullptr) {
+            ggml_tensor * pre = *hc_pre_out;
+            GGML_ASSERT(pre->ne[1] == n_tokens_kv);
+            *hc_pre_out = ggml_view_2d(ctx0, pre, pre->ne[0], n_tokens, pre->nb[1], off*pre->nb[1]);
+        }
+    }
 
     ggml_tensor * qr = llm.llm_build_lora_mm(llm.lctx, ctx0, layer.wq_a, cur);
     cb(qr, "qr", il);
@@ -2239,7 +2264,8 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
     const float beta_slow_l = use_compress_rope ? llm.beta_slow : 0.0f;
     const int32_t n_ctx_orig_l = use_compress_rope ? llm.n_ctx_orig : 0;
 
-    auto build_rope = [&] (int nhead, ggml_tensor * qin, ggml_tensor * wq, ggml_tensor * norm, const std::string & tag) {
+    auto build_rope = [&] (int nhead, ggml_tensor * qin, ggml_tensor * wq, ggml_tensor * norm, const std::string & tag,
+            int64_t n_tokens, ggml_tensor * inp_pos) {
         auto q = llm.llm_build_lora_mm(llm.lctx, ctx0, wq, qin);
         cb(q, (tag + "_b").c_str(), il);
         q = ggml_reshape_2d(ctx0, q, n_embd_head, nhead * n_tokens);
@@ -2255,9 +2281,9 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
         return q;
     };
 
-    auto q = build_rope(n_head, qr, layer.wq_b, nullptr, "q");
+    auto q = build_rope(n_head, qr, layer.wq_b, nullptr, "q", n_tokens, inp_pos);
 
-    auto kv = build_rope(1, cur, layer.wkv_latent, layer.attn_kv_norm, "kv");
+    auto kv = build_rope(1, cur_kv, layer.wkv_latent, layer.attn_kv_norm, "kv", n_tokens_kv, inp_pos_kv);
 
     if (cparams.k_cache_hadamard) {
         if (int block_size = lctx.model.hadamard_size_k(il); block_size > 0) {
@@ -2275,7 +2301,7 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
             lctx.dsv4.csa_plan.state_pos.size() > 0) {
 
         ggml_tensor * csa_latent = nullptr;
-        ds4_build_comp(cur, llm, ctx0, lctx.dsv4.inputs.csa, lctx.dsv4.csa_plan,
+        ds4_build_comp(cur_kv, llm, ctx0, lctx.dsv4.inputs.csa, lctx.dsv4.csa_plan,
                 layer.attn_comp_wkv, layer.attn_comp_wgate,
                 layer.attn_comp_ape, layer.attn_comp_norm,
                 lctx.dsv4.cache.csa_state_kv[il], lctx.dsv4.cache.csa_state_score[il], lctx.dsv4.cache.csa_k[il],
@@ -2300,7 +2326,7 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
             lctx.dsv4.hca_plan.state_pos.size() > 0) {
 
         ggml_tensor * hca_latent = nullptr;
-        ds4_build_comp(cur, llm, ctx0, lctx.dsv4.inputs.hca, lctx.dsv4.hca_plan,
+        ds4_build_comp(cur_kv, llm, ctx0, lctx.dsv4.inputs.hca, lctx.dsv4.hca_plan,
                 layer.attn_comp_wkv, layer.attn_comp_wgate,
                 layer.attn_comp_ape, layer.attn_comp_norm,
                 lctx.dsv4.cache.hca_state_kv[il], lctx.dsv4.cache.hca_state_score[il], lctx.dsv4.cache.hca_k[il],
@@ -2324,12 +2350,12 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
 
     ggml_tensor * raw_k_write_src_idxs = lctx.dsv4.inputs.raw_k_write_src_idxs;
     ggml_tensor * raw_k_write_dst_idxs = lctx.dsv4.inputs.raw_k_write_idxs;
-    if (n_tokens != llm.n_tokens && raw_k_write_dst_idxs != nullptr) {
-        const size_t idx_off = (size_t) (llm.n_tokens - n_tokens);
-        raw_k_write_dst_idxs = ggml_view_1d(ctx0, raw_k_write_dst_idxs, n_tokens,
+    if (n_tokens_kv != llm.n_tokens && raw_k_write_dst_idxs != nullptr) {
+        const size_t idx_off = (size_t) (llm.n_tokens - n_tokens_kv);
+        raw_k_write_dst_idxs = ggml_view_1d(ctx0, raw_k_write_dst_idxs, n_tokens_kv,
                 idx_off*ggml_element_size(raw_k_write_dst_idxs));
         if (raw_k_write_src_idxs != nullptr) {
-            raw_k_write_src_idxs = ggml_view_1d(ctx0, raw_k_write_src_idxs, n_tokens,
+            raw_k_write_src_idxs = ggml_view_1d(ctx0, raw_k_write_src_idxs, n_tokens_kv,
                     idx_off*ggml_element_size(raw_k_write_src_idxs));
         }
     }
@@ -2343,10 +2369,10 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
         }
     }
     if (raw_k_write == nullptr) {
-        llm.llm_build_kv_store(lctx, ctx0, hparams, cparams, kv_self, gf, kv, nullptr, n_tokens, llm.kv_head, cb, il);
+        llm.llm_build_kv_store(lctx, ctx0, hparams, cparams, kv_self, gf, kv, nullptr, n_tokens_kv, llm.kv_head, cb, il);
     }
     if (il < (int64_t) kv_self.v_l.size() && kv_self.v_l[il] != nullptr) {
-        llm.llm_build_kv_store(lctx, ctx0, hparams, cparams, kv_self, gf, nullptr, kv, n_tokens, llm.kv_head, cb, il);
+        llm.llm_build_kv_store(lctx, ctx0, hparams, cparams, kv_self, gf, nullptr, kv, n_tokens_kv, llm.kv_head, cb, il);
     }
 
     ggml_tensor * const read_idxs = plan_addressed ? lctx.dsv4.inputs.raw_k_read_idxs : nullptr;
@@ -2528,8 +2554,15 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
                 GGML_ASSERT(topk_carry && *topk_carry && "DSV4: layer reuses a top-k no index source produced");
                 top_k = *topk_carry;
             } else {
+                ggml_tensor * cand_pin = lctx.dsv4.inputs.hca.cand_pin;
+                if (cand_pin != nullptr && n_tokens != n_tokens_kv) {
+                    // a row per token: read where the block scores are not made by the fused top-k
+                    GGML_ASSERT(cand_pin->ne[1] == n_tokens_kv && cand_pin->ne[2] == 1 && cand_pin->ne[3] == 1);
+                    cand_pin = ggml_view_2d(ctx0, cand_pin, cand_pin->ne[0], n_tokens, cand_pin->nb[1],
+                            (size_t) (n_tokens_kv - n_tokens)*cand_pin->nb[1]);
+                }
                 top_k = dsv4_build_lid_top_k_v41(ctx0, llm, mask_views, qr, cur, inp_pos, il, gf, cb, hca_mask_in,
-                        lctx.dsv4.inputs.hca.cand_pin, cand_carry, hca_n_visible);
+                        cand_pin, cand_carry, hca_n_visible);
                 if (topk_carry) { *topk_carry = top_k; }
             }
             if (n_tokens == 1 && reuse_rows && *comp_kv_ptr != nullptr && *comp_mask_ptr != nullptr) {
@@ -2879,6 +2912,16 @@ static ggml_tensor * dsv4_build_v41_index_key(
     return dsv4_comp_cpy_k(ctx0, llm.lctx.dsv4.cache.lid_k[il], k_2d, write_idxs, n_embd_ik);
 }
 
+// LLAMA_REPLAY_BOUNDARY=0 in the environment: in a bounded replay the last encoder-side layer runs whole on every token,
+// as before, to compare
+static bool dsv41_replay_boundary_tail_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_REPLAY_BOUNDARY");
+        return !(env && strcmp(env, "0") == 0);
+    }();
+    return enabled;
+}
+
 ggml_cgraph * llm_build_context::build_deepseek41() {
     ggml_cgraph * gf = new_graph_custom();
     lctx.dsv4.capture_rows.clear();
@@ -2950,7 +2993,14 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
         KQ_mask_swa_win != nullptr && lctx.swa_window_view.active && replay_outputs_are_tail();
     const int32_t keep_off = replay ? n_tokens - replay_keep : 0;
 
+    // The layers after the boundary read of the boundary layer its output on the last replay_keep tokens and its cache
+    // rows, and those rows are made from the input of the layer: its queries, indexer, attention and experts are only
+    // needed for these tokens too.
+    const bool replay_tail = replay && dsv41_replay_boundary_tail_enabled() && kv_self.is_compacted(replay_boundary) &&
+        hparams.dsv4_compress_ratios[replay_boundary] == hparams.dsv4_hca_ratio && hparams.dsv4_hca_ratio != hparams.dsv4_csa_ratio;
+
     ggml_tensor * KQ_mask_swa_win_keep = nullptr;
+    ggml_tensor * KQ_mask_swa_win_tail = nullptr; // the same rows without the floor: the raw rows of every token are there
     ggml_tensor * KQ_mask_hca_keep     = nullptr;
     ggml_tensor * n_visible_hca_keep   = nullptr;
     if (replay) {
@@ -2964,6 +3014,10 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
         // full width: the f16 concat takes only a contiguous source of even width
         ggml_tensor * keep = ggml_view_2d(ctx0, KQ_mask_swa_win, KQ_mask_swa_win->ne[0], replay_keep,
                 KQ_mask_swa_win->nb[1], (size_t) keep_off*KQ_mask_swa_win->nb[1]);
+        if (replay_tail) {
+            KQ_mask_swa_win_tail = dsv4_pad_mask_tokens(ctx0, keep, replay_keep);
+            cb(KQ_mask_swa_win_tail, "KQ_mask_swa_win_tail", -1);
+        }
         if (c0 > 0) {
             // f32 (prefix width need not be even) and repeated: the f16 add does not broadcast on cpu
             ggml_tensor * floor = ggml_concat(ctx0,
@@ -3013,8 +3067,9 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
         static bool logged_replay = false;
         if (!logged_replay) {
             logged_replay = true;
-            LLAMA_LOG_INFO("%s: bounded decoder replay: layers %d..%d run on the last %d of %d tokens (keep_off %d)\n",
-                    __func__, replay_boundary + 1, n_layer_end - 1, replay_keep, n_tokens, keep_off);
+            LLAMA_LOG_INFO("%s: bounded decoder replay: layers %d..%d run on the last %d of %d tokens (keep_off %d)%s\n",
+                    __func__, replay_boundary + 1, n_layer_end - 1, replay_keep, n_tokens, keep_off,
+                    replay_tail ? ", and the layer before them too, apart from the cache rows it writes" : "");
         }
     }
 
@@ -3022,22 +3077,30 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
         auto & layer = model.layers[il];
 
         if (replay && il == replay_boundary + 1) {
-            GGML_ASSERT((int64_t) inpL->ne[2] == (int64_t) n_tokens);
-            GGML_ASSERT((int64_t) hc_pre_mix->ne[1] == (int64_t) n_tokens);
+            // with replay_tail the boundary layer has given all but the positions for these tokens already
+            const int64_t n_rows = replay_tail ? replay_keep : n_tokens;
+            GGML_ASSERT((int64_t) inpL->ne[2] == n_rows);
+            GGML_ASSERT((int64_t) hc_pre_mix->ne[1] == n_rows);
             GGML_ASSERT((int64_t) inp_pos->ne[0] % (int64_t) n_tokens == 0);
 
-            inpL = ggml_view_3d(ctx0, inpL, n_embd, hc, replay_keep, inpL->nb[1], inpL->nb[2],
-                    (size_t) keep_off*inpL->nb[2]);
-            hc_pre_mix = ggml_view_2d(ctx0, hc_pre_mix, hc_pre_mix->ne[0], replay_keep, hc_pre_mix->nb[1],
-                    (size_t) keep_off*hc_pre_mix->nb[1]);
+            if (!replay_tail) {
+                inpL = ggml_view_3d(ctx0, inpL, n_embd, hc, replay_keep, inpL->nb[1], inpL->nb[2],
+                        (size_t) keep_off*inpL->nb[2]);
+                hc_pre_mix = ggml_view_2d(ctx0, hc_pre_mix, hc_pre_mix->ne[0], replay_keep, hc_pre_mix->nb[1],
+                        (size_t) keep_off*hc_pre_mix->nb[1]);
+            }
             const int64_t n_pos_per_tok = (int64_t) inp_pos->ne[0] / (int64_t) n_tokens;
             inp_pos = ggml_view_1d(ctx0, inp_pos, (int64_t) replay_keep*n_pos_per_tok,
                     (size_t) keep_off*n_pos_per_tok*inp_pos->nb[0]);
-            if (topk_carry != nullptr) {
+            // the boundary layer makes these two when there are more rows than it selects; if not, they are still
+            // those of a layer before it, for every token
+            if (topk_carry != nullptr && topk_carry->ne[1] != replay_keep) {
+                GGML_ASSERT(topk_carry->ne[1] == n_tokens);
                 topk_carry = ggml_view_2d(ctx0, topk_carry, topk_carry->ne[0], replay_keep, topk_carry->nb[1],
                         (size_t) keep_off*topk_carry->nb[1]);
             }
-            if (cand_carry_v != nullptr) {
+            if (cand_carry_v != nullptr && cand_carry_v->ne[1] != replay_keep) {
+                GGML_ASSERT(cand_carry_v->ne[1] == n_tokens);
                 cand_carry_v = ggml_view_4d(ctx0, cand_carry_v, cand_carry_v->ne[0], replay_keep,
                         cand_carry_v->ne[2], cand_carry_v->ne[3],
                         cand_carry_v->nb[1], cand_carry_v->nb[2], cand_carry_v->nb[3],
@@ -3047,6 +3110,7 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
             cb(inpL, "hc_replay_boundary", il);
             n_tokens_seg = replay_keep;
         }
+        const bool tail = replay_tail && il == replay_boundary;
         const bool seg = replay && il > replay_boundary;
 
         if (layer.engram_embd != nullptr) {
@@ -3070,9 +3134,9 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
         ggml_tensor * hc_attn_pre = nullptr;
         inpL = ds4_attention_v41(gf, ctx0, *this, mask_views, inpL,
                 &append_csa_state, &append_csa_score,
-                inp_pos, KQ_mask, seg ? KQ_mask_swa_win_keep : KQ_mask_swa_win,
-                seg ? KQ_mask_hca_keep : nullptr, seg ? n_visible_hca_keep : nullptr,
-                il, &comp_kv, &comp_mask, &topk_carry, hc_pre_mix, &hc_attn_pre, cand_carry);
+                inp_pos, KQ_mask, seg ? KQ_mask_swa_win_keep : tail ? KQ_mask_swa_win_tail : KQ_mask_swa_win,
+                seg || tail ? KQ_mask_hca_keep : nullptr, seg || tail ? n_visible_hca_keep : nullptr,
+                il, &comp_kv, &comp_mask, &topk_carry, hc_pre_mix, &hc_attn_pre, cand_carry, tail ? replay_keep : 0);
 
         // ---- MoE FFN ----
         ggml_tensor * residual = inpL;
