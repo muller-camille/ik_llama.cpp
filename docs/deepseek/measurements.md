@@ -331,7 +331,34 @@ After a short prompt `rhel8-b5464` generates 23.43 tokens/s (23.36, 23.51), 23.1
 - **The generation gains 7%**, and the masks were the cause: a token spends 0.4 ms outside the graphs, as after a short prompt, instead of 3.2. The graph itself is 0.6 ms shorter, half of it the start of the threads, 0.03 ms after the call instead of 0.33 (likely because the wait between two graphs is now too short for them to go to sleep).
 - **The reading gains 12%** with layer 20 on the last 256 tokens, 0.64 s per batch of 2048: the text is read in 812 s instead of 912. The figure computed beforehand was 391 tokens/s.
 - **The texts are as expected**: the one of `rhel8-b5459` with `LLAMA_REPLAY_BOUNDARY=0`, another one without it. Whether the answers are as good has not been compared.
-- The profile of the batches is missing for `rhel8-b5464`: with this change the graphs of the first batches and those after them have the same number of nodes, 3294, which is what the profile tells graphs apart by, so it timed the first 7 and left out 149.
+- The profile of the batches is missing for `rhel8-b5464`: with this change the graphs of the first batches and those after them have the same number of nodes, 3294, which is what the profile tells graphs apart by, so it timed the first 7 and left out 149. The pass with `LLAMA_REPLAY_LAST=0` [below](#rhel8-b5472-layers-21-to-39-in-the-last-large-batch-only) has them: it computes the same.
+
+## `rhel8-b5472`: layers 21 to 39 in the last large batch only
+
+The same run again, 29 Dec, with a pass where `LLAMA_REPLAY_LAST=0` has these layers run in every batch, as `rhel8-b5464` does.
+
+| After 318,961 tokens | `rhel8-b5472`, `LLAMA_REPLAY_LAST=0` | `rhel8-b5472` |
+|---|---|---|
+| Long text read, tokens/s | 390.0 | 459.6 |
+| Time to read it | 818 s | 694 s |
+| Generated, tokens/s (lowest, highest try) | 20.51 (20.35, 20.67) | 20.45 (20.37, 20.54) |
+| Fingerprint of the first text | `b8b8a0b5f157` | `b8b8a0b5f157` |
+
+After a short prompt it generates 23.15 tokens/s (23.02, 23.29), the text of the releases before (`3e4ab3b2b851`). With `rhel8-b5459` the long text was read at 348.7 tokens/s, in 915 s: the two changes together give 32%.
+
+What a batch is made of, on average over the text:
+
+| Part of a batch graph | `LLAMA_REPLAY_LAST=0`, 148 batches | Without layers 21 to 39, 154 batches |
+|---|---|---|
+| The experts | 1797 ms | 1516 ms |
+| The indexer | 996 ms | 753 ms |
+| The attention | 770 ms | 673 ms |
+| Everything else | 1677 ms | 1450 ms |
+| The whole graph | 5242 ms | 4391 ms |
+
+- **The reading gains 18%**, with the same text. The figure computed beforehand was 461 tokens/s.
+- **Going back to a checkpoint gives the same texts.** `ESSAI=lots ./reprises.sh` on this release: the seven texts are the same with these layers in every batch and in the last large one only, after 5 returns to a checkpoint, none refused, and 3 conversations read back from a file; 5 batches were read without the layers. The checkpoints and the files have the same size (85.140 and 594.257 MiB at most).
+- Not tried on the server: a prompt interrupted while it is read, then gone on with (`test-replay-cuts` covers it on random requests), and the reading with the drafter.
 
 ## Where the time goes
 
