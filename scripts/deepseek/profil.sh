@@ -9,6 +9,7 @@
 #
 # Le script mesure la version dans laquelle il se trouve. Un dossier ik_llama en premier argument en
 # choisit une autre : ./profil.sh <dossier ik_llama> [fichier drafter]
+# Le modèle est celui que deepseek.sh charge (M, sinon P, de ~/.deepseek.conf), sur /mnt/ds0.
 # Autre modèle : MODEL=/mnt/ds0/...-R8Q6-00001-of-00009.gguf ./profil.sh ...
 #
 # Ce qui est mesuré, sans puis avec le drafter :
@@ -116,7 +117,8 @@ fi
 COEURS=$(lscpu -p=core,socket 2>/dev/null | grep -v '^#' | sort -u | wc -l)
 [ "$COEURS" -gt 0 ] 2>/dev/null || COEURS=$(nproc)
 LOGIQUES=$(nproc)
-MODEL=${MODEL:-/mnt/ds0/DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-R8-00001-of-00009.gguf}
+# le modèle que deepseek.sh charge : M, sinon P (~/.deepseek.conf), sinon celui de 1017
+MODEL=${MODEL:-/mnt/ds0/${M:-${P:-DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-R8}}-00001-of-00009.gguf}
 # la copie des poids pour l'autre socket : /mnt/ds1 si le modèle y est (deux copies), sinon aucune
 if [ -z "${MIRROR+x}" ]; then
     MIRROR=/mnt/ds1
@@ -198,7 +200,7 @@ if pgrep -x llama-server > /dev/null; then
 fi
 [ -x "$IK_DIR/llama-server" ] || { echo "llama-server introuvable dans $IK_DIR"; exit 1; }
 [ -z "$DRAFT" ] || [ -f "$DRAFT" ] || { echo "Drafter introuvable : $DRAFT (DRAFT= pour s'en passer)"; exit 1; }
-[ -f "$MODEL" ] || { echo "Modèle introuvable : $MODEL (variable MODEL)"; exit 1; }
+[ -f "$MODEL" ] || { echo "Modèle introuvable : $MODEL (variables MODEL, ou M et P comme pour deepseek.sh). Sur /mnt/ds0 :"; ls /mnt/ds0/*-00001-of-00009.gguf 2>/dev/null || echo "  aucun modèle : lancez deepseek.sh une fois pour le charger"; exit 1; }
 for n in $THREADS; do
     [[ $n =~ ^[1-9][0-9]*(/[1-9][0-9]*)?$ ]] || { echo "THREADS=$THREADS : des nombres de threads séparés par des espaces, 32 ou 32/64."; exit 1; }
 done
