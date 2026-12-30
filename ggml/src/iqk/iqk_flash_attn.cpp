@@ -23,6 +23,20 @@
 #include <cmath>
 #include <unordered_set>
 
+bool iqk_fa_skip_masked() {
+    static const bool on = [] { const char * e = getenv("GGML_FA_SKIP_MASKED"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
+static std::atomic<int64_t> fa_rows_all{0}, fa_rows_done{0};
+void iqk_fa_count_rows(int64_t all, int64_t done) {
+    fa_rows_all.fetch_add(all, std::memory_order_relaxed);
+    fa_rows_done.fetch_add(done, std::memory_order_relaxed);
+}
+extern "C" IQK_API long long iqk_fa_batch_rows(int done) {
+    return (done ? fa_rows_done : fa_rows_all).load(std::memory_order_relaxed);
+}
+
 namespace {
 inline uint32_t simple_gcd(uint32_t a, uint32_t b) {
     while (a != b) {
@@ -113,10 +127,6 @@ constexpr double k_fa_products_per_us    = 60000;
 #define FA_PREFETCH(p) ((void)(p))
 #endif
 
-inline bool fa_skip_masked_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_FA_SKIP_MASKED"); return !(e && e[0] == '0'); }();
-    return on;
-}
 // GGML_FA_ROW_GROUPS=<n> sets R where n can be used; 1 is the split without groups of rows. With -1 every node
 // draws its R among those that can be used, to compare them: the profile tells how long the nodes took with each.
 inline int fa_env_row_groups() {
@@ -229,6 +239,9 @@ struct fa_stat {
 enum { k_fa_in_place, k_fa_in_place_not_ahead, k_fa_listed, k_fa_listed_not_ahead, k_fa_n_ways };
 static fa_stat fa_stats[k_fa_n_ways][k_fa_seen_max_groups + 1];
 static std::atomic<uint64_t> fa_n_neither, fa_n_two_parts, fa_n_two_parts_tiles;
+// The same with 8 query rows or more
+enum { k_fa_batch_tiles, k_fa_batch_other, k_fa_batch_n_ways };
+static fa_stat fa_batch_stats[k_fa_batch_n_ways];
 inline uint64_t fa_now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -563,6 +576,22 @@ extern "C" IQK_API void iqk_fa_report(void) {
                 1e-6*listed, 100.0*(listed - converted)/listed, (unsigned long long)fa_n_two_parts_tiles.load());
     }
     iqk_amx_phases_report();
+    if (fa_batch_stats[0].n.load() + fa_batch_stats[1].n.load() > 0) {
+        fprintf(stderr, "ggml_profile:\nggml_profile: attention with 8 query rows or more: nodes by the way they were computed,\n");
+        fprintf(stderr, "ggml_profile: ms = time of thread 0 in a node, without its wait for the others at the end\n");
+        fprintf(stderr, "ggml_profile:      nodes       ms   ms in all  way\n");
+        static const char * batch_names[k_fa_batch_n_ways] = { "the rows of a list per token, through AMX", "the kernels without AMX" };
+        for (int way = 0; way < k_fa_batch_n_ways; ++way) {
+            const auto & st = fa_batch_stats[way];
+            if (st.n.load() == 0) continue;
+            fprintf(stderr, "ggml_profile: %10llu %8.2f  %10.1f  %s", (unsigned long long)st.n.load(), 1e-6*st.ns.load()/st.n.load(),
+                    1e-6*st.ns.load(), batch_names[way]);
+            if (way == k_fa_batch_other && fa_rows_all.load() > 0) {
+                fprintf(stderr, ", which went through %.0f%% of the rows given to them", 100.0*fa_rows_done.load()/fa_rows_all.load());
+            }
+            fprintf(stderr, "\n");
+        }
+    }
     static const char * names[k_fa_n_ways] = {
         "rows in view read in place", "rows in view read in place, nothing asked for in advance",
         "rows of the index lists gathered", "rows of the index lists gathered, nothing asked for in advance" };
@@ -868,13 +897,19 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
     // finds the same rows and the same grid, so they all take this way or none does. It is also the only way that
     // reads K in two parts that were not put together: when it cannot, the caller is told so.
     const bool grid = neq3 == 1 && nek3 == 1 && nev3 == 1 && nek2 == 1 && nev2 == 1 && neq1 < k_fa_seen_max_q &&
-        fa_skip_masked_enabled() && are_kv_types_supported(ggml_type(int_type_k_in), ggml_type(int_type_v));
+        iqk_fa_skip_masked() && are_kv_types_supported(ggml_type(int_type_k_in), ggml_type(int_type_v));
     // A batch of tokens, one K/V head in f16, K and V the same rows, a list of rows per token: through the tiles of AMX
     // when asked for (GGML_AMX_ATTN=1), also with the rows in two parts. Every thread gets the same answer here.
     const bool tiles = indexer && indexer->type == GGML_TYPE_I32 && indexer->ne[0] < nek1 && neq3 == 1 && nek3 == 1 && nev3 == 1 &&
         nek2 == 1 && neq1 >= k_fa_seen_max_q && iqk_amx_attn() &&
         iqk_amx_attn_fits(int_type_k_in, int_type_v, k == v && stride_k == stride_v, Dk, Dv, softcap);
     if (two_parts && !grid && !tiles) return false;
+    struct batch_timer {
+        fa_stat * stat;
+        uint64_t  t0;
+        batch_timer(fa_stat * stat) : stat(stat), t0(stat ? fa_now_ns() : 0) {}
+        ~batch_timer() { if (stat) stat->add(fa_now_ns() - t0); }
+    } timer(ith == 0 && neq1 >= k_fa_seen_max_q ? &fa_batch_stats[tiles ? k_fa_batch_tiles : k_fa_batch_other] : nullptr);
     if (grid) {
         fa_grid_args a = { int_type_k_in, int_type_v, Dk, Dv, neq1, neq2, 0, nbq2, stride_q, ne1, nb1,
             (const char *)q, (const float *)sinks, scale, softcap, qkv, (char *)work_buffer_in,
@@ -1470,6 +1505,7 @@ bool iqk_flash_attn_noalibi([[maybe_unused]] int type_q, [[maybe_unused]] int ty
 }
 
 extern "C" IQK_API void iqk_fa_report(void) {}
+extern "C" IQK_API long long iqk_fa_batch_rows(int) { return 0; }
 
 #endif
 

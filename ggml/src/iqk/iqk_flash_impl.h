@@ -31,5 +31,11 @@ bool iqk_flash_attn_impl(int type_k,             // type of k
                          float       * M,
                          float       * S);
 
+// false with GGML_FA_SKIP_MASKED=0: the cache rows that no query row sees are gone through like the others
+bool iqk_fa_skip_masked();
+// For the profile, from the kernels called with 8 query rows or more: query rows times cache rows, all of them and those
+// that were gone through
+void iqk_fa_count_rows(int64_t all, int64_t done);
+
 void * iqk_repack_k(int type_k, int nek0, int nek1, int nek2, int nek3, long nbk1, long nbk2, long nbk3,
         const void * k, void * work, int ith, int nth, int& repacked_type, uint64_t& row_size);

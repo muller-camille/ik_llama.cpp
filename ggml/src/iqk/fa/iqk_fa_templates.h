@@ -24,6 +24,7 @@
 #include "iqk/iqk_gemm_kquants.h"
 #include "iqk/iqk_gemm_legacy_quants.h"
 #include "iqk/iqk_utils.h"
+#include "iqk/iqk_flash_impl.h"
 
 #define GGML_COMMON_IMPL_C
 #include "ggml-common.h"
@@ -32,24 +33,51 @@
 
 namespace {
 
-// Compute effective K boundary by scanning ALL query rows (union-of-masks).
-// The original early-termination scanned only the last row, which is correct
-// for single-slot (all rows have the same mask) but wrong for multi-slot
-// parallel (--parallel N>1) where different slots have different sequence
-// lengths and therefore different mask patterns.
-// Returns the number of K elements to process (multiple of k_step).
-inline int mask_effective_nk1(const char * mask, int n_rows, int stride_m, int nk1, int k_step) {
-    return nk1;
-    int ik_max = 0;
-    for (int j = 0; j < n_rows; ++j) {
-        auto Mc = (const uint16_t *)(mask + j * stride_m);
-        int ik = nk1 - k_step;
-        for (; ik >= 0 && Mc[ik] != 0; ik -= k_step);
-        ik += k_step;
-        if (ik > ik_max) ik_max = ik;
+// The blocks of k_step cache rows that at least one row of a group of query rows sees. A block that none of them sees
+// adds nothing to their sums: the kernels leave it out, with the same result bit for bit, as the blocks they do go
+// through stay the same and come in the same order. In a batch of tokens with a sliding window that is most of the
+// blocks: with DeepSeek-V4.1 and 2048 tokens, a group of 64 sees 191 of 2560 rows. Only -inf counts as masked here.
+template <int k_step>
+struct SeenBlocks {
+    SeenBlocks(int nq1, int nk1) : n_blocks(nk1/k_step), nq1(nq1), seen(storage(n_blocks)) {}
+    ~SeenBlocks() { if (nq1 >= 8) iqk_fa_count_rows(int64_t(nq1)*n_blocks*k_step, n_rows_done); }
+
+    // for the next group of nq query rows. The mask is read one query row after the other, the way it is in memory.
+    inline void find(const char * mask, int nq, int stride_m) {
+        int n_seen = n_blocks;
+        if (iqk_fa_skip_masked() && n_blocks > 1) {
+            std::memset(seen, 0, n_blocks);
+            n_seen = 0;
+            for (int j = 0; j < nq && n_seen < n_blocks; ++j) {
+                auto m = (const uint16_t *)(mask + size_t(j)*stride_m);
+                for (int k1 = 0; k1 < n_blocks; ++k1) {
+                    if (seen[k1]) continue;
+                    uint16_t any = 0;
+                    for (int l = 0; l < k_step; ++l) any |= m[k1*k_step + l] ^ 0xfc00;
+                    if (any) { seen[k1] = 1; ++n_seen; }
+                }
+            }
+            // the results are set to zero by the first block that is gone through: one at least
+            if (n_seen == 0) { seen[0] = 1; n_seen = 1; }
+        } else {
+            std::memset(seen, 1, n_blocks);
+        }
+        n_rows_done += int64_t(nq)*n_seen*k_step;
     }
-    return ik_max;
-}
+    inline bool operator[](int k1) const { return seen[k1]; }
+
+    const int n_blocks;
+
+private:
+    static uint8_t * storage(int n) {
+        thread_local std::vector<uint8_t> buf;
+        if (buf.size() < size_t(n)) buf.resize(n);
+        return buf.data();
+    }
+    const int nq1;
+    uint8_t * const seen;
+    int64_t n_rows_done = 0;    // query rows times cache rows
+};
 
 struct BaseHelper {
     BaseHelper(const char * data, int stride) : data(data), block(data), stride(stride) {}
@@ -1373,6 +1401,7 @@ void compute_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, in
 #ifdef __aarch64__
     float16_t q_f16[Dk*q_step];
 #endif
+    SeenBlocks<k_step> seen(nq1, nk1);
 
     for (int i1 = 0; i1 < nq1/q_step; ++i1) {
         fms.init_qstep();
@@ -1382,14 +1411,16 @@ void compute_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, in
         KQHelper::convert(q_step, stride_q, q, q_f16);
 #endif
         auto mr = mask;
-        int nk1_eff = mask_effective_nk1(mr, q_step, stride_m, nk1, k_step);
-        for (int k1 = 0; k1 < nk1_eff/k_step; ++k1) {
+        seen.find(mr, q_step, stride_m);
+        for (int k1 = 0; k1 < seen.n_blocks; ++k1) {
+            if (seen[k1]) {
 #ifdef __aarch64__
-            KQHelper::multiply_mask_kq(kh, Dk, stride_m, q_f16, mr, fms);
+                KQHelper::multiply_mask_kq(kh, Dk, stride_m, q_f16, mr, fms);
 #else
-            KQHelper::multiply_mask_kq(kh, stride_q, stride_m, q, mr, fms);
+                KQHelper::multiply_mask_kq(kh, stride_q, stride_m, q, mr, fms);
 #endif
-            fqkv.accumulate_qkv(vh, fms);
+                fqkv.accumulate_qkv(vh, fms);
+            }
             kh.next_block(k_step);
             vh.next_block(k_step);
             mr += k_step*sizeof(ggml_half);
@@ -1411,13 +1442,16 @@ void compute_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, in
         KQHelper::convert(n_left, stride_q, q, q_f16);
 #endif
         auto mr = mask;
-        for (int k1 = 0; k1 < nk1/k_step; ++k1) {
+        seen.find(mr, n_left, stride_m);
+        for (int k1 = 0; k1 < seen.n_blocks; ++k1) {
+            if (seen[k1]) {
 #ifdef __aarch64__
-            KQHelper::multiply_mask_kq(n_left, kh, Dk, stride_m, q_f16, mr, fms);
+                KQHelper::multiply_mask_kq(n_left, kh, Dk, stride_m, q_f16, mr, fms);
 #else
-            KQHelper::multiply_mask_kq(n_left, kh, stride_q, stride_m, q, mr, fms);
+                KQHelper::multiply_mask_kq(n_left, kh, stride_q, stride_m, q, mr, fms);
 #endif
-            fqkv.accumulate_qkv(n_left, vh, fms);
+                fqkv.accumulate_qkv(n_left, vh, fms);
+            }
             kh.next_block(k_step);
             vh.next_block(k_step);
             mr += k_step*sizeof(ggml_half);
@@ -1433,6 +1467,7 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
         const float * q, const char * mask, float * qkv,
         const float * sinkf, int sink_stride, float * M, float * S, char * qptr) {
     auto q8 = (typename KHelper::block_q8 *)qptr;
+    SeenBlocks<k_step> seen(nq1, nk1);
     // This optimization fails under certain conditions (see https://github.com/ikawrakow/ik_llama.cpp/issues/1205)
     // => disabling until I figure out what goes wrong
     if constexpr (q_step >= 4 && std::is_same_v<KHelper, HelperQ80>) {
@@ -1445,11 +1480,13 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
             auto q8r = (typename HelperQ80R8<Dk>::block_q8 *)qptr;
             HelperQ80::convert<Dk>(q_step, stride_q, q, q8r);
             auto mr = mask;
-            int nk1_eff = mask_effective_nk1(mr, q_step, stride_m, nk1, k_step);
-            for (int k1 = 0; k1 < nk1_eff/k_step; ++k1) {
-                HelperQ80R8<Dk>::repack(k_step, kh.block, kh.stride, q8r8);
-                KQHelper::mul_mask_kq(khr8, stride_m, q8r, mr, fms);
-                fqkv.accumulate_qkv(vh, fms);
+            seen.find(mr, q_step, stride_m);
+            for (int k1 = 0; k1 < seen.n_blocks; ++k1) {
+                if (seen[k1]) {
+                    HelperQ80R8<Dk>::repack(k_step, kh.block, kh.stride, q8r8);
+                    KQHelper::mul_mask_kq(khr8, stride_m, q8r, mr, fms);
+                    fqkv.accumulate_qkv(vh, fms);
+                }
                 kh.next_block(k_step);
                 vh.next_block(k_step);
                 mr += k_step*sizeof(ggml_half);
@@ -1473,19 +1510,21 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
         perf.accum_nolock(0, t1);
 #endif
         auto mr = mask;
-        int nk1_eff = mask_effective_nk1(mr, q_step, stride_m, nk1, k_step);
-        for (int k1 = 0; k1 < nk1_eff/k_step; ++k1) {
+        seen.find(mr, q_step, stride_m);
+        for (int k1 = 0; k1 < seen.n_blocks; ++k1) {
+            if (seen[k1]) {
 #if FA_TIMING
-            t1 = Perf::cur_time();
-            KQHelper::mul_mask_kq(kh, stride_m, q8, mr, fms);
-            perf.accum_nolock(1, t1);
-            t1 = Perf::cur_time();
-            fqkv.accumulate_qkv(vh, fms);
-            perf.accum_nolock(2, t1);
+                t1 = Perf::cur_time();
+                KQHelper::mul_mask_kq(kh, stride_m, q8, mr, fms);
+                perf.accum_nolock(1, t1);
+                t1 = Perf::cur_time();
+                fqkv.accumulate_qkv(vh, fms);
+                perf.accum_nolock(2, t1);
 #else
-            KQHelper::mul_mask_kq(kh, stride_m, q8, mr, fms);
-            fqkv.accumulate_qkv(vh, fms);
+                KQHelper::mul_mask_kq(kh, stride_m, q8, mr, fms);
+                fqkv.accumulate_qkv(vh, fms);
 #endif
+            }
             kh.next_block(k_step);
             vh.next_block(k_step);
             mr += k_step*sizeof(ggml_half);
@@ -1511,9 +1550,12 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
         vh.reset_block();
         HelperQ80::convert<Dk>(n_left, stride_q, q, q8);
         auto mr = mask;
-        for (int k1 = 0; k1 < nk1/k_step; ++k1) {
-            KQHelper::mul_mask_kq(n_left, kh, stride_m, q8, mr, fms);
-            fqkv.accumulate_qkv(n_left, vh, fms);
+        seen.find(mr, n_left, stride_m);
+        for (int k1 = 0; k1 < seen.n_blocks; ++k1) {
+            if (seen[k1]) {
+                KQHelper::mul_mask_kq(n_left, kh, stride_m, q8, mr, fms);
+                fqkv.accumulate_qkv(n_left, vh, fms);
+            }
             kh.next_block(k_step);
             vh.next_block(k_step);
             mr += k_step*sizeof(ggml_half);
@@ -1980,6 +2022,7 @@ struct FlashAttnBF16 {
     void compute(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, int stride_m, int stride_qkv,
             const float * q, const char * mask, float * qkv, [[maybe_unused]] float * M, [[maybe_unused]] float * S) {
         ggml_bf16_t q_bf16[q_step*Dk];
+        SeenBlocks<k_step> seen(nq1, nk1);
 #if FA_TIMING
         Perf perf(false);
 #endif
@@ -1995,19 +2038,21 @@ struct FlashAttnBF16 {
             perf.accum_nolock(0, t1);
 #endif
             auto mr = mask;
-            int nk1_eff = mask_effective_nk1(mr, q_step, stride_m, nk1, k_step);
-            for (int k1 = 0; k1 < nk1_eff/k_step; ++k1) {
+            seen.find(mr, q_step, stride_m);
+            for (int k1 = 0; k1 < seen.n_blocks; ++k1) {
+                if (seen[k1]) {
 #if FA_TIMING
-                //t1 = Perf::cur_time();
-                FlashQKbf16<Dk, q_step, k_step>::multiply_mask_kq(kh, stride_m, q_bf16, mr, fms, perf);
-                //perf.accum_nolock(1, t1);
-                t1 = Perf::cur_time();
-                fqkv.accumulate_qkv(vh, fms);
-                perf.accum_nolock(3, t1);
+                    //t1 = Perf::cur_time();
+                    FlashQKbf16<Dk, q_step, k_step>::multiply_mask_kq(kh, stride_m, q_bf16, mr, fms, perf);
+                    //perf.accum_nolock(1, t1);
+                    t1 = Perf::cur_time();
+                    fqkv.accumulate_qkv(vh, fms);
+                    perf.accum_nolock(3, t1);
 #else
-                FlashQKbf16<Dk, q_step, k_step>::multiply_mask_kq(kh, stride_m, q_bf16, mr, fms);
-                fqkv.accumulate_qkv(vh, fms);
+                    FlashQKbf16<Dk, q_step, k_step>::multiply_mask_kq(kh, stride_m, q_bf16, mr, fms);
+                    fqkv.accumulate_qkv(vh, fms);
 #endif
+                }
                 kh.next_block(k_step);
                 vh.next_block(k_step);
                 mr += k_step*sizeof(ggml_half);
@@ -2033,9 +2078,12 @@ struct FlashAttnBF16 {
             vh.reset_block();
             FlashQKbf16<Dk, q_step, k_step>::convert(n_left, stride_q, q, q_bf16);
             auto mr = mask;
-            for (int k1 = 0; k1 < nk1/k_step; ++k1) {
-                FlashQKbf16<Dk, q_step, k_step>::multiply_mask_kq(n_left, kh, stride_m, q_bf16, mr, fms);
-                fqkv.accumulate_qkv(n_left, vh, fms);
+            seen.find(mr, n_left, stride_m);
+            for (int k1 = 0; k1 < seen.n_blocks; ++k1) {
+                if (seen[k1]) {
+                    FlashQKbf16<Dk, q_step, k_step>::multiply_mask_kq(n_left, kh, stride_m, q_bf16, mr, fms);
+                    fqkv.accumulate_qkv(n_left, vh, fms);
+                }
                 kh.next_block(k_step);
                 vh.next_block(k_step);
                 mr += k_step*sizeof(ggml_half);

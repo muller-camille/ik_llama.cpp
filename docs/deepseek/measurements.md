@@ -483,7 +483,7 @@ A batch of 2048 tokens:
 | Fingerprints, short and long | `37f9babf3536`, `51a083bb7e78` | the same |
 
 - **The 5.2 ms per step are gone**, and with them 7 to 8% of generation speed is gained. After the long text a step is 6.6 ms shorter: the graphs take 1.4 ms less as well.
-- **Two thirds of the attention of a batch are in two layers.** By the new table a token takes 177 µs of a thread in a layer that goes through AMX. For the 18 layers of a batch that read their rows from a list this makes 204 ms, while the threads work for about 647 ms in the attention. Layers 0 and 1 have no compressed rows (`compress_ratios` of the model), so they get no list and take the other way, which goes through all the 2,560 rows of the window of the batch for each token, masked or not, where a token sees 128. By difference that is about 440 ms, 13% of a batch of 3,396 ms.
+- **Two thirds of the attention of a batch are in two layers.** By the new table a token takes 177 µs of a thread in a layer that goes through AMX. For the 18 layers of a batch that read their rows from a list this makes 204 ms, while the threads work for about 647 ms in the attention. Layers 0 and 1 have no compressed rows (`compress_ratios` of the model), so they get no list and take the other way, which goes through all the 2,560 rows of the window of the batch for each token, masked or not, where a token sees 128. By difference that is about 440 ms, 13% of a batch of 3,396 ms. The releases after this one leave out the rows that no token of a group sees.
 - In the 18 layers, the sums take 30% of the time, the scores 21%, the rows as tiles 20%, reading and converting the rows 10%.
 - In the experts, 67% of the time is the products, 17% the tokens as tiles, 12% the weights as tiles.
 

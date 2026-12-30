@@ -130,6 +130,7 @@ One line per change. The figures are tokens per second with `rhel8-b5379` after 
 | Prompt | The indexer of DeepSeek-V4 through Intel AMX (`rhel8-b5474`) | on a text of 318,961 tokens, 457 read, 506 with it | `GGML_INDEXER_AMX=0` |
 | Prompt | The experts of DeepSeek-V4.1 through Intel AMX (`rhel8-b5477`) | on a text of 318,961 tokens, 503 read, 548 with it | `GGML_AMX_EXPERTS=0` |
 | Prompt | The hyper-connections and the gate of the experts of DeepSeek-V4.1 by tokens, the experts' tokens prepared once (`rhel8-b5481`) | on a text of 318,961 tokens, 548 read, 589 with it | `GGML_HC_BATCH=0` for the first |
+| Prompt | The attention of a batch leaves out the blocks of rows that none of its tokens sees: layers 0 and 1 of DeepSeek-V4.1 (after `rhel8-b5482`) | not yet measured | `GGML_FA_SKIP_MASKED=0`, which also goes back for the tokens being written |
 | Server | The refused tokens of a draft taken out without going through the whole context (`rhel8-b5482`) | with the draft, 27.2 generated after a short prompt, 29.2 with it; after 318,961 tokens, 24.3 and 26.2 | |
 | Server | No walk over the whole conversation before every token, for masks no layer reads (`rhel8-b5464`) | after 318,961 tokens, 19.0 generated, 20.4 with it | |
 | Server | The conversations it sets aside are files on a RAM disk: still there after a restart or a crash, and after a change of the context size | read again from the first token | `--cache-ram-dir DIR`, `CACHE_DIR` |

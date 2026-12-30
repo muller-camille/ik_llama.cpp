@@ -163,6 +163,9 @@ set_tests_properties(test-flash-attn-threads-drawn-row-groups PROPERTIES ENVIRON
 # and with a cache in two parts put together before the attention, as it used to be
 llama_test(test-flash-attn-threads NAME test-flash-attn-threads-concatenated)
 set_tests_properties(test-flash-attn-threads-concatenated PROPERTIES ENVIRONMENT "GGML_LAZY_CONCAT=0")
+# the blocks of cache rows that no query row sees left out, against all of them: the same bits
+llama_build(test-flash-attn-blocks.cpp)
+llama_test(test-flash-attn-blocks)
 
 llama_build(test-indexer-par.cpp)
 llama_test(test-indexer-par)

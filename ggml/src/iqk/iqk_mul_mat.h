@@ -95,6 +95,9 @@ IQK_API size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nthre
 
 // adds to the report of GGML_PROFILE how the attention nodes with one K/V head were computed
 IQK_API void iqk_fa_report(void);
+// Of the attention kernels called with 8 query rows or more: query rows times cache rows, all of them or (done != 0) those
+// that were gone through. The others are in blocks of rows that no query row of the group at hand sees.
+IQK_API long long iqk_fa_batch_rows(int done);
 
 typedef void (*barrier_t) (void *);
 
