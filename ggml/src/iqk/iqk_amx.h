@@ -159,6 +159,31 @@ IQK_API void iqk_amx_tiles_end(void);
 // The shared expert, up and gate matrices in Q8_0_R8 by the same activations, goes the same way: from 32 tokens on its
 // kernel adds sum(v*y)*(d_w*d_y) up too (GGML_AMX_SHARED_EXPERT=0 leaves it to that kernel).
 
+// The experts of a batch with bf16 values instead of small integers, on request: GGML_AMX_EXPERTS_BF16=1. An MXFP4 weight is a
+// bf16 value as it is; an activation is rounded to one, which keeps 8 bits of it where Q8_2 has one scale for 32 of them. The
+// sums stay in the tiles from one block of 32 columns to the next, where the integers of a block have to be taken out and
+// multiplied by their scales. The results are not those of the other kernels: they are nearer to the exact ones (0.17% off with
+// random numbers instead of 0.56%), and the text generated after a prompt is another one.
+// 0 = off, else the blocks of 32 columns that are taken for all the rows at hand before the next ones
+IQK_API int  iqk_amx_experts16(void);
+// for the tests and llama-amx-bench: that number, -1 = as the environment says
+IQK_API void iqk_amx_experts16_enable(int depth);
+
+// bytes of 32 rows of n weights, and of up to 32 tokens of n values, as the functions below write them (multiples of 64)
+IQK_API long iqk_amx_experts16_size(int n);
+
+// 16 or 32 rows of MXFP4_R8 weights, n values each (the second 16 are zeros if there are only 16)
+IQK_API void iqk_amx_experts16_weights(int n, int n_rows, const void * A, long strideA, int prefetch, void * out);
+
+// n values to the nearest bf16
+IQK_API void iqk_amx_to_bf16(const float * x, void * y, long n);
+
+// 1 to 32 tokens, each a row of n bf16 values
+IQK_API void iqk_amx_experts16_tokens(int n, int n_tok, const char * const * rows, void * out);
+
+// The products of these tokens by n_units times 32 rows: out[u][token*32 + row]. depth: see iqk_amx_experts16
+IQK_API void iqk_amx_experts16_product(int n, int n_units, const void * const * weights, int n_tok, const void * tokens, int depth, float * const * out);
+
 // For the profile (GGML_PROFILE=1): where the time of the threads goes in the attention of a batch, in the experts, in the
 // shared expert and in the other matrix products.
 // iqk_amx_phases_add: the ticks of the processor's clock that n phases took from phase `first` on, for n_tok tokens

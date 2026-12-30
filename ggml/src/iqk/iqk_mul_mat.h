@@ -41,10 +41,13 @@ IQK_API bool iqk_mul_mat_share_run(void * slots, int steal, long Nx, long Ny, lo
 IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
-        float * C, long nb1, long nb2, const void * vrow_mapping, int ith, int nth);
+        float * C, long nb1, long nb2, const void * vrow_mapping, int ith, int nth,
+        const void * B16, long strideB16);   // the rows of B as bf16 values, where iqk_moe_wants_bf16(), or NULL
 
 // Whether the Ny tokens of an expert go through the tiles of AMX, in iqk_mul_mat_moe and iqk_moe_fused_up_gate
 IQK_API bool iqk_moe_through_amx(long Nx, long Ny, long ne00, int typeA, int typeB);
+// Whether they do it with bf16 values (GGML_AMX_EXPERTS_BF16) if they are given
+IQK_API bool iqk_moe_wants_bf16(long Nx, long ne00, int typeA, int typeB);
 
 // iqk_mul_mat_moe for the rows [first_row, first_row + n_rows) of an expert, in units of iqk_share_unit_rows(): the caller
 // hands out the rows. run_end_row: where the run of rows the thread reads ends, for the prefetch; goes_on: the call takes up
@@ -58,7 +61,7 @@ IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int ne11, int un
         int typeB, const void * B, long strideB,
         const char * up_b, const char * gate_b,
         float * C, long nb1, long nb2, const void * vrow_mapping, float limit,
-        float situ_beta, float situ_beta_linear, int ith, int nth);
+        float situ_beta, float situ_beta_linear, int ith, int nth, const void * B16, long strideB16);
 
 // The same sharing where the caller hands out the rows: the up and gate matrices of a feed-forward, computed
 // together. The slots are the ones above, one per thread.

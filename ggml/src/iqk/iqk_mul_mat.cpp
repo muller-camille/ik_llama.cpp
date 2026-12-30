@@ -1318,6 +1318,105 @@ void expert_amx(int typeA, int n, int Ny, int first_x, int nrc_x, int first_y, i
     if (prof) iqk_amx_phases_add(shared ? IQK_AMX_SHARED_PHASES : IQK_AMX_EXPERT_PHASES, ticks, 4, last_y - first_y);
 }
 
+// The same with bf16 values (iqk_amx.h, iqk_amx_experts16): tokens are 32 at a time, and so are rows. info gives the tokens as
+// rows of bf16 values. MXFP4_R8 weights only.
+void expert_amx16(int depth, int n, int Ny, int first_x, int nrc_x, const char * A, const char * Agate, size_t strideA,
+        const DataInfo & info, const float * up_b, const float * gate_b, ggml_unary_op op, float limit, float situ_beta, float situ_beta_linear) {
+    constexpr int    k_rows = 32, k_tok = 32, k_max_parts = 64;
+    constexpr size_t k_l2 = 3u << 19;       // 1.5 MB of the 2 MB, for the weights and the tokens at hand
+    if (nrc_x <= 0) return;
+    const int    pf      = iqk_prefetch_distance();
+    const int    n_mat   = Agate ? 2 : 1;
+    const size_t size    = iqk_amx_experts16_size(n);    // of 32 rows, or of 32 tokens
+    const int    n_parts = (nrc_x + k_rows - 1)/k_rows, n_lots = (Ny + k_tok - 1)/k_tok;
+    // As for expert_order: some lots of tokens stay in the L2 cache while all the rows go by, once for each group of lots, or
+    // some rows while all the tokens go by. In nanoseconds, by the figures there: a value of a token copied, a weight read.
+    const int    l_fit = std::max<int>(1, (int)(k_l2/size) - n_mat), p_fit = std::min(k_max_parts, std::max<int>(1, (int)(k_l2/size - 1)/n_mat));
+    const double t_tokens = 0.04*Ny, t_weights = 0.045*n_mat*nrc_x;
+    const bool   keep_tokens = t_tokens + t_weights*((n_lots + l_fit - 1)/l_fit) < t_tokens*((n_parts + p_fit - 1)/p_fit) + t_weights;
+    const int    lots_at_hand  = keep_tokens ? std::min(l_fit, n_lots) : 1;
+    const int    parts_at_hand = keep_tokens ? 1 : std::min(p_fit, n_parts);
+
+    constexpr size_t k_sums = k_rows*k_tok*sizeof(float);
+    auto& f = thread_local_work_buffer();
+    if (const size_t want = (parts_at_hand*n_mat + lots_at_hand)*size + parts_at_hand*n_mat*k_sums + 64; f.size() < want) f.resize(want);
+    char * w      = (char *)(((uintptr_t)f.data() + 63) & ~(uintptr_t)63);
+    char * tokens = w + parts_at_hand*n_mat*size;
+    float * sums  = (float *)(tokens + lots_at_hand*size);
+    alignas(64) float act[k_rows*k_tok];
+
+#if defined(__x86_64__)
+    const auto clock = [] { return (uint64_t)__rdtsc(); };
+#else
+    const auto clock = [] { return (uint64_t)0; };
+#endif
+    const bool prof = iqk_amx_phases_on();
+    uint64_t ticks[4] = {}, last = prof ? clock() : 0;
+    const auto lap = [&] (int phase) {
+        if (!prof) return;
+        const uint64_t t = clock();
+        ticks[phase] += t - last;
+        last = t;
+    };
+
+    const auto n_rows = [&] (int p) { return std::min(k_rows, nrc_x - k_rows*p); };
+    const auto weights = [&] (int p, int k) {
+        const size_t at = (first_x + k_rows*p)*strideA;
+        // the gate first, then the up matrix
+        if (Agate) iqk_amx_experts16_weights(n, n_rows(p), Agate + at, strideA, pf, w + 2*k*size);
+        iqk_amx_experts16_weights(n, n_rows(p), A + at, strideA, pf, w + (n_mat*k + n_mat - 1)*size);
+        lap(0);
+    };
+    const auto activations = [&] (int l, int k) {
+        const int nt = std::min(k_tok, Ny - k_tok*l);
+        const char * rows[k_tok];
+        for (int t = 0; t < nt; ++t) rows[t] = info.src1_row(k_tok*l + t);
+        iqk_amx_experts16_tokens(n, nt, rows, tokens + k*size);
+        lap(1);
+    };
+    // the parts [p0, p0 + np), which are the first ones at hand, by lot l
+    const auto products = [&] (int p0, int np, int l, int kl) {
+        const int nt = std::min(k_tok, Ny - k_tok*l);
+        const void * from[2*k_max_parts];
+        float      * to[2*k_max_parts];
+        for (int u = 0; u < np*n_mat; ++u) { from[u] = w + u*size; to[u] = sums + (size_t)u*k_rows*k_tok; }
+        iqk_amx_experts16_product(n, np*n_mat, from, nt, tokens + kl*size, depth, to);
+        lap(2);
+        for (int k = 0; k < np; ++k) {
+            const int p = p0 + k, nx = n_rows(p), ix = k_rows*p;
+            const float * up = to[n_mat*k + n_mat - 1];
+            for (int t = 0; t < nt; ++t) {
+                if (Agate) MulMat::finish_gate(op, nx, to[2*k] + k_rows*t, act + k_rows*t, gate_b ? gate_b + first_x + ix : nullptr, limit, situ_beta);
+                float * result = info.dst_row(k_tok*l + t) + ix;
+                memcpy(result, up + k_rows*t, nx*sizeof(float));
+                if (Agate) MulMat::finish_up(op, nx, result, act + k_rows*t, up_b ? up_b + first_x + ix : nullptr, limit, situ_beta_linear);
+            }
+        }
+        lap(3);
+    };
+
+    if (keep_tokens) {
+        for (int l0 = 0; l0 < n_lots; l0 += lots_at_hand) {
+            const int l1 = std::min(n_lots, l0 + lots_at_hand);
+            for (int l = l0; l < l1; ++l) activations(l, l - l0);
+            for (int p = 0; p < n_parts; ++p) {
+                weights(p, 0);
+                for (int l = l0; l < l1; ++l) products(p, 1, l, l - l0);
+            }
+        }
+    } else {
+        for (int p0 = 0; p0 < n_parts; p0 += parts_at_hand) {
+            const int np = std::min(parts_at_hand, n_parts - p0);
+            for (int k = 0; k < np; ++k) weights(p0 + k, k);
+            for (int l = 0; l < n_lots; ++l) {
+                activations(l, 0);
+                products(p0, np, l, 0);
+            }
+        }
+    }
+    if (prof) iqk_amx_phases_add(IQK_AMX_EXPERT_PHASES, ticks, 4, Ny);
+}
+
 // The threads on the shared expert as a grid: groups of tokens by groups of rows. The number of groups of tokens with the
 // least time for the thread that has most: products (0.0024 ns for a weight by a token), what surrounds them, and the weights
 // read, once by every group of tokens (0.1 ns a byte).
@@ -1340,16 +1439,25 @@ extern "C" IQK_API bool iqk_moe_through_amx(long Nx, long Ny, long ne00, int typ
     return expert_through_amx(Nx, Ny, ne00, typeA, typeB, &Nx);
 }
 
+extern "C" IQK_API bool iqk_moe_wants_bf16(long Nx, long ne00, int typeA, int typeB) {
+    return iqk_amx_experts16() > 0 && expert_through_amx(Nx, INT32_MAX, ne00, typeA, typeB, &Nx);
+}
+
 extern "C" IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
-        float * C, long nb1, long nb2, const void * vrow_mapping, int ith, int nth) {
+        float * C, long nb1, long nb2, const void * vrow_mapping, int ith, int nth, const void * B16, long strideB16) {
     const mmid_row_mapping * row_mapping = (const mmid_row_mapping *)vrow_mapping;
     assert(row_mapping != nullptr);
 
     if (expert_through_amx(Nx, Ny, ne00, typeA, typeB, row_mapping)) {
         int first, n;
         split_units(Nx/16, ith, nth, first, n);
+        if (B16 && iqk_amx_experts16()) {
+            DataInfo info{C + 16*first, (const char *)B16, nb1/sizeof(float), (size_t)strideB16, 0, ne11, row_mapping, nb2/sizeof(float)};
+            expert_amx16(iqk_amx_experts16(), ne00, Ny, 16*first, 16*n, (const char *)A, nullptr, strideA, info, nullptr, nullptr, GGML_UNARY_OP_SILU, 0, 0, 0);
+            return true;
+        }
         DataInfo info{C + 16*first, (const char *)B, nb1/sizeof(float), (size_t)strideB, 0, ne11, row_mapping, nb2/sizeof(float)};
         expert_amx(typeA, ne00, Ny, 16*first, 16*n, 0, Ny, (const char *)A, nullptr, strideA, info, nullptr, nullptr, GGML_UNARY_OP_SILU, 0, 0, 0);
         return true;
@@ -1431,7 +1539,7 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
         int typeB, const void * B, long strideB,
         const char * up_b_c, const char * gate_b_c,
         float * C, long nb1, long nb2, const void * vrow_mapping, float limit,
-        float situ_beta, float situ_beta_linear, int ith, int nth) {
+        float situ_beta, float situ_beta_linear, int ith, int nth, [[maybe_unused]] const void * B16, [[maybe_unused]] long strideB16) {
 
     const mmid_row_mapping * row_mapping = (const mmid_row_mapping *)vrow_mapping;
     //assert(row_mapping != nullptr);
@@ -1441,6 +1549,12 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
     if (expert_through_amx(Nx, Ny, ne00, typeA, typeB, row_mapping)) {
         int first, n;
         split_units(Nx/16, ith, nth, first, n);
+        if (B16 && iqk_amx_experts16()) {
+            DataInfo info{C + 16*first, (const char *)B16, nb1/sizeof(float), (size_t)strideB16, 0, ne11, row_mapping, nb2/sizeof(float)};
+            expert_amx16(iqk_amx_experts16(), ne00, Ny, 16*first, 16*n, (const char *)Aup, (const char *)Agate, strideA, info,
+                    (const float *)up_b_c, (const float *)gate_b_c, ggml_unary_op(unary_op), limit, situ_beta, situ_beta_linear);
+            return true;
+        }
         DataInfo info{C + 16*first, (const char *)B, nb1/sizeof(float), (size_t)strideB, 0, ne11, row_mapping, nb2/sizeof(float)};
         expert_amx(typeA, ne00, Ny, 16*first, 16*n, 0, Ny, (const char *)Aup, (const char *)Agate, strideA, info,
                 (const float *)up_b_c, (const float *)gate_b_c, ggml_unary_op(unary_op), limit, situ_beta, situ_beta_linear);
@@ -3390,7 +3504,7 @@ extern "C" IQK_API bool iqk_mul_mat_share_run(void *, int, long, long, long, int
 }
 
 extern "C" IQK_API bool iqk_mul_mat_moe(long, long, long, int, int, const void *, long, int, const void *, long, float *, long, long,
-        const void *, int, int) {
+        const void *, int, int, const void *, long) {
     GGML_ABORT("Unsupported CPU. You may need to manually set compilation flags\n");
     return false;
 }
@@ -3424,6 +3538,7 @@ extern "C" IQK_API int iqk_share_steal(void *, int, int, uint32_t *, uint32_t *)
 }
 
 extern "C" IQK_API bool iqk_moe_through_amx(long, long, long, int, int) { return false; }
+extern "C" IQK_API bool iqk_moe_wants_bf16(long, long, int, int) { return false; }
 
 extern "C" IQK_API bool iqk_mul_mat_moe_rows(long, long, long, int, long, long, int, int, const void *, long, int, const void *, long,
         float *, long, long, const void *) { return false; }
@@ -3437,7 +3552,7 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long /*Nx*/, long /*Ny*/, long /*n
         int /*typeA*/, const void * /*Aup*/, const void * /*Agate*/, long /*strideA*/,
         int /*typeB*/, const void * /*B*/, long /*strideB*/,
         float * /*C*/, long /*nb1*/, long /*nb2*/, const void * /*vrow_mapping*/, float,
-        float, float, int /*ith*/, int /*nth*/) {
+        float, float, int /*ith*/, int /*nth*/, const void * /*B16*/, long /*strideB16*/) {
     GGML_ABORT("Unsupported CPU. You may need to manually set compilation flags\n");
     return false;
 }

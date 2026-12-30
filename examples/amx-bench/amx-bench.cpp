@@ -171,14 +171,22 @@ static void compare(const std::string & what, const std::vector<ggml_cgraph *> &
     fflush(stdout);
 }
 
-static std::vector<way> expert_ways() {
+// routed: the experts that the tokens pick, which can also take bf16 values; not the shared expert
+static std::vector<way> expert_ways(bool routed) {
     std::vector<way> ways;
     const std::string usual = iqk_amx_expert_kernel(-1);
     for (int k = 0; iqk_amx_expert_kernel(k); ++k) {
         const std::string name = iqk_amx_expert_kernel(k);
-        ways.push_back({ name + (name == usual ? " (in use)" : ""), [k] { iqk_amx_enable(1); iqk_amx_expert_kernel(k); } });
+        ways.push_back({ name + (name == usual ? " (in use)" : ""), [k] { iqk_amx_enable(1); iqk_amx_experts16_enable(0); iqk_amx_expert_kernel(k); } });
     }
     ways.push_back({ "without AMX", [] { iqk_amx_enable(0); } });
+    if (routed) {
+        // other results, nearer to the exact ones
+        for (int depth : { 8, 16, 32 }) {
+            ways.push_back({ "bf16 values, " + std::to_string(32*depth) + " columns at a time" + (depth == 8 ? " (GGML_AMX_EXPERTS_BF16=1)" : ""),
+                [depth] { iqk_amx_enable(1); iqk_amx_experts16_enable(depth); }, false });
+        }
+    }
     return ways;
 }
 
@@ -224,7 +232,8 @@ static void experts(bool up_gate) {
     }
     ggml_tensor * node = up_gate ? ggml_moe_up_gate(ctx, w1, w2, x, ids, GGML_UNARY_OP_SILU) : ggml_mul_mat_id(ctx, w1, x, ids);
     ggml_cgraph * gf = graph_of(ctx, node, mem.take(ggml_nbytes(node)));
-    compare(up_gate ? "experts, up and gate" : "experts, down", { gf }, expert_ways(), node);
+    compare(up_gate ? "experts, up and gate" : "experts, down", { gf }, expert_ways(true), node);
+    iqk_amx_experts16_enable(-1);
     ggml_free(ctx);
 }
 
@@ -243,7 +252,7 @@ static void shared_expert() {
         node = ggml_fused_up_gate(ctx, up, gate, x, GGML_UNARY_OP_SILU);
         graphs.push_back(graph_of(ctx, node, result));
     }
-    compare("shared expert, up and gate", graphs, expert_ways(), node);
+    compare("shared expert, up and gate", graphs, expert_ways(false), node);
     ggml_free(ctx);
 }
 

@@ -73,6 +73,9 @@
 #                tuiles AMX : les mêmes résultats au bit près, donc le même texte ; l'écart se voit à la lecture
 #                (MOE_FUSED_UP_GATE et MUL_MAT_ID), avec n'importe quelle longueur de texte. Un nombre à la place de
 #                0 : à partir de combien de tokens par expert les tuiles servent (16 sans rien dire)
+#              - hors de la liste : GGML_AMX_EXPERTS_BF16=1 calcule les experts d'un lot en bf16, plus près du résultat exact et
+#                sans doute plus vite ; le texte n'est plus le même, l'empreinte non plus. À comparer avec
+#                VARS=GGML_AMX_EXPERTS_BF16=1 (MOE_FUSED_UP_GATE et MUL_MAT_ID, à la lecture)
 #              - GGML_EXPERT_PIECES=32 coupe les lignes de chaque expert d'un lot en 32 morceaux, un par thread comme
 #                jusqu'à rhel8-b5485, au lieu de morceaux plus grands ; GGML_AMX_MUL=0 partage les autres produits d'un
 #                lot par lignes seulement, comme jusqu'à rhel8-b5485, au lieu de lignes et de tokens (1 : sans les blocs

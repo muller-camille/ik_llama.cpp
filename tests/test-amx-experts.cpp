@@ -13,18 +13,8 @@
 #include <random>
 #include <vector>
 
-extern "C" {
-int  iqk_amx_experts(void);
-void iqk_amx_enable(int on);
-const char * iqk_amx_expert_kernel(int k);
-void iqk_amx_thread_nodes(int nth, int n_nodes);
-bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11, int typeA, const void * A, long strideA, int typeB, const void * B, long strideB,
-        float * C, long nb1, long nb2, const void * vrow_mapping, int ith, int nth);
-bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int ne11, int unary_op,
-        int typeA, const void * Aup, const void * Agate, long strideA, int typeB, const void * B, long strideB,
-        const char * up_b_c, const char * gate_b_c, float * C, long nb1, long nb2, const void * vrow_mapping, float limit,
-        float situ_beta, float situ_beta_linear, int ith, int nth);
-}
+#include "../ggml/src/iqk/iqk_amx.h"
+#include "../ggml/src/iqk/iqk_mul_mat.h"
 
 static std::mt19937 rng(1234);
 
@@ -176,9 +166,9 @@ static void test_expert(int n, int n_rows, int n_tok, int nth) {
             for (int ith = 0; ith < nth; ++ith) {
                 const bool ok = kind == 0
                     ? iqk_mul_mat_moe(n_rows, n_tok, n, ne11, GGML_TYPE_MXFP4_R8, up->data, row_w, type_y, y.data(), row_y,
-                            out.data(), nb1, nb2, rows.data(), ith, nth)
+                            out.data(), nb1, nb2, rows.data(), ith, nth, nullptr, 0)
                     : iqk_moe_fused_up_gate(n_rows, n_tok, n, ne11, GGML_UNARY_OP_SILU, GGML_TYPE_MXFP4_R8, up->data, gate->data, row_w,
-                            type_y, y.data(), row_y, nullptr, nullptr, out.data(), nb1, nb2, rows.data(), 0, 0, 0, ith, nth);
+                            type_y, y.data(), row_y, nullptr, nullptr, out.data(), nb1, nb2, rows.data(), 0, 0, 0, ith, nth, nullptr, 0);
                 GGML_ASSERT(ok);
             }
             if (!amx) { usual[kind] = std::move(out); continue; }
@@ -232,7 +222,7 @@ static void test_shared(int n, int n_rows, int n_tok, int nth, int n_threads) {
         std::vector<float> out((size_t) (n_rows + gap)*n_tok, -7.0f);
         for (int ith = 0; ith < nth; ++ith) {
             const bool ok = iqk_moe_fused_up_gate(n_rows, n_tok, n, n_tok, op, GGML_TYPE_Q8_0_R8, up->data, gate->data, row_w, type_y, y.data(), row_y,
-                    nullptr, nullptr, out.data(), (n_rows + gap)*sizeof(float), 0, nullptr, params[0], params[1], params[2], ith, nth);
+                    nullptr, nullptr, out.data(), (n_rows + gap)*sizeof(float), 0, nullptr, params[0], params[1], params[2], ith, nth, nullptr, 0);
             GGML_ASSERT(ok);
         }
         memset(node->data, 0xaa, ggml_nbytes(node));

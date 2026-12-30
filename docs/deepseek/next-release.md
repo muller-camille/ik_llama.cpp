@@ -1,7 +1,6 @@
-since: rhel8-b5493
+since: rhel8-b5494
 
-The same tokens: the results are the same bit for bit. Not yet measured in a prompt or a draft.
+Nothing changes unless the option below is turned on: the same tokens.
 
-- **Reading a prompt: the rotations around the attention are made inside it**, when it goes through AMX (`GGML_AMX_ATTN=1`), and their tables are 8 times shorter. The two operations took 2% of a batch. `GGML_ROPE_JOIN=0` goes back.
-- **`llama-amx-bench` starts with how fast the threads read the memory**, from one place or several at a time. While tokens are written, the memory sets the speed.
-- `GGML_PROFILE` gives the attention of a few tokens by phase, and what the inputs of a batch are made of.
+- **Reading a prompt, on request: the experts in bf16.** `GGML_AMX_EXPERTS_BF16=1` computes the experts of a batch as the other matrices are, whose products take less time. They are a third of a batch. The results are nearer to the exact ones than those of the usual kernels, but **the text generated after the same prompt is another one**, and whether the answers are as good has not been compared. Not yet measured.
+- `llama-amx-bench` compares the experts both ways, with 256, 512 and 1024 columns at a time.

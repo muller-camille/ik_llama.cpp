@@ -19989,7 +19989,9 @@ static void ggml_mul_mat_groups_share_run(const struct ggml_compute_params * par
 // share the values in runs of 512, 9 cache lines of blocks of 4 x 32 (Q8_2_X4), which do not depend on each other.
 #define GGML_PREPARE_VALUES 512
 
-static void ggml_prepare_rows(ggml_from_float_t from_float, enum ggml_type to, const struct ggml_tensor * x, char * y, size_t row_size, int ith, int nth) {
+// y16: NULL, or where the same values go as bf16, for the experts that take them so (iqk_moe_wants_bf16)
+static void ggml_prepare_rows(ggml_from_float_t from_float, enum ggml_type to, const struct ggml_tensor * x, char * y, size_t row_size, int ith, int nth,
+        char * y16, size_t row_size16) {
     const int64_t n = x->ne[0], ne1 = x->ne[1], ne2 = x->ne[2], n_rows = ggml_nrows(x);
     const bool parts = to == GGML_TYPE_Q8_2_X4 && n_rows < nth && n >= 2*GGML_PREPARE_VALUES;
     const int64_t per_row = parts ? n/GGML_PREPARE_VALUES : 1;       // the last part of a row has what is over, too
@@ -20001,8 +20003,26 @@ static void ggml_prepare_rows(ggml_from_float_t from_float, enum ggml_type to, c
         const int64_t r = p/per_row, i = p - r*per_row, c = i*GGML_PREPARE_VALUES;
         const int64_t i3 = r/(ne1*ne2), i2 = (r - i3*ne1*ne2)/ne1, i1 = r - i3*ne1*ne2 - i2*ne1;
         const float * from = (const float *)((const char *)x->data + i3*x->nb[3] + i2*x->nb[2] + i1*x->nb[1]) + c;
-        from_float(from, y + r*row_size + (c > 0 ? ggml_row_size(to, c) : 0), i + 1 < per_row ? GGML_PREPARE_VALUES : n - c);
+        const int64_t count = i + 1 < per_row ? GGML_PREPARE_VALUES : n - c;
+        from_float(from, y + r*row_size + (c > 0 ? ggml_row_size(to, c) : 0), count);
+#if GGML_USE_IQK_MULMAT
+        if (y16) iqk_amx_to_bf16(from, y16 + r*row_size16 + 2*c, count);
+#endif
     }
+#if !GGML_USE_IQK_MULMAT
+    UNUSED(y16); UNUSED(row_size16);
+#endif
+}
+
+// The bytes of a row of the input x of the experts w, of n_rows rows each, as bf16 values: 0 where they do not take them so
+static size_t ggml_moe_bf16_row_size(const struct ggml_tensor * w, int64_t n_rows, const struct ggml_tensor * x) {
+#if GGML_USE_IQK_MULMAT
+    if (x->type != GGML_TYPE_F32 || x->ne[2] < 32 || x->ne[3] != 1 || ggml_numa_shard_find(w->data)) return 0;
+    return iqk_moe_wants_bf16(n_rows, w->ne[0], w->type, type_traits[w->type].vec_dot_type) ? GGML_PAD(2*x->ne[0], 64) : 0;
+#else
+    UNUSED(w); UNUSED(n_rows); UNUSED(x);
+    return 0;
+#endif
 }
 
 static int ggml_compute_forward_mul_mat(
@@ -20089,7 +20109,7 @@ static int ggml_compute_forward_mul_mat(
 #if GGML_USE_IQK_MULMAT
         if (src1->type == GGML_TYPE_F32 && vec_dot_type == GGML_TYPE_Q8_2_X4) {
             done = true;
-            ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth);
+            ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, NULL, 0);
         } else {
             done = true;
             char * work_buffer = wdata;// + ne13*nbw3 + ith*ne10*sizeof(float);
@@ -20417,15 +20437,17 @@ static void ggml_expert_pieces(int64_t * pieces, int n_as, const int64_t * count
     }
     // Time by row: that of the products grows with the tokens, 16 at a time; reading a row and writing it for the tiles takes
     // as long as the products of 15 tokens.
+    // With bf16 values the products take less, by the figures of the other matrices: as long as those of 25 tokens.
+    const int weights = iqk_moe_wants_bf16(n_rows, ne00, type, vec_dot_type) ? 25 : 15;
     double total = 0;
     for (int a = 0; a < n_as; ++a) {
-        if (counts[a] > 0) total += GGML_PAD(counts[a], 16) + 15;
+        if (counts[a] > 0) total += GGML_PAD(counts[a], 16) + weights;
     }
     double left = total;
     for (int a = 0; a < n_as; ++a) {
         pieces[a] = counts[a] > 0 ? most : 0;
         if (counts[a] == 0) continue;
-        const double cost = GGML_PAD(counts[a], 16) + 15;
+        const double cost = GGML_PAD(counts[a], 16) + weights;
         if (iqk_moe_through_amx(n_rows, counts[a], ne00, type, vec_dot_type)) {
             const double size = MAX(MIN(total/(4*nth), left/(2*nth)), total/(64*nth));
             pieces[a] = fixed > 0 ? fixed : (int64_t)ceil(cost/size);
@@ -20493,6 +20515,10 @@ static void ggml_compute_forward_mul_mat_id(
     int64_t * matrix_row_counts = (int64_t *) (wdata_src1_end); // [n_as]
     struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *)(matrix_row_counts + n_as); // [n_as][ne11]
     int64_t * const expert_pieces = (int64_t *)(matrix_rows + n_as*ne12);                          // [n_as]
+    // the input as bf16 values, for the experts of a batch that take them so
+    const size_t row_size16 = ggml_moe_bf16_row_size(src0, ne01, src1);
+    char * const wdata16    = row_size16 ? (char *)GGML_PAD((uintptr_t)(expert_pieces + n_as), 64) : NULL;
+    GGML_ASSERT(!wdata16 || wdata16 + row_size16*ggml_nrows(src1) <= (char *)params->wdata + params->wsize);
 
     if (src1->type != vec_dot_type) {
         char * wdata = params->wdata;
@@ -20501,7 +20527,7 @@ static void ggml_compute_forward_mul_mat_id(
         assert(params->wsize >= nbw1*ne11*ne12*ne13);
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
 
-        ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth);
+        ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, wdata16, row_size16);
     }
 
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id)*ne12 + (i1)]
@@ -20618,7 +20644,7 @@ static void ggml_compute_forward_mul_mat_id(
                                     src0->type, src0_cur, nb01,
                                     vec_dot_type, (const char *)wdata_mm, row_size_mm,
                                     (float *)dst->data + h*shard->unit + shard->row0[node], nb1, nb2,
-                                    matrix_rows + cur_a*ne12, local_chunk, cpe)) {
+                                    matrix_rows + cur_a*ne12, local_chunk, cpe, NULL, 0)) {
                             GGML_ABORT("--numa-shard: no IQK kernel for %s (%s) with the split weight %s",
                                     dst->name, ggml_op_desc(dst), src0->name);
                         }
@@ -20663,7 +20689,7 @@ static void ggml_compute_forward_mul_mat_id(
                         src0->type, src0_cur, nb01,
                         vec_dot_type, (const char *)wdata_mm, row_size_mm,
                         (float *)dst->data, nb1, nb2,
-                        matrix_rows + cur_a*ne12, local_chunk, (int)expert_pieces[cur_a])) goto IQK_MulMat_Not_Available0;
+                        matrix_rows + cur_a*ne12, local_chunk, (int)expert_pieces[cur_a], wdata16, row_size16)) goto IQK_MulMat_Not_Available0;
 
             chunk_id = atomic_fetch_add(&params->shared->current_chunk, 1);
         }
@@ -20706,7 +20732,7 @@ IQK_MulMat_Not_Available0:;
                        src0->type, (const char *)src0_cur, nb01, ///ggml_type_size(src0->type),
                        vec_dot_type, (const char *)wdata, row_size, ///ggml_type_size(vec_dot_type),
                        (float *)dst->data, nb1, nb2,
-                       matrix_rows + cur_a*ne12, ith, nth)) goto IQK_MulMat_Not_Available;
+                       matrix_rows + cur_a*ne12, ith, nth, NULL, 0)) goto IQK_MulMat_Not_Available;
                 continue;
         }
 IQK_MulMat_Not_Available:;
@@ -20902,6 +20928,10 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
     int64_t * matrix_row_counts = (int64_t *) (wdata_src1_end); // [n_as]
     struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *)(matrix_row_counts + n_as); // [n_as][ne11]
     int64_t * const expert_pieces = (int64_t *)(matrix_rows + n_as*ne12);                          // [n_as]
+    // the input as bf16 values, for the experts of a batch that take them so
+    const size_t row_size16 = ggml_moe_bf16_row_size(src0_1, src0_2 ? ne01 : ne01/2, src1);
+    char * const wdata16    = row_size16 ? (char *)GGML_PAD((uintptr_t)(expert_pieces + n_as), 64) : NULL;
+    GGML_ASSERT(!wdata16 || wdata16 + row_size16*ggml_nrows(src1) <= (char *)params->wdata + params->wsize);
 
     if (src1->type != vec_dot_type) {
 
@@ -20913,7 +20943,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
         assert(params->wsize >= nbw1*ne11*ne12*ne13);
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
 
-        ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth);
+        ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, wdata16, row_size16);
     }
 
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id)*ne12 + (i1)]
@@ -21068,7 +21098,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
                                     vec_dot_type, (const char *)wdata_ug, row_size_ug,
                                     up_b_cur, gate_b_cur,
                                     (float *)dst->data + row0, nb1, nb2,
-                                    matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, local_chunk, cpe)) {
+                                    matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, local_chunk, cpe, NULL, 0)) {
                     GGML_ABORT("--numa-shard: no IQK kernel for %s (%s) with the split weight %s",
                             dst->name, ggml_op_desc(dst), src0_1->name);
                 }
@@ -21123,7 +21153,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
                             vec_dot_type, (const char *)wdata_ug, row_size_ug,
                             up_b_cur, gate_b_cur,
                             (float *)dst->data, nb1, nb2,
-                            matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, local_chunk, (int)expert_pieces[cur_a])) GGML_ABORT("fatal error");
+                            matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, local_chunk, (int)expert_pieces[cur_a], wdata16, row_size16)) GGML_ABORT("fatal error");
 
         chunk_id_ug = atomic_fetch_add(&params->shared->current_chunk, 1);
     }
@@ -21173,7 +21203,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
                             vec_dot_type, (const char *)wdata, row_size,
                             up_b_cur, gate_b_cur,
                             (float *)dst->data, nb1, nb2,
-                            matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, ith, nth)) GGML_ABORT("fatal error");
+                            matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, ith, nth, NULL, 0)) GGML_ABORT("fatal error");
 
     }
 #endif
@@ -21223,7 +21253,7 @@ static void ggml_compute_forward_mul_mat_up_gate(
     assert(params->wsize >= nbw1*ne11*ne12*ne13);
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
 
-    ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth);
+    ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, NULL, 0);
 
     // For a few tokens the weights come from memory, and not at the same speed for every thread at every
     // moment: the threads take rows from each other as for the other matrices (see ggml_mul_mat_share_init).
@@ -21292,7 +21322,7 @@ static void ggml_compute_forward_mul_mat_up_gate(
                          vec_dot_type, (const char *)wdata, row_size,
                          NULL, NULL,
                          (float *)dst->data, nb1, nb2,
-                         NULL, limit, situ_beta, situ_beta_linear, ith, nth)) GGML_ABORT("fatal error");
+                         NULL, limit, situ_beta, situ_beta_linear, ith, nth, NULL, 0)) GGML_ABORT("fatal error");
 
 }
 #endif
@@ -32375,6 +32405,7 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
                     cur += n_as * sizeof(int64_t);               // matrix_row_counts
                     cur += n_as * src1->ne[2] * sizeof(int64_t); // matrix_rows
                     cur += n_as * sizeof(int64_t);               // expert_pieces
+                    cur += ggml_moe_bf16_row_size(src0, src0->ne[1], src1)*ggml_nrows(src1) + 64;
                 } break;
             case GGML_OP_MOE_FUSED_UP_GATE:
                 {
@@ -32390,6 +32421,7 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
                     cur += n_as * sizeof(int64_t);               // matrix_row_counts
                     cur += n_as * src2->ne[2] * sizeof(int64_t); // matrix_rows
                     cur += n_as * sizeof(int64_t);               // expert_pieces
+                    cur += ggml_moe_bf16_row_size(src0, node->src[1] ? src0->ne[1] : src0->ne[1]/2, src2)*ggml_nrows(src2) + 64;
                 } break;
             case GGML_OP_FUSED_UP_GATE:
                 {

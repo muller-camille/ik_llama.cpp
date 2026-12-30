@@ -181,6 +181,10 @@ set_tests_properties(test-indexer-topk-other-way PROPERTIES ENVIRONMENT "GGML_IN
 llama_build(test-amx-gemm.cpp)
 llama_test(test-amx-gemm)
 # the experts of a mixture through the same tiles, against the usual kernels: the same results, bit for bit
+# the experts of a batch with bf16 values, on request
+llama_build(test-amx-experts-bf16.cpp)
+llama_test(test-amx-experts-bf16)
+
 llama_build(test-amx-experts.cpp)
 llama_test(test-amx-experts)
 # the attention of a batch through the same tiles (GGML_AMX_ATTN=1), against the sums in double precision
