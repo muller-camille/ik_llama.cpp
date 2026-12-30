@@ -228,7 +228,7 @@ struct fa_stat {
 };
 enum { k_fa_in_place, k_fa_in_place_not_ahead, k_fa_listed, k_fa_listed_not_ahead, k_fa_n_ways };
 static fa_stat fa_stats[k_fa_n_ways][k_fa_seen_max_groups + 1];
-static std::atomic<uint64_t> fa_n_neither, fa_n_two_parts;
+static std::atomic<uint64_t> fa_n_neither, fa_n_two_parts, fa_n_two_parts_tiles;
 inline uint64_t fa_now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -556,6 +556,12 @@ bool iqk_fa_listed_rows(const fa_grid_args & a, const ggml_tensor * indexer, int
 
 // What the profile says about the ways above.
 extern "C" IQK_API void iqk_fa_report(void) {
+    if (const long listed = iqk_amx_attn_rows(0); listed > 0) {
+        const long converted = iqk_amx_attn_rows(1);
+        fprintf(stderr, "ggml_profile:\nggml_profile: attention of a batch through AMX: %.1f million rows read by the tokens, %.0f%% of them taken over\n"
+                "ggml_profile: from the token before; %llu nodes read the cache in its two parts, which were not put together\n",
+                1e-6*listed, 100.0*(listed - converted)/listed, (unsigned long long)fa_n_two_parts_tiles.load());
+    }
     static const char * names[k_fa_n_ways] = {
         "rows in view read in place", "rows in view read in place, nothing asked for in advance",
         "rows of the index lists gathered", "rows of the index lists gathered, nothing asked for in advance" };
@@ -862,7 +868,12 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
     // reads K in two parts that were not put together: when it cannot, the caller is told so.
     const bool grid = neq3 == 1 && nek3 == 1 && nev3 == 1 && nek2 == 1 && nev2 == 1 && neq1 < k_fa_seen_max_q &&
         fa_skip_masked_enabled() && are_kv_types_supported(ggml_type(int_type_k_in), ggml_type(int_type_v));
-    if (two_parts && !grid) return false;
+    // A batch of tokens, one K/V head in f16, K and V the same rows, a list of rows per token: through the tiles of AMX
+    // when asked for (GGML_AMX_ATTN=1), also with the rows in two parts. Every thread gets the same answer here.
+    const bool tiles = indexer && indexer->type == GGML_TYPE_I32 && indexer->ne[0] < nek1 && neq3 == 1 && nek3 == 1 && nev3 == 1 &&
+        nek2 == 1 && neq1 >= k_fa_seen_max_q && iqk_amx_attn() &&
+        iqk_amx_attn_fits(int_type_k_in, int_type_v, k == v && stride_k == stride_v, Dk, Dv, softcap);
+    if (two_parts && !grid && !tiles) return false;
     if (grid) {
         fa_grid_args a = { int_type_k_in, int_type_v, Dk, Dv, neq1, neq2, 0, nbq2, stride_q, ne1, nb1,
             (const char *)q, (const float *)sinks, scale, softcap, qkv, (char *)work_buffer_in,
@@ -1037,19 +1048,20 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
             auto work_k = (char *)work_buffer_in + ith*work_size;
             auto work_v = work_k + row_size_k*nkv;
             auto work_m = (ggml_fp16_t *)(work_v + row_size_v*nkv);
-            // A batch of tokens, one K/V head in f16, K and V the same rows: through the tiles of AMX when asked for
-            // (GGML_AMX_ATTN=1). Every thread gets the same answer here.
-            const bool tiles = nek2 == 1 && neq1 >= k_fa_seen_max_q && iqk_amx_attn() &&
-                iqk_amx_attn_fits(int_type_k_in, int_type_v, k == v && stride_k == stride_v, Dk, Dv, softcap);
+            if (tiles) {
+                const iqk_fa_two_parts one = { k, stride_k, INT32_MAX, nullptr, 0 };
+                const auto & kv = two_parts ? *two_parts : one;
+                if (two_parts && ith == 0) fa_n_two_parts_tiles.fetch_add(1, std::memory_order_relaxed);
+                iqk_amx_flash_attn_tokens(Dk, nh, n_listed, neq1_this_thread, (const float *)((const char *)q + first*stride_q + h_first*nbq2),
+                        nbq2, stride_q, kv.k0, kv.stride0, kv.n0, kv.k1, kv.stride1, (const int *)((const char *)indexer->data + first*indexer->nb[1]), indexer->nb[1],
+                        mask ? (const uint16_t *)((const char *)mask + first*size_t(stride_m)) : nullptr, stride_m,
+                        sinks ? (const float *)sinks + h_first : nullptr, scale,
+                        qkv + (size_t(first)*ne1 + h_first)*nb1/sizeof(float), Dv*sizeof(float), long(ne1)*nb1);
+                return true;
+            }
             for (int iq = first; iq < first + neq1_this_thread; ++iq) {
                 auto idx = (const int *)((const char *)indexer->data + iq*indexer->nb[1]);
                 auto M = mask ? (const ggml_fp16_t *)((const char *)mask + iq*size_t(stride_m)) : nullptr;
-                if (tiles) {
-                    iqk_amx_flash_attn(Dk, nh, n_listed, (const float *)((const char *)q + iq*stride_q + h_first*nbq2), nbq2,
-                            k, stride_k, idx, M, sinks ? (const float *)sinks + h_first : nullptr, scale,
-                            qkv + (size_t(iq)*ne1 + h_first)*nb1/sizeof(float), Dv*sizeof(float));
-                    continue;
-                }
                 int last_found = -1;
                 for (int j = 0; j < nkv; ++j) {
                     if (j < n_listed && idx[j] >= 0) {

@@ -58,6 +58,23 @@ IQK_API void iqk_amx_flash_attn(int D, int nq, int n, const float * q, long stri
                                 const int * idx, const uint16_t * mask, const float * sinks, float scale,
                                 float * out, long stride_out);
 
+// The same for n_tok tokens, one after the other: the queries, the list, the mask and the result of a token are token_q,
+// token_idx, token_mask and token_out bytes after those of the token before it. The cache may be in two parts: row r is
+// at kv + r*stride_kv for r < n_first, else at kv_rest + (r - n_first)*stride_rest. A row that is in the lists of two
+// tokens in a row is read from the cache and converted once, and the rows that are to come are asked for while the tiles
+// compute. The results are bit for bit those of a call for each token.
+IQK_API void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q, long stride_q, long token_q,
+                                       const void * kv, long stride_kv, int n_first, const void * kv_rest, long stride_rest,
+                                       const int * idx, long token_idx, const uint16_t * mask, long token_mask,
+                                       const float * sinks, float scale, float * out, long stride_out, long token_out);
+
+// 0 (or GGML_AMX_ATTN_REUSE=0 in the environment): every token reads and converts all its rows. 1 = share them, -1 = as
+// the environment says
+IQK_API void iqk_amx_attn_reuse(int on);
+
+// how many rows the tokens read since the start, or how many of them were converted, for the profile
+IQK_API long iqk_amx_attn_rows(int converted);
+
 // The scores of the indexer (iqk_indexer_512.cpp) through the tiles. The score of row x of the index keys for a token
 // is the sum over its heads h of w[h]*relu(x . q[h]). The keys, in f16, are written as the sum of two bf16 values,
 // which is exact; the queries as the sum of two, which leaves out 2^-16 of a value. Three of the four products are

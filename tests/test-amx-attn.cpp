@@ -24,6 +24,12 @@ extern "C" {
 int  iqk_amx_bf16(void);
 int  iqk_amx_attn(void);
 void iqk_amx_attn_enable(int on);
+void iqk_amx_attn_reuse(int on);
+long iqk_amx_attn_rows(int converted);
+void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q, long stride_q, long token_q,
+                               const void * kv, long stride_kv, int n_first, const void * kv_rest, long stride_rest,
+                               const int * idx, long token_idx, const uint16_t * mask, long token_mask,
+                               const float * sinks, float scale, float * out, long stride_out, long token_out);
 void iqk_amx_flash_attn(int D, int nq, int n, const float * q, long stride_q, const void * kv, long stride_kv,
                         const int * idx, const uint16_t * mask, const float * sinks, float scale,
                         float * out, long stride_out);
@@ -284,6 +290,33 @@ static void check_graph(int D, int n_head, int n_q, int n_kv, int n_idx, int mod
         return std::vector<float>((const float *)y->data, (const float *)y->data + ggml_nelements(y));
     };
 
+    // the same with the cache in two parts that are left where they are: nothing may be written where they would have
+    // been put together
+    std::string bad_parts;
+    if (n_q >= 8) {
+        for (int n_threads : { 1, 4, 16 }) {
+            iqk_amx_attn_enable(1);
+            const int n0 = 300;
+            ggml_tensor * k0 = ggml_dup(ctx, ggml_view_3d(ctx, k, D, 1, n0,        k->nb[1], k->nb[1], 0));
+            ggml_tensor * k1 = ggml_dup(ctx, ggml_view_3d(ctx, k, D, 1, n_kv - n0, k->nb[1], k->nb[1], n0*k->nb[1]));
+            ggml_tensor * kc = ggml_concat(ctx, k0, k1, 2), * kp = ggml_permute(ctx, kc, 0, 2, 1, 3);
+            ggml_tensor * y  = ggml_flash_attn_ext(ctx, q, kp, kp, mode == 2 ? nullptr : mask, scale, 0.0f, 0.0f);
+            if (sinks) ggml_flash_attn_ext_add_sinks(y, sinks);
+            y->src[5] = index;
+            const bool lazy = ggml_flash_attn_ext_lazy_kv(y);
+            memset(kc->data, 0x5a, ggml_nbytes(kc));
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, y);
+            ggml_graph_compute_with_ctx(ctx, gf, n_threads);
+            iqk_amx_attn_enable(-1);
+            bool untouched = true;
+            for (size_t i = 0; i < ggml_nbytes(kc); i += 97) untouched = untouched && ((const uint8_t *)kc->data)[i] == 0x5a;
+            if (!lazy || !untouched || memcmp(y->data, direct.data(), direct.size()*sizeof(float)) != 0) {
+                bad_parts += " " + std::to_string(n_threads) + (untouched ? "" : " (put together)");
+            }
+        }
+    }
+
     const std::vector<float> usual = run(0, 4);
     // the exact result, token by token
     std::vector<float> exact((size_t)D*n_head*n_q);
@@ -312,15 +345,76 @@ static void check_graph(int D, int n_head, int n_q, int n_kv, int n_idx, int mod
         const std::vector<float> want = through ? direct : run(0, n_threads);
         if (y.size() != want.size() || memcmp(y.data(), want.data(), y.size()*sizeof(float)) != 0) bad += " " + std::to_string(n_threads);
     }
-    const bool ok = finite && bad.empty() && e_tiles < 8e-3 && e_usual < 1e-4;
+    const bool ok = finite && bad.empty() && bad_parts.empty() && e_tiles < 8e-3 && e_usual < 1e-4;
     ++n_cases;
     if (!ok) ++n_fail;
     printf("%s graph: %3d values, %2d heads, %2d tokens, cache %4d, lists of %3d%s%s: ", ok ? "ok  " : "FAIL", D, n_head, n_q, n_kv, n_idx,
            mode == 1 ? " and the mask" : "", with_sinks ? ", sinks" : "");
+    if (!bad_parts.empty()) printf("with the cache in two parts not the same with%s threads, ", bad_parts.c_str());
     if (!bad.empty()) printf("not the result of the %s with%s threads, ", through ? "kernel called here" : "usual kernels", bad.c_str());
     if (through) printf("%.1e from the exact result with the tiles, %.1e with the usual kernels\n", e_tiles, e_usual);
     else         printf("the usual kernels with or without GGML_AMX_ATTN, %.1e from the exact result\n", e_usual);
     ggml_free(ctx);
+}
+
+// Tokens that follow each other and share a part of their rows, in one call and in one call each: the same bits. The
+// lists change by some rows from a token to the next one, get longer and shorter, are empty now and then, and are not
+// always in order.
+static void check_tokens(int D, int nq, int n, int n_tok, int n_cache, int changes, bool with_mask, bool in_order) {
+    std::normal_distribution<float> gauss(0.f, 1.f);
+    std::vector<ggml_fp16_t> kv((size_t)n_cache*D), mask((size_t)n_tok*n_cache, ggml_fp32_to_fp16(-INFINITY));
+    for (auto & v : kv) v = ggml_fp32_to_fp16(0.7f*gauss(rng));
+    std::vector<float> q((size_t)n_tok*nq*D), sinks(nq);
+    for (auto & v : q) v = gauss(rng);
+    for (auto & v : sinks) v = gauss(rng);
+    std::vector<int> idx((size_t)n_tok*n, -1);
+    std::vector<char> in(n_cache, 0);
+    int n_in = 0;
+    for (int t = 0; t < n_tok; ++t) {
+        for (int i = 0; i < (t == 0 ? n : changes); ++i) {
+            const int r = rng()%n_cache;
+            if (in[r]) { in[r] = 0; --n_in; }
+            else if (n_in < n) { in[r] = 1; ++n_in; }
+        }
+        std::vector<int> rows;
+        for (int r = 0; r < n_cache; ++r) if (in[r]) rows.push_back(r);
+        if (t%9 == 4) rows.clear();                           // a list that names no row
+        if (t%9 == 6) rows.resize(std::min<size_t>(rows.size(), 1 + rng()%40));
+        if (!in_order) std::shuffle(rows.begin(), rows.end(), rng);
+        std::copy(rows.begin(), rows.end(), idx.begin() + (size_t)t*n);
+        for (int r : rows) if (t%9 != 7 && rng()%8) mask[(size_t)t*n_cache + r] = ggml_fp32_to_fp16(0.0f);   // t%9 == 7: all masked
+    }
+    const uint16_t * m = with_mask ? (const uint16_t *)mask.data() : nullptr;
+    std::vector<float> each((size_t)n_tok*nq*D, 7.f);
+    const long f = sizeof(float);
+    for (int t = 0; t < n_tok; ++t) {
+        iqk_amx_flash_attn(D, nq, n, q.data() + (size_t)t*nq*D, D*f, kv.data(), D*2, idx.data() + (size_t)t*n, m ? m + (size_t)t*n_cache : nullptr,
+                sinks.data(), 0.1f, each.data() + (size_t)t*nq*D, D*f);
+    }
+    bool ok = true;
+    double share[2];
+    for (int reuse = 0; reuse < 2; ++reuse) {
+        const long listed = iqk_amx_attn_rows(0), converted = iqk_amx_attn_rows(1);
+        std::vector<float> all((size_t)n_tok*nq*D, 7.f);
+        iqk_amx_attn_reuse(reuse);
+        // the cache in two parts, the second one with its rows apart
+        const int n_first = reuse*(n_cache/3);
+        std::vector<ggml_fp16_t> rest((size_t)(n_cache - n_first)*(D + 5));
+        for (int r = n_first; r < n_cache; ++r) memcpy(rest.data() + (size_t)(r - n_first)*(D + 5), kv.data() + (size_t)r*D, D*2);
+        iqk_amx_flash_attn_tokens(D, nq, n, n_tok, q.data(), D*f, nq*D*f, kv.data(), D*2, n_first, rest.data(), (D + 5)*2,
+                idx.data(), n*(long)sizeof(int), m, n_cache*2L,
+                sinks.data(), 0.1f, all.data(), D*f, nq*D*f);
+        iqk_amx_attn_reuse(-1);
+        share[reuse] = 1 - (double)(iqk_amx_attn_rows(1) - converted)/std::max(1L, iqk_amx_attn_rows(0) - listed);
+        ok = ok && memcmp(all.data(), each.data(), all.size()*sizeof(float)) == 0;
+    }
+    // with few changes most rows are those of the token before
+    const bool shares = share[0] == 0 && (!in_order || changes > n/8 || with_mask || share[1] > 0.5);
+    ++n_cases;
+    if (!ok || !shares) ++n_fail;
+    printf("%s %d tokens in one call: %3d values, %2d query rows, lists of %3d, %3d changes%s%s: %s, %.0f%% of the rows taken over\n",
+           ok && shares ? "ok  " : "FAIL", n_tok, D, nq, n, changes, with_mask ? ", mask" : "", in_order ? "" : ", not in order",
+           ok ? "the same bits as one by one" : "NOT the results of the tokens one by one", 100*share[1]);
 }
 
 int main() {
@@ -356,6 +450,14 @@ int main() {
         check_kernel({ 64, 19, n + n%3, 200, n, n%2 == 0, 0, n%4 == 0, n%5 == 0, 0 });
     }
     check_empty();
+    for (int changes : { 0, 1, 12, 100, 700 }) {
+        for (bool with_mask : { false, true }) {
+            check_tokens(512, 64, 768, 20, 3000, changes, with_mask, true);
+            check_tokens(64,  19, 200, 40,  500, changes, with_mask, true);
+            check_tokens(64,   5,  77, 40,  300, changes, with_mask, false);
+            check_tokens(32,  33,  32, 40,   90, changes, with_mask, true);
+        }
+    }
 
     check_graph(512, 64, 12, 2048, 768, 2, false);
     check_graph(512, 64,  9, 2048, 512, 1, false);

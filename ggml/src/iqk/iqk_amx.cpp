@@ -144,6 +144,18 @@ bool attn_enabled() {
     return enabled() && (forced < 0 ? on : forced != 0);
 }
 
+// GGML_AMX_ATTN_REUSE=0: every token converts all its rows, also those of the token before it. For the tests: as
+// iqk_amx_attn_enable()
+std::atomic<int> g_attn_reuse{-1};
+bool attn_reuse() {
+    static const bool on = [] { const char * env = getenv("GGML_AMX_ATTN_REUSE"); return !(env && *env && atoi(env) == 0); }();
+    const int forced = g_attn_reuse.load(std::memory_order_relaxed);
+    return forced < 0 ? on : forced != 0;
+}
+
+// the rows that the tokens read since the start, and those among them that were converted
+std::atomic<long> g_attn_listed{0}, g_attn_converted{0};
+
 // What the weighted sum of a query row is multiplied by: 1 over the sum of its weights, the sink of the row
 // counted as the usual kernels count it. M: the largest score of the row, S: the sum of exp(score - M).
 __attribute__((noinline))
@@ -434,35 +446,35 @@ inline __m512 attn_exp(__m512 x) {
     return _mm512_scalef_ps(j, n);
 }
 
-// 32 rows of the cache, nb blocks of 32 f16 values each (nullptr past the first: a row of zeros), as the two
-// products take them:
+// A row of the cache, nb blocks of 32 f16 values, as bf16
+inline void attn_convert(const uint16_t * r, int nb, char * out) {
+    for (int c = 0; c < nb; ++c) {
+        _mm512_storeu_si512((__m512i *)(out + (size_t)64*c), (__m512i)_mm512_cvtne2ps_pbh(
+                _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(r + 32*c + 16))),
+                _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(r + 32*c)))));
+    }
+}
+
+inline void attn_ask_for(const void * row, int nb, bool l1) {
+    const char * r = (const char *)row;
+    if (l1) for (int o = 0; o < 64*nb; o += 64) _mm_prefetch(r + o, _MM_HINT_T0);
+    else    for (int o = 0; o < 64*nb; o += 64) _mm_prefetch(r + o, _MM_HINT_T1);
+}
+
+// 32 converted rows as the two products take them:
 //   kt: 2*nb tiles, the tile of rows 0-15 for each block, then that of rows 16-31; a tile row is 32 values of a row
 //   vt: 2*nb tiles, one per 16 values; tile row p is these 16 values of rows 2p and 2p + 1, two rows per value
 __attribute__((noinline))
-void attn_convert(const uint16_t * const * rows, int nb, char * kt, char * vt) {
+void attn_row_tiles(const char * const * rows, int nb, char * kt, char * vt) {
     const __m512i lo = _mm512_load_si512((const __m512i *)k_pair_lo);
     const __m512i hi = _mm512_load_si512((const __m512i *)k_pair_hi);
     for (int p = 0; p < 16; ++p) {
-        if (p + 1 < 16) {
-            for (int i = 2; i < 4; ++i) {
-                const char * r = (const char *)rows[2*p + i];
-                if (r) for (int o = 0; o < 64*nb; o += 64) _mm_prefetch(r + o, _MM_HINT_T0);
-            }
-        }
-        // a masked load reads nothing where its mask is 0: for a row that is not there, the address of the first
-        // one, which always is
-        const __mmask16   m0 = rows[2*p]     ? 0xffff : 0, m1 = rows[2*p + 1] ? 0xffff : 0;
-        const uint16_t  * r0 = rows[2*p]     ? rows[2*p]     : rows[0];
-        const uint16_t  * r1 = rows[2*p + 1] ? rows[2*p + 1] : rows[0];
+        const char * r0 = rows[2*p], * r1 = rows[2*p + 1];
         char * k = kt + (size_t)(p/8)*nb*1024 + (2*p%16)*64;
         char * v = vt + p*64;
         for (int c = 0; c < nb; ++c) {
-            const __m512i x0 = (__m512i)_mm512_cvtne2ps_pbh(
-                    _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(m0, r0 + 32*c + 16)),
-                    _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(m0, r0 + 32*c)));
-            const __m512i x1 = (__m512i)_mm512_cvtne2ps_pbh(
-                    _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(m1, r1 + 32*c + 16)),
-                    _mm512_cvtph_ps(_mm256_maskz_loadu_epi16(m1, r1 + 32*c)));
+            const __m512i x0 = _mm512_loadu_si512((const __m512i *)(r0 + (size_t)64*c));
+            const __m512i x1 = _mm512_loadu_si512((const __m512i *)(r1 + (size_t)64*c));
             _mm512_storeu_si512((__m512i *)(k + (size_t)c*1024),      x0);
             _mm512_storeu_si512((__m512i *)(k + (size_t)c*1024 + 64), x1);
             _mm512_storeu_si512((__m512i *)(v + (size_t)(2*c)*1024),     _mm512_permutex2var_epi16(x0, lo, x1));
@@ -486,9 +498,10 @@ void attn_query_tiles(const uint16_t * qb, int D, int nqb, char * qt) {
     }
 }
 
-// The products of 32 rows with all the query rows: st[row*stride + query], stride in floats
+// The products of 32 rows with all the query rows: st[row*stride + query], stride in floats. Meanwhile the n_ahead rows
+// of the cache at ahead[] are asked for, one per step.
 __attribute__((noinline))
-void attn_scores(const char * kt, const char * qt, int nb, int nqb, float * st, long stride) {
+void attn_scores(const char * kt, const char * qt, int nb, int nqb, float * st, long stride, const uint16_t * const * ahead, int n_ahead) {
     const long sb = stride*(long)sizeof(float);
     for (int b = 0; b < nqb; b += 2) {
         const bool   two = b + 1 < nqb;
@@ -499,6 +512,10 @@ void attn_scores(const char * kt, const char * qt, int nb, int nqb, float * st, 
         _tile_zero(6);
         _tile_zero(7);
         for (int c = 0; c < nb; ++c) {
+            if (n_ahead > 0) {
+                attn_ask_for(*ahead++, nb, false);
+                --n_ahead;
+            }
             _tile_loadd(0, kt + (size_t)c*1024, 64);
             _tile_loadd(1, kt + (size_t)(nb + c)*1024, 64);
             _tile_loadd(2, q0 + (size_t)c*1024, 64);
@@ -564,10 +581,11 @@ void attn_weights(const float * st, long stride, int nk, int ng, int nqb, const 
     }
 }
 
-// The sums weight * V over the nkb blocks of 32 rows, each query row multiplied by its factor on the way out
+// The sums weight * V over the nkb blocks of 32 rows, each query row multiplied by its factor on the way out. The rows
+// at ahead[] are asked for meanwhile, two per step.
 __attribute__((noinline))
 void attn_values(const char * pb, long pb_stride, const char * vt, int nkb, int nb16, int nq, const float * f,
-                 float * out, long stride_out) {
+                 float * out, long stride_out, const uint16_t * const * ahead, int n_ahead) {
     alignas(64) float tmp[16*16];
     const int nqb = (nq + 15)/16;
     auto put = [&] (int q0, int d) {
@@ -582,6 +600,7 @@ void attn_values(const char * pb, long pb_stride, const char * vt, int nkb, int 
         const char * p0  = pb + (size_t)16*b*pb_stride;
         const char * p1  = p0 + (size_t)16*pb_stride;
         for (int d = 0; d < nb16; d += 2) {
+            for (int i = 0; i < 2 && n_ahead > 0; ++i, --n_ahead) attn_ask_for(*ahead++, nb16/2, false);
             _tile_zero(4);
             _tile_zero(5);
             _tile_zero(6);
@@ -611,15 +630,39 @@ void attn_values(const char * pb, long pb_stride, const char * vt, int nkb, int 
 
 }
 
-void iqk_amx_flash_attn(int D, int nq, int n, const float * q, long stride_q, const void * kv, long stride_kv,
-                        const int * idx, const uint16_t * mask, const float * sinks, float scale,
-                        float * out, long stride_out) {
+namespace {
+
+// The rows of the cache that one token reads, and where their converted copies are. The tokens of a thread follow each
+// other in the text: a token reads most of the window of the one before it, and the indexer picks many of the same
+// rows for both. The copies of these rows stay where they are, the others make room for the new rows.
+struct AttnRows {
+    int               n   = 0;         // rows
+    int             * key = nullptr;   // row of the cache, one after the other as the list of the token has them
+    int             * at  = nullptr;   // number of its copy
+    const uint16_t ** missing = nullptr;   // the rows that are to be converted, in order
+    int             * first   = nullptr;   // block of 32 rows -> the first of them
+};
+
+}
+
+long iqk_amx_attn_rows(int converted) {
+    return (converted ? g_attn_converted : g_attn_listed).load(std::memory_order_relaxed);
+}
+
+void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q, long stride_q, long token_q,
+                               const void * kv, long stride_kv, int n_first, const void * kv_rest, long stride_rest,
+                               const int * idx, long token_idx, const uint16_t * mask, long token_mask,
+                               const float * sinks, float scale, float * out, long stride_out, long token_out) {
     const int nb   = D/32;
     const int nqb  = (nq + 15)/16, nq16 = 16*nqb;
     const int n32  = (n + 31) & ~31;
+    const bool keep = attn_reuse();
 
     // the buffers of this thread, all in one piece
-    const size_t size_rows = ((size_t)n32*sizeof(void *) + 63) & ~(size_t)63;
+    const auto   whole     = [] (size_t bytes) { return (bytes + 63) & ~(size_t)63; };
+    const size_t size_ints = whole((size_t)n32*sizeof(int)), size_ptrs = whole((size_t)n32*sizeof(void *));
+    const size_t size_plan = 2*size_ints + size_ptrs + whole((size_t)(n32/32 + 1)*sizeof(int));
+    const size_t size_row  = (size_t)64*nb;
     const size_t size_q    = (size_t)nq16*D*2;          // the query rows as bf16, then as tiles
     const size_t size_kt   = (size_t)2*nb*1024;         // K of the 32 rows at hand
     const size_t size_vt   = (size_t)(n32/32)*2*nb*1024;
@@ -627,67 +670,135 @@ void iqk_amx_flash_attn(int D, int nq, int n, const float * q, long stride_q, co
     const size_t size_pb   = (size_t)nq16*n32*2;
     const size_t size_msf  = (size_t)3*nq16*sizeof(float);
     auto & buf = buffers();
-    char * mem = grow(buf.f, buf.f_size, size_rows + 2*size_q + size_kt + size_vt + size_st + size_pb + size_msf);
-    auto rows = (const uint16_t **)mem;  mem += size_rows;
-    auto qb   = (uint16_t *)mem;         mem += size_q;
-    char * qt = mem;                     mem += size_q;
-    char * kt = mem;                     mem += size_kt;
-    char * vt = mem;                     mem += size_vt;
-    auto st   = (float *)mem;            mem += size_st;
-    char * pb = mem;                     mem += size_pb;
-    auto M    = (float *)mem;
+    char * mem = grow(buf.f, buf.f_size, 2*size_plan + size_ints + (n32 + 1)*size_row + 2*size_q + size_kt + size_vt + size_st + size_pb + size_msf);
+    const auto take = [&mem] (size_t bytes) { char * p = mem; mem += bytes; return p; };
+    AttnRows plans[2];
+    for (auto & p : plans) {
+        p.key     = (int *)take(size_ints);
+        p.at      = (int *)take(size_ints);
+        p.missing = (const uint16_t **)take(size_ptrs);
+        p.first   = (int *)take(size_plan - 2*size_ints - size_ptrs);
+    }
+    auto unused = (int *)take(size_ints);     // the numbers of the copies that no row of the token has
+    int n_unused = n32;
+    for (int i = 0; i < n32; ++i) unused[i] = n32 - 1 - i;
+    char * copies = take((n32 + 1)*size_row);
+    char * zeros  = copies + n32*size_row;    // in the place of a row past the last one
+    memset(zeros, 0, size_row);
+    auto qb   = (uint16_t *)take(size_q);
+    char * qt = take(size_q);
+    char * kt = take(size_kt);
+    char * vt = take(size_vt);
+    auto st   = (float *)take(size_st);
+    char * pb = take(size_pb);
+    auto M    = (float *)take(size_msf);
     float * S = M + nq16, * f = S + nq16;
 
-    // the rows of the list that are seen, one after the other
-    int  nk = 0;
-    bool listed = false;
-    for (int j = 0; j < n; ++j) {
-        if (idx[j] < 0) continue;
-        listed = true;
-        if (mask && mask[idx[j]] != 0) continue;
-        rows[nk++] = (const uint16_t *)((const char *)kv + (size_t)idx[j]*stride_kv);
-    }
-    if (!listed) return;
-    if (nk == 0) {
-        for (int j = 0; j < nq; ++j) memset((char *)out + (size_t)j*stride_out, 0, D*sizeof(float));
-        return;
-    }
-    const int nkb = (nk + 31)/32;
-    for (int j = nk; j < 32*nkb; ++j) rows[j] = nullptr;
-
-    for (int j = 0; j < nq; ++j) to_bf16((const float *)((const char *)q + (size_t)j*stride_q), qb + (size_t)j*D, D);
-    if (nq16 > nq) memset(qb + (size_t)nq*D, 0, (size_t)(nq16 - nq)*D*2);
-    attn_query_tiles(qb, D, nqb, qt);
-
-    configure_tiles();
-
-    const __m512 vscale = _mm512_set1_ps(scale);
-    for (int b = 0; b < nqb; ++b) {
-        _mm512_storeu_ps(M + 16*b, _mm512_set1_ps(-INFINITY));
-        _mm512_storeu_ps(S + 16*b, _mm512_setzero_ps());
-    }
-    for (int kb = 0; kb < nkb; ++kb) {
-        float * s = st + (size_t)32*kb*nq16;
-        attn_convert(rows + 32*kb, nb, kt, vt + (size_t)kb*2*nb*1024);
-        attn_scores(kt, qt, nb, nqb, s, nq16);
-        // the scores of the rows that are there, and the largest one of each query row
-        const int nr = nk - 32*kb < 32 ? nk - 32*kb : 32;
-        for (int b = 0; b < nqb; ++b) {
-            __m512 vm = _mm512_loadu_ps(M + 16*b);
-            for (int i = 0; i < nr; ++i) {
-                float * si = s + (size_t)i*nq16 + 16*b;
-                const __m512 v = _mm512_mul_ps(vscale, _mm512_loadu_ps(si));
-                _mm512_storeu_ps(si, v);
-                vm = _mm512_max_ps(vm, v);
-            }
-            _mm512_storeu_ps(M + 16*b, vm);
+    // What token t reads, given what the token before it did: false if its list names no row
+    const auto plan = [&] (int t, const AttnRows & before, AttnRows & now) {
+        const int      * it = (const int *)((const char *)idx + (size_t)t*token_idx);
+        const uint16_t * mt = mask ? (const uint16_t *)((const char *)mask + (size_t)t*token_mask) : nullptr;
+        now.n = 0;
+        bool listed = false;
+        for (int j = 0; j < n; ++j) {
+            if (it[j] < 0) continue;
+            listed = true;
+            if (mt && mt[it[j]] != 0) continue;
+            now.key[now.n++] = it[j];
         }
-    }
-    attn_weights(st, nq16, nk, 2*nkb, nqb, M, S, pb, 64L*nkb);
-    attn_factors(nq, M, S, sinks, f);
-    attn_values(pb, 64L*nkb, vt, nkb, 2*nb, nq, f, out, stride_out);
+        // both lists have their rows in rising order; where they do not, a row is only converted again
+        int b = 0;
+        for (int j = 0; j < now.n; ++j) {
+            while (b < before.n && before.key[b] < now.key[j]) unused[n_unused++] = before.at[b++];
+            now.at[j] = keep && b < before.n && before.key[b] == now.key[j] ? before.at[b++] : -1;
+        }
+        while (b < before.n) unused[n_unused++] = before.at[b++];
+        int n_missing = 0;
+        for (int j = 0; j < now.n; ++j) {
+            if (j%32 == 0) now.first[j/32] = n_missing;
+            const int r = now.key[j];
+            if (now.at[j] < 0) now.missing[n_missing++] = (const uint16_t *)(r < n_first ? (const char *)kv + (size_t)r*stride_kv
+                                                                                         : (const char *)kv_rest + (size_t)(r - n_first)*stride_rest);
+        }
+        now.first[(now.n + 31)/32] = n_missing;
+        return listed;
+    };
 
+    long n_listed = 0, n_converted = 0;
+    const __m512 vscale = _mm512_set1_ps(scale);
+    configure_tiles();
+    int  cur    = 0;
+    bool listed = n_tok > 0 && plan(0, plans[1], plans[0]);
+    for (int t = 0; t < n_tok; ++t) {
+        AttnRows & now = plans[cur], & next = plans[1 - cur];
+        float * out_t = (float *)((char *)out + (size_t)t*token_out);
+        const int nk = now.n, nkb = (nk + 31)/32;
+        n_listed    += nk;
+        n_converted += now.first[nkb];
+        if (nk == 0) {
+            // a list without rows leaves the result as it is, one whose rows are all masked gives zeros
+            if (listed) for (int j = 0; j < nq; ++j) memset((char *)out_t + (size_t)j*stride_out, 0, D*sizeof(float));
+            listed = t + 1 < n_tok && plan(t + 1, now, next);
+            cur = 1 - cur;
+            continue;
+        }
+
+        const char * qh = (const char *)q + (size_t)t*token_q;
+        for (int j = 0; j < nq; ++j) to_bf16((const float *)(qh + (size_t)j*stride_q), qb + (size_t)j*D, D);
+        if (nq16 > nq) memset(qb + (size_t)nq*D, 0, (size_t)(nq16 - nq)*D*2);
+        attn_query_tiles(qb, D, nqb, qt);
+
+        for (int b = 0; b < nqb; ++b) {
+            _mm512_storeu_ps(M + 16*b, _mm512_set1_ps(-INFINITY));
+            _mm512_storeu_ps(S + 16*b, _mm512_setzero_ps());
+        }
+        for (int kb = 0; kb < nkb; ++kb) {
+            float * s = st + (size_t)32*kb*nq16;
+            const int nr = nk - 32*kb < 32 ? nk - 32*kb : 32;
+            const char * rows[32];
+            int im = now.first[kb];
+            const int n_missing = now.first[nkb];
+            for (int i = 0; i < 32; ++i) {
+                if (i >= nr) { rows[i] = zeros; continue; }
+                int & at = now.at[32*kb + i];
+                if (at < 0) {
+                    at = unused[--n_unused];
+                    if (im + 3 < n_missing) attn_ask_for(now.missing[im + 3], nb, true);
+                    attn_convert(now.missing[im++], nb, copies + at*size_row);
+                }
+                rows[i] = copies + at*size_row;
+            }
+            attn_row_tiles(rows, nb, kt, vt + (size_t)kb*2*nb*1024);
+            attn_scores(kt, qt, nb, nqb, s, nq16, now.missing + im, kb + 1 < nkb ? now.first[kb + 2] - im : 0);
+            // the scores of the rows that are there, and the largest one of each query row
+            for (int b = 0; b < nqb; ++b) {
+                __m512 vm = _mm512_loadu_ps(M + 16*b);
+                for (int i = 0; i < nr; ++i) {
+                    float * si = s + (size_t)i*nq16 + 16*b;
+                    const __m512 v = _mm512_mul_ps(vscale, _mm512_loadu_ps(si));
+                    _mm512_storeu_ps(si, v);
+                    vm = _mm512_max_ps(vm, v);
+                }
+                _mm512_storeu_ps(M + 16*b, vm);
+            }
+        }
+        // the copies have done their work for this token: what the next one reads, whose rows come in meanwhile
+        listed = t + 1 < n_tok && plan(t + 1, now, next);
+        const int n_ahead = t + 1 < n_tok ? next.first[(next.n + 31)/32] : 0;
+        attn_weights(st, nq16, nk, 2*nkb, nqb, M, S, pb, 64L*nkb);
+        attn_factors(nq, M, S, sinks, f);
+        attn_values(pb, 64L*nkb, vt, nkb, 2*nb, nq, f, out_t, stride_out, next.missing, n_ahead);
+        cur = 1 - cur;
+    }
     _tile_release();
+    g_attn_listed.fetch_add(n_listed, std::memory_order_relaxed);
+    g_attn_converted.fetch_add(n_converted, std::memory_order_relaxed);
+}
+
+void iqk_amx_flash_attn(int D, int nq, int n, const float * q, long stride_q, const void * kv, long stride_kv,
+                        const int * idx, const uint16_t * mask, const float * sinks, float scale,
+                        float * out, long stride_out) {
+    iqk_amx_flash_attn_tokens(D, nq, n, 1, q, stride_q, 0, kv, stride_kv, INT32_MAX, nullptr, 0, idx, 0, mask, 0, sinks, scale, out, stride_out, 0);
 }
 
 // ----------------------------------------------------------------------------------------------------------
@@ -1091,6 +1202,10 @@ void iqk_amx_attn_enable(int on) {
     g_attn_forced.store(on < 0 ? -1 : on ? 1 : 0, std::memory_order_relaxed);
 }
 
+void iqk_amx_attn_reuse(int on) {
+    g_attn_reuse.store(on < 0 ? -1 : on ? 1 : 0, std::memory_order_relaxed);
+}
+
 int iqk_amx_attn_fits(int type_k, int type_v, int same_rows, int Dk, int Dv, float softcap) {
     return type_k == GGML_TYPE_F16 && type_v == GGML_TYPE_F16 && same_rows && Dk == Dv && Dk >= 32 && Dk%32 == 0 && !(softcap > 0);
 }
@@ -1137,6 +1252,8 @@ void iqk_amx_from_float(const float *, void *, int64_t) {}
 bool iqk_amx_mul_mat(long, long, long, int, const void *, long, const void *, long, float *, long, int, int) { return false; }
 int  iqk_amx_attn(void) { return 0; }
 void iqk_amx_attn_enable(int) {}
+void iqk_amx_attn_reuse(int) {}
+long iqk_amx_attn_rows(int) { return 0; }
 int  iqk_amx_experts(void) { return 0; }
 long iqk_amx_experts_weights_size(int, int) { return 0; }
 long iqk_amx_experts_tokens_size(int) { return 0; }
@@ -1155,5 +1272,8 @@ void   iqk_amx_tiles_begin(void) {}
 void   iqk_amx_tiles_end(void) {}
 void iqk_amx_flash_attn(int, int, int, const float *, long, const void *, long, const int *, const uint16_t *, const float *,
                         float, float *, long) {}
+void iqk_amx_flash_attn_tokens(int, int, int, int, const float *, long, long, const void *, long, int, const void *, long,
+                               const int *, long, const uint16_t *, long,
+                               const float *, float, float *, long, long) {}
 
 #endif
