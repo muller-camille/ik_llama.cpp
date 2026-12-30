@@ -144,7 +144,7 @@ One line per change. The figures are tokens per second with `rhel8-b5379` after 
 | Loading | The GGUF files of upstream llama.cpp load as they are, engram table and DSpark draft included | | |
 | Draft | The DSpark draft with its own settings (4 tokens at most, stopped at the first one it is less than 75% sure of): five other settings were measured, none is faster | after a short prompt, 30.4 with it (`rhel8-b5399`) and 23.1 without (`rhel8-b5397`) | `SPEC`, `DRAFT=` |
 | Tools | The time of every kind of node, and how fast the weights are read | | `GGML_PROFILE=1` |
-| Packages | CPU-only builds for RHEL 8 (`avx2`, `avx512`, `avx512-bf16`) with the scripts | | |
+| Packages | A CPU-only build for RHEL 8 with the scripts, for Sapphire Rapids, Zen 4 and newer (`avx512-bf16`; up to `rhel8-b5482` also `avx2` and `avx512`) | | |
 
 What each change does, how it was checked and what else was measured: [docs/deepseek/changes.md](docs/deepseek/changes.md). What each release changed, with the charts of the speed release by release: [docs/deepseek/releases.md](docs/deepseek/releases.md).
 

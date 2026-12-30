@@ -1,8 +1,9 @@
 name: Release (RHEL 8, CPU)
 
 # CPU-only Linux x64 release for RHEL 8.10, built on Enterprise Linux 8 (glibc 2.28).
-# The kernels are selected at compile time, so there is one static build per CPU level
-# and a launcher that starts the one matching the machine.
+# The kernels are selected at compile time. The package holds one static build, for the processors this fork is used
+# on (Sapphire Rapids, Zen 4 and newer), and a launcher that says so on another one. The builds for avx2 and avx512
+# were left out after rhel8-b5482: another entry in the matrix below brings one back, IK_LLAMA_VARIANT starts it.
 
 on:
   workflow_dispatch:
@@ -52,14 +53,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # x86-64-v3: Haswell, Zen 1 and newer
-          - variant: avx2
-            arch: '-march=x86-64-v3'
-            defines: ''
-          # Cascade Lake, Ice Lake, Zen 4 and newer
-          - variant: avx512
-            arch: '-march=x86-64-v4 -mavx512vnni'
-            defines: '-DGGML_AVX512=ON -DGGML_AVX512_VNNI=ON'
           # Sapphire Rapids, Zen 4 and newer; the VPOPCNTDQ paths also use BITALG
           - variant: avx512-bf16
             arch: '-march=x86-64-v4 -mavx512vnni -mavx512vbmi -mavx512bf16 -mavx512vpopcntdq -mavx512bitalg'
@@ -164,25 +157,24 @@ jobs:
 
           cat > launcher <<'EOF'
           #!/bin/bash
-          # Starts the build of this tool that matches the CPU.
-          # IK_LLAMA_VARIANT=avx2|avx512|avx512-bf16 overrides the choice.
+          # Starts the build of this tool: the package has one, avx512-bf16, for Sapphire Rapids, Zen 4 and newer.
+          # IK_LLAMA_VARIANT=<folder> starts the build in another folder next to it.
           dir="$(dirname "$(readlink -f "$0")")"
           tool="$(basename "$0")"
-          flags=" $(grep -m1 '^flags' /proc/cpuinfo) "
-          has() { for f in "$@"; do [[ $flags == *" $f "* ]] || return 1; done; }
           variant="${IK_LLAMA_VARIANT:-}"
           if [[ -z $variant ]]; then
-              if ! has avx2 fma f16c bmi1 bmi2 abm movbe; then
-                  echo "$tool: this CPU has no AVX2, no build in this package runs on it" >&2
-                  exit 1
-              fi
-              variant=avx2
-              if has avx512f avx512bw avx512dq avx512vl avx512cd avx512_vnni; then
-                  variant=avx512
-                  if has avx512vbmi avx512_bf16 avx512_vpopcntdq avx512_bitalg; then
-                      variant=avx512-bf16
+              variant=avx512-bf16
+              flags=" $(grep -m1 '^flags' /proc/cpuinfo) "
+              for f in avx512f avx512bw avx512dq avx512vl avx512cd avx512_vnni avx512vbmi avx512_bf16 avx512_vpopcntdq avx512_bitalg; do
+                  if [[ $flags != *" $f "* ]]; then
+                      echo "$tool: this CPU has no $f, the build in this package does not run on it" >&2
+                      exit 1
                   fi
-              fi
+              done
+          fi
+          if [[ ! -x $dir/$variant/$tool ]]; then
+              echo "$tool: no build named $variant in this package (IK_LLAMA_VARIANT)" >&2
+              exit 1
           fi
           exec "$dir/$variant/$tool" "$@"
           EOF
@@ -209,12 +201,18 @@ jobs:
               echo
               grep -E 'system_info|eval time' /tmp/err.log
           }
-          run avx2
-          # the runner CPU decides which of the AVX-512 builds can be run here
-          if has avx512f avx512bw avx512dq avx512vl avx512cd avx512_vnni; then run avx512; else echo "::warning::avx512 build not run, the runner CPU has no AVX-512 VNNI"; fi
-          if has avx512f avx512bw avx512dq avx512vl avx512cd avx512_vnni avx512vbmi avx512_bf16 avx512_vpopcntdq avx512_bitalg; then run avx512-bf16; else echo "::warning::avx512-bf16 build not run, the runner CPU has no AVX-512 BF16"; fi
           echo "=== scripts"
           for s in *.sh; do bash -n "$s" && echo "$s: syntax ok"; done
+          echo "=== launcher, a build that is not there"
+          if IK_LLAMA_VARIANT=none ./llama-server --version; then exit 1; fi
+          # the runner CPU decides whether the build can be run here
+          if ! has avx512f avx512bw avx512dq avx512vl avx512cd avx512_vnni avx512vbmi avx512_bf16 avx512_vpopcntdq avx512_bitalg; then
+              echo "::warning::the package was not run, the runner CPU has no AVX-512 BF16"
+              echo "=== launcher, a CPU without AVX-512 BF16"
+              if ./llama-server --version; then exit 1; fi
+              exit 0
+          fi
+          run avx512-bf16
           echo "=== launcher"
           ./llama-server --version
           ./llama-cli -m /pkg/stories15M-q4_0.gguf -p "Once upon a time" -n 8 --no-warmup -t 2 < /dev/null 2> /tmp/err.log
@@ -302,6 +300,7 @@ jobs:
           curl -fsSL --retry 3 -o pkg/stories15M-q4_0.gguf "$TEST_MODEL_URL"
           docker run --rm -i -v "$PWD/pkg:/pkg:ro" -w "/pkg/ik_llama-${TAG}" -e TAG -e NODE_VERSION -e DSH_VERSION "$TEST_IMAGE" bash -e -s <<'EOF'
           cat /etc/redhat-release
+          ./llama-server --version || { echo "::error::the runner CPU cannot run the package, start the job again"; exit 1; }
           curl -fsSL --retry 3 "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz" | tar -xz -C /opt
           export PATH="/opt/node-v${NODE_VERSION}-linux-x64/bin:$PATH"
           node --version

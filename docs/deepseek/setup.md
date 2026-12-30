@@ -4,7 +4,7 @@
 
 ## The packages
 
-The [releases](https://github.com/muller-camille/ik_llama.cpp/releases) named `rhel8-b<number>` are CPU-only builds for RHEL 8.10 (Linux x64, glibc 2.28). A package holds three static builds (`avx2`, `avx512`, `avx512-bf16`) and launchers that start the one matching the CPU; nothing has to be installed. The workflow is `.github/workflows/release-rhel8.yml`.
+The [releases](https://github.com/muller-camille/ik_llama.cpp/releases) named `rhel8-b<number>` are CPU-only builds for RHEL 8.10 (Linux x64, glibc 2.28). A package holds one static build, `avx512-bf16`, for Sapphire Rapids, Zen 4 and newer, and launchers that start it; nothing has to be installed. The packages up to `rhel8-b5482` also hold builds for older processors (`avx2`, `avx512`). The workflow is `.github/workflows/release-rhel8.yml`.
 
 ```
 curl -L -O https://github.com/muller-camille/ik_llama.cpp/releases/download/rhel8-b5379/ik_llama-rhel8-b5379-bin-rhel8-x64.tar.gz
@@ -32,8 +32,8 @@ What the notes of every release used to say; the notes now hold only what a rele
 
 A package is a CPU-only build for RHEL 8.10 (Linux x64, glibc 2.28), without a GPU backend:
 
-- Three static builds: `avx2` (Haswell, Zen 1 and newer), `avx512` (Cascade Lake, Ice Lake, Zen 4 and newer), `avx512-bf16` (Sapphire Rapids, Zen 4 and newer).
-- `llama-server`, `llama-cli`, ... in the top directory are launchers: they start the build that matches the CPU. Set `IK_LLAMA_VARIANT` to pick one by hand.
+- One static build: `avx512-bf16` (Sapphire Rapids, Zen 4 and newer). Up to `rhel8-b5482` there were two more: `avx2` (Haswell, Zen 1 and newer) and `avx512` (Cascade Lake, Ice Lake, Zen 4 and newer).
+- `llama-server`, `llama-cli`, ... in the top directory are launchers: they start that build, or say what the CPU lacks. A line `IK_LLAMA_VARIANT=avx512-bf16` in `~/.deepseek.conf` can stay.
 - No extra packages are needed, the OpenMP runtime is in `lib/`.
 - A build made on the machine itself with `-DGGML_NATIVE=ON` can still be faster.
 
