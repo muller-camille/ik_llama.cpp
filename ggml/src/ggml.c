@@ -11631,6 +11631,16 @@ int64_t ggml_hc_proj_sum_offset(int64_t M, int64_t T) {
     return GGML_PAD(M*T, 16); // the sum starts on a cache line of its own
 }
 
+// GGML_HC_JOIN=0 in the environment: the streams are all written before they are read, to compare
+static bool ggml_hc_join_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_HC_JOIN");
+        enabled = !(env && strcmp(env, "0") == 0);
+    }
+    return enabled;
+}
+
 struct ggml_tensor * ggml_hc_proj(
             struct ggml_context * ctx,
             struct ggml_tensor  * fn,
@@ -11657,19 +11667,13 @@ struct ggml_tensor * ggml_hc_proj(
     result->src[0] = fn;
     result->src[1] = x;
     result->src[2] = pre;
+    if (x->op == GGML_OP_HC_POST && ggml_hc_join_enabled()) {
+        // what x is made from has to be in memory until this node is computed: see ggml_hc_joined_proj()
+        for (int i = 0; i < 4; ++i) result->src[3 + i] = x->src[i];
+    }
     memcpy(result->op_params, &eps, sizeof(eps));
 
     return result;
-}
-
-// GGML_HC_JOIN=0 in the environment: the streams of a batch are all written before they are read, to compare
-static bool ggml_hc_join_enabled(void) {
-    static int enabled = -1;
-    if (enabled < 0) {
-        const char * env = getenv("GGML_HC_JOIN");
-        enabled = !(env && strcmp(env, "0") == 0);
-    }
-    return enabled;
 }
 
 bool ggml_hc_proj_tokens_fits(const struct ggml_tensor * fn, const struct ggml_tensor * x) {
@@ -11686,10 +11690,6 @@ struct ggml_tensor * ggml_hc_proj_tokens(
     GGML_ASSERT(ggml_hc_proj_tokens_fits(fn, x));
     struct ggml_tensor * result = ggml_hc_proj(ctx, fn, x, pre, eps);
     result->op_params[1] = 1;
-    if (x->op == GGML_OP_HC_POST && ggml_hc_join_enabled()) {
-        // what x is made from has to be in memory until this node is computed: see ggml_hc_joined_proj()
-        for (int i = 0; i < 4; ++i) result->src[3 + i] = x->src[i];
-    }
     return result;
 }
 
@@ -11698,15 +11698,16 @@ static inline bool ggml_hc_proj_by_tokens(const struct ggml_tensor * node) {
     return node->op_params[1] != 0;
 }
 
-// The hc_proj by tokens that is the next node computed after node i, an hc_post, and reads its result: i if there is none.
-// It has the inputs of the hc_post among its own, so nothing was put in their place.
+// The hc_proj that is the next node computed after node i, an hc_post, and reads its result: i if there is none, or none that
+// can write it on the way. It has the inputs of the hc_post among its own, so nothing was put in their place.
 static int ggml_hc_joined_proj(const struct ggml_cgraph * cgraph, int i) {
     const struct ggml_tensor * node = cgraph->nodes[i];
     int j = i + 1;
     while (j < cgraph->n_nodes && ggml_is_noop(cgraph->nodes[j])) ++j;
     if (node->op != GGML_OP_HC_POST || j >= cgraph->n_nodes) return i;
     const struct ggml_tensor * proj = cgraph->nodes[j];
-    if (proj->op != GGML_OP_HC_PROJ || !ggml_hc_proj_by_tokens(proj) || proj->src[1] != node) return i;
+    if (proj->op != GGML_OP_HC_PROJ || proj->src[1] != node) return i;
+    if (!ggml_hc_proj_by_tokens(proj) && !iqk_hc_proj_parts_fits(node->ne[0], node->ne[1], proj->src[0]->ne[1])) return i;
     for (int k = 0; k < 4; ++k) {
         if (!proj->src[3 + k] || proj->src[3 + k] != node->src[k]) return i;
     }
@@ -27511,29 +27512,29 @@ static void ggml_compute_forward_hc_proj_f32(
     const int64_t T   = x->ne[2];
     const int     M   = fn->ne[1];
 
+    struct iqk_hc_streams make;
+    if (post) {
+        const struct ggml_tensor * in = post->src[0], * p = post->src[1], * res = post->src[2], * comb = post->src[3];
+        GGML_ASSERT(in->type == GGML_TYPE_F32 && p->type == GGML_TYPE_F32 && res->type == GGML_TYPE_F32 && comb->type == GGML_TYPE_F32);
+        GGML_ASSERT(in->nb[0] == sizeof(float) && p->nb[0] == sizeof(float) && res->nb[0] == sizeof(float));
+        GGML_ASSERT(comb->nb[0] == sizeof(float) && comb->nb[1] == S*sizeof(float));
+        make.in   = (const char *)in->data;   make.in_nb1   = in->nb[1];
+        make.post = (const char *)p->data;    make.post_nb1 = p->nb[1];
+        make.comb = (const char *)comb->data; make.comb_nb2 = comb->nb[2];
+        make.res  = (const char *)res->data;  make.res_nb1  = res->nb[1]; make.res_nb2 = res->nb[2];
+    }
+
     if (ggml_hc_proj_by_tokens(dst)) {
         const size_t size = iqk_hc_proj_tokens_work_size();
         GGML_ASSERT(params->wsize >= nth*size + 64);
         float eps;
         memcpy(&eps, dst->op_params, sizeof(float));
-        struct iqk_hc_streams make;
-        if (post) {
-            const struct ggml_tensor * in = post->src[0], * p = post->src[1], * res = post->src[2], * comb = post->src[3];
-            GGML_ASSERT(in->type == GGML_TYPE_F32 && p->type == GGML_TYPE_F32 && res->type == GGML_TYPE_F32 && comb->type == GGML_TYPE_F32);
-            GGML_ASSERT(in->nb[0] == sizeof(float) && p->nb[0] == sizeof(float) && res->nb[0] == sizeof(float));
-            GGML_ASSERT(comb->nb[0] == sizeof(float) && comb->nb[1] == S*sizeof(float));
-            make.in   = (const char *)in->data;   make.in_nb1   = in->nb[1];
-            make.post = (const char *)p->data;    make.post_nb1 = p->nb[1];
-            make.comb = (const char *)comb->data; make.comb_nb2 = comb->nb[2];
-            make.res  = (const char *)res->data;  make.res_nb1  = res->nb[1]; make.res_nb2 = res->nb[2];
-        }
         iqk_hc_proj_tokens(ne0, S, T, (const char *)ggml_numa_local(fn->data, ith), fn->nb[1], (float *)x->data,
                 pre ? (const char *)pre->data : NULL, pre ? pre->nb[1] : 0, eps, (float *)dst->data,
                 pre ? (float *)dst->data + ggml_hc_proj_sum_offset(M, T) : NULL,
                 (char *)GGML_PAD((uintptr_t)params->wdata, 64) + ith*size, ith, nth, post ? &make : NULL);
         return;
     }
-    GGML_ASSERT(!post);
 
     const size_t part_size = ggml_hc_proj_part_size(M, T);
     GGML_ASSERT(params->wsize >= nth*part_size*sizeof(double));
@@ -27541,6 +27542,13 @@ static void ggml_compute_forward_hc_proj_f32(
 
     int first, last;
     ggml_hc_slice(ne0, ith, nth, &first, &last);
+    if (iqk_hc_proj_parts_fits(ne0, S, M)) {
+        iqk_hc_proj_parts(ne0, first, last, T, (const char *)ggml_numa_local(fn->data, ith), fn->nb[1], (float *)x->data,
+                pre ? (const char *)pre->data : NULL, pre ? pre->nb[1] : 0, part,
+                pre ? (float *)dst->data + ggml_hc_proj_sum_offset(M, T) : NULL, post ? &make : NULL);
+        return;
+    }
+    GGML_ASSERT(!post);
     const int n = last - first;
     if (n <= 0) {
         memset(part, 0, T*(M + 1)*sizeof(double));
@@ -32770,6 +32778,18 @@ static bool ggml_serial_nodes_enabled(void) {
     return enabled;
 }
 
+// The norm of the few tokens of a draft, long rows: a thread for each row. The values come from the caches of all the threads,
+// which wrote a slice each, and thread 0 took 20 us to fetch those of 3 tokens of 5120 (rhel8-b5489), much more than a barrier.
+// With one token there is one row, and one thread. GGML_SHARE_NORMS=0 in the environment: thread 0 alone, as before.
+static bool ggml_norm_by_rows(const struct ggml_tensor * node, int nth) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_SHARE_NORMS");
+        enabled = !(env && strcmp(env, "0") == 0);
+    }
+    return enabled && nth >= 8 && node->ne[0] >= 4096 && ggml_nrows(node) >= 2;
+}
+
 // Nodes that thread 0 computes alone. The other threads skip them without meeting at a barrier: with 64 threads
 // on two sockets a barrier costs about 3 us, more than such a node. They only wait, before the next node they
 // take part in, until thread 0 got there (ggml_compute_state_shared.serial_node).
@@ -32789,9 +32809,10 @@ static inline bool ggml_node_is_serial(const struct ggml_tensor * node, int nth)
         case GGML_OP_SQRT:
         case GGML_OP_CLAMP:
         case GGML_OP_FILL:
+            return ggml_nelements(node) <= 32768;
         case GGML_OP_RMS_NORM:
         case GGML_OP_FUSED_RMS_NORM:
-            return ggml_nelements(node) <= 32768;
+            return ggml_nelements(node) <= 32768 && !ggml_norm_by_rows(node, nth);
         case GGML_OP_HC_POST:
             // Not the 20480 values of the streams of a DeepSeek-V4 token: when their turn comes they are in no
             // cache any more, and one thread waits for the memory much longer than 32 threads do.
@@ -33199,10 +33220,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             }
         }
 
-        if (node->op == GGML_OP_HC_PROJ && !ggml_hc_proj_by_tokens(node)) {
+        // the hc_proj that was computed here, by itself or with the hc_post before it
+        struct ggml_tensor * proj = node->op == GGML_OP_HC_POST ? cgraph->nodes[node_n] : node;
+        if (proj->op == GGML_OP_HC_PROJ && !ggml_hc_proj_by_tokens(proj)) {
             // the threads left partial results: thread 0 adds them up, the way it computes a serial node
             if (state->ith == 0) {
-                ggml_compute_forward_hc_proj_tail(&params, node);
+                ggml_compute_forward_hc_proj_tail(&params, proj);
                 if (prof_time) {
                     const int64_t t = ggml_prof_ns();
                     prof_time[prof_node].work_ns += t - prof_t;

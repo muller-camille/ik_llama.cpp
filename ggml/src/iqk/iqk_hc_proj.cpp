@@ -48,6 +48,21 @@ std::atomic<int> g_batch{0};
 
 }
 
+static std::atomic<int> g_parts{-1};
+
+void iqk_hc_parts(int on) {
+    g_parts = on;
+}
+
+[[maybe_unused]] static bool parts_wanted() {
+    static const bool env_on = [] {
+        const char * env = getenv("GGML_HC_PARTS");
+        return !(env && env[0] == '0');
+    }();
+    const int on = g_parts.load(std::memory_order_relaxed);
+    return on >= 0 ? on != 0 : env_on;
+}
+
 void iqk_hc_batch(int n_tokens) {
     g_batch = std::min(std::max(n_tokens, 0), k_tokens_max);
 }
@@ -92,23 +107,23 @@ inline void add_products(const float * x, float scale, const float * w, float * 
 }
 
 // y = the sum over the streams s of p[s]*x[s], as iqk_mul_multi_add
-inline void collapse(int ne0, int S, const float * x, const float * p, float * y) {
+inline void collapse(int ne0, int first, int last, int S, const float * x, const float * p, float * y) {
     const __m512 p0 = _mm512_set1_ps(p[0]);
-    for (int k = 0; k < ne0; k += 16) {
+    for (int k = first; k < last; k += 16) {
         __m512 v = _mm512_mul_ps(_mm512_loadu_ps(x + k), p0);
         for (int s = 1; s < S; ++s) v = _mm512_fmadd_ps(_mm512_loadu_ps(x + (size_t)s*ne0 + k), _mm512_set1_ps(p[s]), v);
         _mm512_storeu_ps(y + k, v);
     }
 }
 
-// The 4 streams of a token as ggml_hc_post_token_f32() in ggml.c writes them, and their collapse into y if there is a p.
-// The values of a column are all read before one is written, so res can be x.
-inline void make_streams(int ne0, const float * in, const float * post, const float * comb, const char * res, size_t res_nb1,
+// The 4 streams of a token as ggml_hc_post_token_f32() in ggml.c writes them, and their collapse into y if there is a p: the
+// elements [first, last) of each. The values of a column are all read before one is written, so res can be x.
+inline void make_streams(int ne0, int first, int last, const float * in, const float * post, const float * comb, const char * res, size_t res_nb1,
         float * x, const float * p, float * y) {
     constexpr int S = 4;
     const float * r0 = (const float *)res, * r1 = (const float *)(res + res_nb1);
     const float * r2 = (const float *)(res + 2*res_nb1), * r3 = (const float *)(res + 3*res_nb1);
-    for (int k = 0; k < ne0; k += 16) {
+    for (int k = first; k < last; k += 16) {
         const __m512 v  = _mm512_loadu_ps(in + k);
         const __m512 a0 = _mm512_loadu_ps(r0 + k), a1 = _mm512_loadu_ps(r1 + k), a2 = _mm512_loadu_ps(r2 + k), a3 = _mm512_loadu_ps(r3 + k);
         __m512 d[S];
@@ -156,12 +171,12 @@ void iqk_hc_proj_tokens(int ne0, int S, int64_t T, const char * fn, size_t fn_nb
             const float * pt = sum ? (const float *)(pre + i*pre_nb1) : nullptr;
             float       * st = sum ? sum + i*ne0 : nullptr;
             if (make) {
-                make_streams(ne0, (const float *)(make->in + i*make->in_nb1), (const float *)(make->post + i*make->post_nb1),
+                make_streams(ne0, 0, ne0, (const float *)(make->in + i*make->in_nb1), (const float *)(make->post + i*make->post_nb1),
                         (const float *)(make->comb + i*make->comb_nb2), make->res + i*make->res_nb2, make->res_nb1, xt, pt, st);
             }
             const float mean = sum_sq(n, xt)/(int64_t)n;
             scale[t] = 1.0f/sqrtf(mean + eps);
-            if (sum && !make) collapse(ne0, S, xt, pt, st);
+            if (sum && !make) collapse(ne0, 0, ne0, S, xt, pt, st);
         }
         // -0.0f is what the first product can be added to and stay as it is, a zero with its sign too
         for (size_t i = 0; i < (size_t)16*k_rows*nt; i += 16) _mm512_store_ps(acc + i, _mm512_set1_ps(-0.0f));
@@ -185,8 +200,139 @@ void iqk_hc_proj_tokens(int ne0, int S, int64_t T, const char * fn, size_t fn_nb
     }
 }
 
+namespace {
+
+// ggml_vec_sum_sq_f32, for a multiple of 16 values
+inline double sum_sq_16(int n, const float * x) {
+    double s = sum_sq(n & ~31, x);
+    for (int i = n & ~31; i < n; ++i) s += (double)(x[i]*x[i]);
+    return s;
+}
+
+// 16 values of 16 rows, stride bytes apart, turned into 16 columns
+inline void transpose_16(const char * p, size_t stride, __m512 * c) {
+    __m512 r[16], t[16];
+    for (int i = 0; i < 16; ++i) r[i] = _mm512_loadu_ps((const float *)(p + i*stride));
+    for (int i = 0; i < 16; i += 2) {
+        t[i + 0] = _mm512_unpacklo_ps(r[i], r[i + 1]);
+        t[i + 1] = _mm512_unpackhi_ps(r[i], r[i + 1]);
+    }
+    for (int i = 0; i < 16; i += 4) {
+        r[i + 0] = _mm512_castpd_ps(_mm512_unpacklo_pd(_mm512_castps_pd(t[i + 0]), _mm512_castps_pd(t[i + 2])));
+        r[i + 1] = _mm512_castpd_ps(_mm512_unpackhi_pd(_mm512_castps_pd(t[i + 0]), _mm512_castps_pd(t[i + 2])));
+        r[i + 2] = _mm512_castpd_ps(_mm512_unpacklo_pd(_mm512_castps_pd(t[i + 1]), _mm512_castps_pd(t[i + 3])));
+        r[i + 3] = _mm512_castpd_ps(_mm512_unpackhi_pd(_mm512_castps_pd(t[i + 1]), _mm512_castps_pd(t[i + 3])));
+    }
+    // r[4*g + k]: the columns k, k + 4, k + 8 and k + 12 of the rows 4*g to 4*g + 3
+    for (int k = 0; k < 4; ++k) {
+        const __m512 a = _mm512_shuffle_f32x4(r[k], r[4 + k], 0x88), b = _mm512_shuffle_f32x4(r[8 + k], r[12 + k], 0x88);
+        const __m512 d = _mm512_shuffle_f32x4(r[k], r[4 + k], 0xdd), e = _mm512_shuffle_f32x4(r[8 + k], r[12 + k], 0xdd);
+        c[k +  0] = _mm512_shuffle_f32x4(a, b, 0x88);
+        c[k +  8] = _mm512_shuffle_f32x4(a, b, 0xdd);
+        c[k +  4] = _mm512_shuffle_f32x4(d, e, 0x88);
+        c[k + 12] = _mm512_shuffle_f32x4(d, e, 0xdd);
+    }
+}
+
+// d[r] = the sum of the first n columns of rows m[0..6), 64 at a time in 4 registers each, as ggml_vec_dot_f32
+inline void dots_6(int n, const char * w, size_t nb1, const float * x, float * d) {
+    constexpr int R = 6;
+    __m512 a[R][4];
+    for (int r = 0; r < R; ++r) for (int j = 0; j < 4; ++j) a[r][j] = _mm512_setzero_ps();
+    for (int i = 0; i < n; i += 64) {
+        const __m512 x0 = _mm512_loadu_ps(x + i), x1 = _mm512_loadu_ps(x + i + 16), x2 = _mm512_loadu_ps(x + i + 32), x3 = _mm512_loadu_ps(x + i + 48);
+        _Pragma("GCC unroll 6")
+        for (int r = 0; r < R; ++r) {
+            const float * wr = (const float *)(w + r*nb1) + i;
+            a[r][0] = _mm512_fmadd_ps(x0, _mm512_loadu_ps(wr), a[r][0]);
+            a[r][1] = _mm512_fmadd_ps(x1, _mm512_loadu_ps(wr + 16), a[r][1]);
+            a[r][2] = _mm512_fmadd_ps(x2, _mm512_loadu_ps(wr + 32), a[r][2]);
+            a[r][3] = _mm512_fmadd_ps(x3, _mm512_loadu_ps(wr + 48), a[r][3]);
+        }
+    }
+    for (int r = 0; r < R; ++r) {
+        d[r] = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a[r][0], a[r][2]), _mm512_add_ps(a[r][1], a[r][3])));
+    }
+}
+
+}
+
+bool iqk_hc_proj_parts_fits(int64_t ne0, int64_t S, int64_t M) {
+    return S == 4 && M == k_rows && ne0%16 == 0 && parts_wanted();
+}
+
+void iqk_hc_proj_parts(int ne0, int first, int last, int64_t T, const char * fn, size_t fn_nb1, float * x, const char * pre, size_t pre_nb1,
+        double * part, float * sum, const struct iqk_hc_streams * make) {
+    constexpr int S = 4, M = k_rows;
+    const int n = last - first, n64 = n & ~63, n_left = n - n64;
+    for (int64_t t = 0; t < T*(M + 1); ++t) part[t] = 0.0;
+    if (n <= 0) return;
+    // The weights of the thread are 24 short runs per stream, which no hardware prefetcher follows: those of a stream are
+    // asked for while the one before it is computed.
+    const auto weights = [&] (int s, int m) { return fn + m*fn_nb1 + ((size_t)s*ne0 + first)*sizeof(float); };
+    const auto ask = [&] (int s, int m0, int m1) {
+        for (int m = m0; s < S && m < m1; ++m) {
+            const char * p = weights(s, m);
+            for (size_t i = 0; i < n*sizeof(float); i += 64) _mm_prefetch(p + i, _MM_HINT_T0);
+        }
+    };
+    ask(0, 0, M);
+    for (int64_t t = 0; t < T; ++t) {
+        float       * xt = x + (size_t)t*S*ne0;
+        const float * pt = sum ? (const float *)(pre + t*pre_nb1) : nullptr;
+        float       * st = sum ? sum + (size_t)t*ne0 : nullptr;
+        if (make) {
+            make_streams(ne0, first, last, (const float *)(make->in + t*make->in_nb1), (const float *)(make->post + t*make->post_nb1),
+                    (const float *)(make->comb + t*make->comb_nb2), make->res + t*make->res_nb2, make->res_nb1, xt, pt, st);
+        } else if (sum) {
+            collapse(ne0, first, last, S, xt, pt, st);
+        }
+    }
+    // The last columns, fewer than 64 for each stream, are added one after the other. By rows that is a chain of up to 48
+    // additions for each of them; here one column gives its product to all the rows at once, in the same order.
+    __m512 left[48][2];
+    for (int s = 0; s < S; ++s) {
+        for (int i = 0; i < n_left; i += 16) {
+            __m512 c[16];
+            transpose_16(weights(s, 0) + (n64 + i)*sizeof(float), fn_nb1, c);
+            for (int k = 0; k < 16; ++k) left[i + k][0] = c[k];
+            // the rows 8 to 23, of which the first 8 are there already
+            transpose_16(weights(s, 8) + (n64 + i)*sizeof(float), fn_nb1, c);
+            for (int k = 0; k < 16; ++k) left[i + k][1] = c[k];
+        }
+        for (int64_t t = 0; t < T; ++t) {
+            const float * xs = x + ((size_t)t*S + s)*ne0 + first;
+            double      * pt = part + t*(M + 1);
+            alignas(64) float d[M];
+            for (int m = 0; m < M; m += 6) {
+                dots_6(n64, weights(s, m), fn_nb1, xs, d + m);
+                if (t == 0) ask(s + 1, m, m + 6);
+            }
+            __m512 d0 = _mm512_load_ps(d), d1 = _mm512_loadu_ps(d + 8);
+            for (int i = 0; i < n_left; ++i) {
+                // A product, then a sum, each one rounded: the compiler must not make one operation of the two
+                const __m512 v = _mm512_set1_ps(xs[n64 + i]);
+                __m512 p0 = _mm512_mul_ps(v, left[i][0]), p1 = _mm512_mul_ps(v, left[i][1]);
+                __asm__("" : "+v"(p0), "+v"(p1));
+                d0 = _mm512_add_ps(d0, p0);
+                d1 = _mm512_add_ps(d1, p1);
+            }
+            _mm512_store_ps(d, d0);
+            _mm256_store_ps(d + 16, _mm512_extractf32x8_ps(d1, 1));
+            for (int m = 0; m < M; m += 8) {
+                _mm512_storeu_pd(pt + m, _mm512_add_pd(_mm512_loadu_pd(pt + m), _mm512_cvtps_pd(_mm256_load_ps(d + m))));
+            }
+            pt[M] += sum_sq_16(n, xs);
+        }
+    }
+}
+
 #else
 
+bool iqk_hc_proj_parts_fits(int64_t, int64_t, int64_t) { return false; }
+void iqk_hc_proj_parts(int, int, int, int64_t, const char *, size_t, float *, const char *, size_t, double *, float *, const struct iqk_hc_streams *) {
+    GGML_ABORT("iqk_hc_proj_parts called without AVX-512");
+}
 bool iqk_hc_proj_tokens_fits(int64_t, int64_t, int64_t) { return false; }
 size_t iqk_hc_proj_tokens_work_size(void) { return 0; }
 void iqk_hc_proj_tokens(int, int, int64_t, const char *, size_t, float *, const char *, size_t, float, float *, float *, void *, int, int, const struct iqk_hc_streams *) {

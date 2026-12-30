@@ -169,7 +169,7 @@ struct llama_kv_cache {
     // cells of a context of 1,048,576 tokens are 67 MB to read, 5 ms. Empty: not known, the next removal finds them.
     // What gives a cell a position has to call pos_written(), what moves cells or changes positions pos_forget().
     static constexpr uint32_t pos_block = 1024;
-    std::vector<llama_pos> pos_bound;
+    mutable std::vector<llama_pos> pos_bound;
 
     void pos_written(uint32_t i, llama_pos pos) {
         if (!pos_bound.empty()) {
@@ -177,6 +177,71 @@ struct llama_kv_cache {
         }
     }
     void pos_forget() { pos_bound.clear(); }
+
+    // The bounds of all the blocks, found if they are not known: a block with a negative one has no cell in use. False
+    // for a recurrent model, whose cells do not work this way (see cells_seq_rm).
+    bool pos_known() const {
+        if (recurrent) {
+            return false;
+        }
+        const uint32_t n_block = (size + pos_block - 1)/pos_block;
+        if (pos_bound.size() != n_block) {
+            pos_bound.assign(n_block, -1);
+            for (uint32_t i = 0; i < size; ++i) {
+                pos_bound[i/pos_block] = std::max(pos_bound[i/pos_block], cells[i].pos);
+            }
+        }
+        return true;
+    }
+
+    // The largest position of a sequence, 0 if it has none. n_seen: how many cells were gone through, for the test
+    llama_pos cells_seq_pos_max(llama_seq_id seq_id, uint32_t * n_seen = nullptr) const {
+        const bool known = pos_known();
+        llama_pos result = 0;
+        uint32_t  seen   = 0;
+        // from the end, where the last tokens of a conversation are most of the time
+        for (uint32_t b = (size + pos_block - 1)/pos_block; b-- > 0; ) {
+            if (known && pos_bound[b] <= result) {
+                continue;
+            }
+            const uint32_t end = std::min(size, (b + 1)*pos_block);
+            for (uint32_t i = b*pos_block; i < end; ++i) {
+                if (cells[i].pos > result && cells[i].has_seq_id(seq_id)) {
+                    result = cells[i].pos;
+                }
+            }
+            seen += end - b*pos_block;
+        }
+        if (n_seen) *n_seen = seen;
+        return result;
+    }
+
+    // The cells of a sequence, or those in use if it is -1, as ranges [first, second) in rising order, no two of which
+    // touch each other
+    std::vector<std::pair<uint32_t, uint32_t>> cells_seq_ranges(llama_seq_id seq_id, uint32_t * n_seen = nullptr) const {
+        const bool known = pos_known();
+        std::vector<std::pair<uint32_t, uint32_t>> ranges;
+        uint32_t begin = size, seen = 0;
+        for (uint32_t b = 0; b < (size + pos_block - 1)/pos_block; ++b) {
+            const uint32_t end = std::min(size, (b + 1)*pos_block);
+            const bool     any = !known || pos_bound[b] >= 0;
+            for (uint32_t i = b*pos_block; i < end; ++i) {
+                if (any && (seq_id == -1 ? !cells[i].is_empty() : cells[i].has_seq_id(seq_id))) {
+                    if (begin == size) begin = i;
+                } else if (begin != size) {
+                    ranges.emplace_back(begin, i);
+                    begin = size;
+                }
+                if (!any) break;
+            }
+            if (any) seen += end - b*pos_block;
+        }
+        if (begin != size) {
+            ranges.emplace_back(begin, size);
+        }
+        if (n_seen) *n_seen = seen;
+        return ranges;
+    }
 
     // Takes seq_id (all the sequences if it is negative) out of the cells with a position in [p0, p1), p0 >= 0. A cell
     // left without a sequence is free. Returns the first cell that was freed, size if there is none.

@@ -1,5 +1,6 @@
 // llama_kv_cache::cells_seq_rm(), which goes only through the blocks of cells that can hold the positions to remove,
 // against the plain way through all the cells: the same cells, the same count of used ones, the same first free cell.
+// After each removal, cells_seq_pos_max() and cells_seq_ranges(), which skip the blocks without cells in use, as well.
 // And the refused tokens of a draft in a large context: how many cells it looks at.
 
 #include "../src/llama-arch.h"
@@ -67,8 +68,25 @@ static bool same(const llama_kv_cache & a, const llama_kv_cache & b) {
     return true;
 }
 
+static llama_pos plain_pos_max(const llama_kv_cache & cache, llama_seq_id seq_id) {
+    llama_pos result = 0;
+    for (uint32_t i = 0; i < cache.size; ++i) {
+        if (cache.cells[i].has_seq_id(seq_id)) result = std::max(result, cache.cells[i].pos);
+    }
+    return result;
+}
+
+static std::vector<std::pair<uint32_t, uint32_t>> plain_ranges(const llama_kv_cache & cache, llama_seq_id seq_id) {
+    std::vector<std::pair<uint32_t, uint32_t>> r;
+    for (uint32_t i = 0; i < cache.size; ++i) {
+        if (!(seq_id == -1 ? !cache.cells[i].is_empty() : cache.cells[i].has_seq_id(seq_id))) continue;
+        if (!r.empty() && r.back().second == i) r.back().second++; else r.push_back({ i, i + 1 });
+    }
+    return r;
+}
+
 int main() {
-    int n_rm = 0, n_fail = 0;
+    int n_rm = 0, n_fail = 0, n_looks = 0;
     for (int round = 0; round < 60; ++round) {
         const uint32_t size = round%3 == 0 ? rnd(1, 900) : rnd(1000, 9000);
         llama_kv_cache a, b;
@@ -103,6 +121,13 @@ int main() {
             const uint32_t fa = a.cells_seq_rm(who, p0, p1, src), fb = plain_seq_rm(b, who, p0, p1, src);
             if (p1 == std::numeric_limits<llama_pos>::max() && (who == s || who < 0)) next[s] = std::min(next[s], p0);
             ++n_rm;
+            if (rnd(0, 20) == 0) a.pos_forget();
+            for (llama_seq_id q = -1; q < 4; ++q) {
+                ++n_looks;
+                if ((q >= 0 && a.cells_seq_pos_max(q) != plain_pos_max(b, q)) || a.cells_seq_ranges(q) != plain_ranges(b, q)) {
+                    if (n_fail++ < 10) printf("FAILED: %u cells, step %d: the cells of sequence %d\n", size, step, q);
+                }
+            }
             bool bounds = true;
             for (size_t k = 0; k < a.pos_bound.size(); ++k) {
                 for (uint32_t i = k*a.pos_block; i < std::min<uint32_t>(size, (k + 1)*a.pos_block); ++i) bounds = bounds && a.cells[i].pos <= a.pos_bound[k];
@@ -131,8 +156,14 @@ int main() {
         most = std::max(most, seen);
         at += kept;
     }
+    // what a checkpoint looks at: the last tokens for the position, the cells in use for the rest
+    uint32_t seen_max = 0, seen_ranges = 0;
+    const bool looks = c.cells_seq_pos_max(0, &seen_max) == (llama_pos) at - 1 && seen_max <= 2*c.pos_block &&
+        c.cells_seq_ranges(0, &seen_ranges) == std::vector<std::pair<uint32_t, uint32_t>>{ { 0, at } } && seen_ranges < at + c.pos_block;
+    if (!looks) { ++n_fail; printf("FAILED: %u cells looked at for the last position, %u for the ranges\n", seen_max, seen_ranges); }
     const bool few = first_all && most <= 2*c.pos_block && c.used == at;
     if (!few) { ++n_fail; printf("FAILED: up to %u cells looked at for a draft, %u used, %u expected\n", most, c.used, at); }
     printf("%d removals as through all the cells, %d not; for the refused tokens of a draft at most %u of %u cells are looked at\n", n_rm - n_fail, n_fail, most, c.size);
+    printf("%d looks at the cells of a sequence as through all of them; for a checkpoint %u cells for the last position, %u for the ranges\n", n_looks, seen_max, seen_ranges);
     return n_fail ? 1 : 0;
 }

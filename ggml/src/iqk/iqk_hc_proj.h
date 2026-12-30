@@ -37,6 +37,17 @@ void iqk_hc_batch(int n_tokens);
 void iqk_hc_proj_tokens(int ne0, int S, int64_t T, const char * fn, size_t fn_nb1, float * x, const char * pre, size_t pre_nb1,
         float eps, float * mixes, float * sum, void * work, int ith, int nth, const struct iqk_hc_streams * make);
 
+// The same for the few tokens of a decode, where the threads share the elements of every token: this one has the elements
+// [first, last) of each stream, multiples of 16. part holds M + 1 doubles for each token: what these elements give for the
+// products with the M rows, and their sum of squares; the caller adds up those of all the threads. sum gets the elements of
+// the thread. The results are those of the loops with ggml_vec_dot_f32() in ggml.c, bit for bit.
+bool iqk_hc_proj_parts_fits(int64_t ne0, int64_t S, int64_t M);
+void iqk_hc_proj_parts(int ne0, int first, int last, int64_t T, const char * fn, size_t fn_nb1, float * x, const char * pre, size_t pre_nb1,
+        double * part, float * sum, const struct iqk_hc_streams * make);
+
+// For the tests: 0, those loops instead; 1, not them; -1, as GGML_HC_PARTS in the environment says (not them)
+void iqk_hc_parts(int on);
+
 #ifdef __cplusplus
 }
 #endif

@@ -312,6 +312,8 @@ llama_build_and_test(test-tool-args-grammar.cpp WORKING_DIRECTORY ${PROJECT_SOUR
 llama_build_and_test(test-grammar-copy.cpp)
 # the removal of tokens from the cells of a cache, block by block, against going through all of them. No model needed
 llama_build_and_test(test-cells-seq-rm.cpp)
+# the copies that go into a context checkpoint, by several threads
+llama_build_and_test(test-checkpoint-copy.cpp)
 # the graphs of small batches that a context keeps side by side, without a model
 llama_build_and_test(test-graph-slots.cpp)
 llama_build_and_test(test-deepseek-api-fields.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})

@@ -20,6 +20,7 @@
 static int n_fail = 0;
 static int n_hc_tokens = 0;   // cases of hc_proj by tokens, 0 where there is no AVX-512
 static int n_hc_joined = 0;   // ... and of hc_post and hc_proj computed together
+static int n_hc_parts  = 0;   // cases of the kernel for a few tokens
 static std::mt19937 rng(57);
 
 #define CHECK(cond) do { \
@@ -58,6 +59,10 @@ static double max_err(const std::vector<float> & y, const std::vector<double> & 
 
 static const int k_threads[] = { 1, 2, 3, 4, 8 };
 
+static bool same_bits(const float * a, const float * b, size_t n) {
+    return memcmp(a, b, n*sizeof(float)) == 0;
+}
+
 static void test_rms_norm(int n, int n_rows) {
     ggml_init_params ip = { (size_t) 64 << 20, nullptr, false };
     ggml_context * ctx = ggml_init(ip);
@@ -75,10 +80,15 @@ static void test_rms_norm(int n, int n_rows) {
             ref_w[(size_t) r*n + i] = xr[i]*scale*((const float *) w->data)[i];
         }
     }
-    for (int n_threads : k_threads) {
-        const double e1 = max_err(compute(ctx, ggml_rms_norm(ctx, x, eps), n_threads), ref);
-        const double e2 = max_err(compute(ctx, ggml_fused_rms_norm(ctx, x, w, eps), n_threads), ref_w);
-        if (!(e1 < 1e-5 && e2 < 1e-5)) {
+    std::vector<float> one[2];
+    for (int n_threads : { 1, 2, 3, 4, 8, 12 }) {
+        const std::vector<float> y1 = compute(ctx, ggml_rms_norm(ctx, x, eps), n_threads), y2 = compute(ctx, ggml_fused_rms_norm(ctx, x, w, eps), n_threads);
+        const double e1 = max_err(y1, ref);
+        const double e2 = max_err(y2, ref_w);
+        if (n_threads == 1) { one[0] = y1; one[1] = y2; }
+        // whoever computes a row, its values are the same
+        const bool same = same_bits(y1.data(), one[0].data(), y1.size()) && same_bits(y2.data(), one[1].data(), y2.size());
+        if (!(e1 < 1e-5 && e2 < 1e-5) || !same) {
             fprintf(stderr, "FAILED: rms_norm %d x %d, %d threads: %.1e, fused %.1e\n", n, n_rows, n_threads, e1, e2);
             n_fail++;
         }
@@ -211,10 +221,6 @@ static void test_hc_chain(int ne0, int S, int T) {
         }
     }
     ggml_free(ctx);
-}
-
-static bool same_bits(const float * a, const float * b, size_t n) {
-    return memcmp(a, b, n*sizeof(float)) == 0;
 }
 
 // A sum of two tensors and the weighted sum of the experts, for a token and for the few of a draft: whether the threads
@@ -467,9 +473,62 @@ static void test_hc_joined(int ne0, int T) {
     ggml_free(ctx);
 }
 
+// The few tokens of a draft: the kernel of iqk_hc_proj_parts against the loops it stands for, by itself, together with the hc_post
+// before it, and over the streams it starts from. Each number of threads gives them other slices, of any multiple of 16 values.
+static void test_hc_parts(int ne0, int T) {
+    constexpr int S = 4, M = 24;
+    ggml_init_params ip = { (size_t) 32*ne0*S*(T + M) + ((size_t) 16 << 20), nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+    const float eps = 1e-6f;
+    ggml_tensor * fn = rnd(ctx, ne0*S, M, 1, 0.02f), * res = rnd(ctx, ne0, S, T, 2.0f), * in = rnd(ctx, ne0, T);
+    ggml_tensor * post = rnd(ctx, S, T), * comb = rnd(ctx, S, S, T, 0.5f), * pre = rnd(ctx, S, T);
+    // values of very different sizes: the order of the additions shows in the last bits
+    for (int64_t i = 0; i < ggml_nelements(res); ++i) if (rng()%7 == 0) ((float *) res->data)[i] *= std::pow(10.0f, (float) (rng()%9) - 4);
+    for (int64_t i = 0; i < ggml_nelements(fn);  ++i) if (rng()%9 == 0) ((float *) fn->data)[i]  *= std::pow(10.0f, (float) (rng()%7) - 3);
+    if (!iqk_hc_proj_parts_fits(ne0, S, M)) {
+        ggml_free(ctx);
+        return;
+    }
+    for (int n_threads : { 1, 2, 3, 4, 7, 16, 32, 64 }) {
+        for (bool with_pre : { false, true }) {
+            std::vector<float> ref;
+            for (int way = 0; way < 4; ++way) {     // the loops, the kernel, with the hc_post, and in place
+                iqk_hc_parts(way > 0);
+                ggml_init_params ip2 = { (size_t) 32*ne0*S*(T + 1) + ((size_t) 4 << 20), nullptr, false };
+                ggml_context * ctx2 = ggml_init(ip2);
+                ggml_cgraph * gf = ggml_new_graph(ctx2);
+                ggml_tensor * x0 = ggml_dup(ctx2, res);
+                ggml_tensor * x = way == 3 ? ggml_hc_post_inplace(ctx2, in, post, x0, comb) : ggml_hc_post(ctx2, in, post, x0, comb);
+                ggml_build_forward_expand(gf, x);
+                if (way < 2) ggml_build_forward_expand(gf, ggml_scale(ctx2, x, 2.0f));   // keeps the two apart
+                ggml_tensor * y = ggml_hc_proj(ctx2, fn, x, with_pre ? pre : nullptr, eps);
+                // what reads the mixes right after, and may be computed by thread 0 alone
+                ggml_tensor * z = ggml_scale(ctx2, ggml_view_2d(ctx2, y, M, T, M*sizeof(float), 0), 0.5f);
+                ggml_build_forward_expand(gf, z);
+                ggml_graph_compute_with_ctx(ctx2, gf, n_threads);
+                std::vector<float> all;
+                const float * p = (const float *) y->data;
+                all.insert(all.end(), p, p + M*T);
+                if (with_pre) all.insert(all.end(), p + ggml_hc_proj_sum_offset(M, T), p + ggml_nelements(y));
+                for (ggml_tensor * t : { x, z }) all.insert(all.end(), (const float *) t->data, (const float *) t->data + ggml_nelements(t));
+                if (way == 0) ref = all;
+                if (all.size() != ref.size() || !same_bits(all.data(), ref.data(), all.size())) {
+                    fprintf(stderr, "FAILED: streams of %d values, %d tokens%s, %d threads, way %d\n", ne0, T, with_pre ? ", pre" : "", n_threads, way);
+                    n_fail++;
+                }
+                n_hc_parts += way > 0;
+                ggml_free(ctx2);
+            }
+        }
+    }
+    iqk_hc_parts(-1);
+    ggml_free(ctx);
+}
+
 // The same in the memory that the allocator of the graphs hands out, where the result of a node takes the place of what no
 // later node reads: each sublayer starts from the sums of the one before, and nothing but the results is kept.
-static void test_hc_joined_memory(int ne0, int T, int n_threads) {
+// parts: the node for a few tokens, not the one for a batch
+static void test_hc_joined_memory(int ne0, int T, int n_threads, bool parts) {
     constexpr int S = 4, M = 24, n_steps = 6;
     ggml_init_params ip = { (size_t) 32*ne0*S*(T + 16) + ((size_t) 16 << 20), nullptr, false };
     ggml_context * ctx = ggml_init(ip);
@@ -492,7 +551,7 @@ static void test_hc_joined_memory(int ne0, int T, int n_threads) {
             x = way == 2 ? ggml_hc_post_inplace(ctx2, in, p, x, c) : ggml_hc_post(ctx2, in, p, x, c);
             ggml_build_forward_expand(gf, x);
             if (way == 0) ggml_build_forward_expand(gf, ggml_scale(ctx2, post, 2.0f));
-            ggml_tensor * y = ggml_hc_proj_tokens(ctx2, fn, x, pre, 1e-6f);
+            ggml_tensor * y = parts ? ggml_hc_proj(ctx2, fn, x, pre, 1e-6f) : ggml_hc_proj_tokens(ctx2, fn, x, pre, 1e-6f);
             ggml_tensor * mixes = ggml_cont(ctx2, ggml_view_2d(ctx2, y, M, T, M*sizeof(float), 0));
             ggml_set_output(mixes);
             ggml_build_forward_expand(gf, mixes);
@@ -660,11 +719,19 @@ int main() {
         test_hc_joined(5120, T);
         test_hc_joined(64,   T);
         for (int n_threads : k_threads) {
-            test_hc_joined_memory(5120, T, n_threads);
-            test_hc_joined_memory(64,   T, n_threads);
+            for (bool parts : { false, true }) {
+                if (parts && T > 8) continue;
+                test_hc_joined_memory(5120, T, n_threads, parts);
+                test_hc_joined_memory(64,   T, n_threads, parts);
+            }
         }
     }
-    printf("hc_proj by tokens: %d cases, %d with hc_post\n", n_hc_tokens, n_hc_joined);
+    for (int T : { 1, 2, 3, 4, 5, 8 }) {
+        test_hc_parts(5120, T);
+        test_hc_parts(1008, T);
+        test_hc_parts(64,   T);
+    }
+    printf("hc_proj by tokens: %d cases, %d with hc_post; for a few tokens: %d\n", n_hc_tokens, n_hc_joined, n_hc_parts);
     for (int T : { 1, 2, 3, 5, 7, 9 }) {
         test_long_rows(5120,   T);   // the experts of DeepSeek-V4.1, and their sum with the shared one
         test_long_rows(4099,   T);

@@ -1093,7 +1093,7 @@ size_t server_prompt_cache::n_tokens() const {
 // sequence and written again without the rows that only depend on the tokens before it. This is done before the
 // state of the conversation is restored, which then replaces what they left in the sequence. Returns the index
 // of each checkpoint made small and its small form; none where the context makes no small checkpoints.
-using server_ckpt_small = std::vector<std::pair<size_t, std::vector<uint8_t>>>;
+using server_ckpt_small = std::vector<std::pair<size_t, server_bytes>>;
 
 static server_ckpt_small server_prompt_ckpts_make_small(llama_context * ctx, int32_t id_slot,
         const std::vector<server_prompt_store::ckpt_out> & ckpts) {
@@ -1111,7 +1111,7 @@ static server_ckpt_small server_prompt_ckpts_make_small(llama_context * ctx, int
             llama_kv_cache_seq_pos_max(ctx, id_slot) != c.pos_max) {
             continue; // apply_checkpoint() would not restore it either: it stays as it is
         }
-        std::vector<uint8_t> data(llama_state_seq_get_size(ctx, id_slot, flags));
+        server_bytes data(llama_state_seq_get_size(ctx, id_slot, flags));
         if (data.empty() || llama_state_seq_get_data(ctx, data.data(), data.size(), id_slot, flags) != data.size()) {
             continue;
         }

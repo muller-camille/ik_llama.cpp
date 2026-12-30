@@ -30,6 +30,7 @@
 #include "llama-cparams.h"
 #include "llama-hparams.h"
 #include "llama-context.h"
+#include "llama-copy.h"
 #include "llama-prefix-mark.h"
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-policy.h"
@@ -3203,15 +3204,7 @@ static void llama_kv_cache_seq_div(
 }
 
 static llama_pos llama_kv_cache_seq_pos_max(const struct llama_kv_cache & cache, llama_seq_id seq_id) {
-    llama_pos result = 0;
-
-    for (uint32_t i = 0; i < cache.size; ++i) {
-        if (cache.cells[i].has_seq_id(seq_id)) {
-            result = std::max(result, cache.cells[i].pos);
-        }
-    }
-
-    return result;
+    return cache.cells_seq_pos_max(seq_id);
 }
 
 static llama_pos llama_kv_cache_seq_pos_min(const struct llama_kv_cache & cache, llama_seq_id seq_id) {
@@ -12684,7 +12677,25 @@ struct llama_data_write {
     virtual void write(const void * src, size_t size) = 0;
     virtual void write_tensor_data(const struct ggml_tensor * tensor, size_t offset, size_t size, int il) = 0;
     virtual size_t get_size_written() = 0;
+    // whether what is written goes nowhere: only its size is wanted
+    virtual bool only_counts() const { return false; }
     virtual ~llama_data_write() = default;
+
+    // N values for each cell of the ranges, a few cells at a time: value(cell, values)
+    template <int N, typename F>
+    void write_cells(const llama_kv_cache & kv_self, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, F && value) {
+        int32_t buf[N*256];
+        for (const auto & range : cell_ranges) {
+            for (uint32_t i = range.first; i < range.second; ) {
+                const uint32_t n = std::min<uint32_t>(256, range.second - i);
+                for (uint32_t k = 0; k < n && !only_counts(); ++k) {
+                    value(kv_self.cells[i + k], buf + N*k);
+                }
+                write(buf, sizeof(int32_t)*N*n);
+                i += n;
+            }
+        }
+    }
 
     void write_string(const std::string & str) {
         uint32_t str_size = str.size();
@@ -12759,6 +12770,12 @@ struct llama_data_write {
     }
 
     void write_kv_cache_meta(const llama_kv_cache & kv_self, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) {
+        if (seq_id != -1) {
+            // the position of each cell and, as below, that no sequences follow
+            static_assert(sizeof(llama_pos) == sizeof(int32_t) && sizeof(llama_token) == sizeof(int32_t), "written as int32");
+            write_cells<2>(kv_self, cell_ranges, [] (const llama_kv_cell & cell, int32_t * v) { v[0] = cell.pos; v[1] = 0; });
+            return;
+        }
 
         for (const auto & range : cell_ranges) {
             for (uint32_t i = range.first; i < range.second; ++i) {
@@ -13169,11 +13186,7 @@ struct llama_data_write {
 
             // the token of each saved cell: the DeepSeek-V4.1 engram reads the predecessors of a batch from the cells
             if (!dsv4_legacy_state) {
-                for (const auto & range : cell_ranges) {
-                    for (uint32_t i = range.first; i < range.second; ++i) {
-                        write(&kv_self.cells[i].tok, sizeof(llama_token));
-                    }
-                }
+                write_cells<1>(kv_self, cell_ranges, [] (const llama_kv_cell & cell, int32_t * v) { v[0] = cell.tok; });
             }
         }
     }
@@ -13263,36 +13276,12 @@ struct llama_data_write {
             return;
         }
 
-        std::vector<std::pair<uint32_t, uint32_t>> cell_ranges; // ranges, from inclusive, to exclusive
+        // the ranges of cells with this seq id (or of all that are in use, when -1), from inclusive, to exclusive
+        const std::vector<std::pair<uint32_t, uint32_t>> cell_ranges = kv_self.cells_seq_ranges(seq_id);
         uint32_t cell_count = 0;
-
-        // Count the number of cells with the specified seq_id
-        // Find all the ranges of cells with this seq id (or all, when -1)
-        uint32_t cell_range_begin = kv_self.size;
-        for (uint32_t i = 0; i < kv_self.size; ++i) {
-            const auto & cell = kv_self.cells[i];
-            if ((seq_id == -1 && !cell.is_empty()) || cell.has_seq_id(seq_id)) {
-                ++cell_count;
-                if (cell_range_begin == kv_self.size) {
-                    cell_range_begin = i;
-                }
-            } else {
-                if (cell_range_begin != kv_self.size) {
-                    cell_ranges.emplace_back(cell_range_begin, i);
-                    cell_range_begin = kv_self.size;
-                }
-            }
-        }
-        if (cell_range_begin != kv_self.size) {
-            cell_ranges.emplace_back(cell_range_begin, kv_self.size);
-        }
-
-        // DEBUG CHECK: Sum of cell counts in ranges should equal the total cell count
-        uint32_t cell_count_check = 0;
         for (const auto & range : cell_ranges) {
-            cell_count_check += range.second - range.first;
+            cell_count += range.second - range.first;
         }
-        GGML_ASSERT(cell_count == cell_count_check);
 
         // A partial state that leaves the compressed rows in place starts with the mark of the sequence as it is
         // now. Where that cannot be done the flag is dropped, and the state is an ordinary partial one.
@@ -13301,7 +13290,7 @@ struct llama_data_write {
         if (in_place) {
             llama_prefix_mark mark;
             for (const auto & range : cell_ranges) {
-                for (uint32_t i = range.first; i < range.second; ++i) {
+                for (uint32_t i = range.first; i < range.second && !only_counts(); ++i) {
                     mark.add(kv_self.cells[i].pos, kv_self.cells[i].tok);
                 }
             }
@@ -14374,6 +14363,8 @@ struct llama_data_write_dummy : llama_data_write {
     size_t get_size_written() override {
         return size_written;
     }
+
+    bool only_counts() const override { return true; }
 };
 
 struct llama_data_write_buffer : llama_data_write {
@@ -14385,7 +14376,16 @@ struct llama_data_write_buffer : llama_data_write {
 
     std::vector<uint8_t> aux_buffer;
 
+    // more than 1: the rows of the caches are only noted, and finish() copies them with so many threads
+    int n_threads = 1;
+    std::vector<llama_copy> copies;
+
     llama_data_write_buffer(uint8_t * p, size_t len, const llama_model & _model) : ptr(p), buf_size(len), model(_model) {}
+
+    void finish() {
+        llama_copy_all(copies, n_threads);
+        copies.clear();
+    }
 
     void write(const void * src, size_t size) override {
         if (size > buf_size) {
@@ -14401,8 +14401,12 @@ struct llama_data_write_buffer : llama_data_write {
         if (size > buf_size) {
             throw std::runtime_error("unexpectedly reached end of buffer");
         }
+        const ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
         if (tensor->extra) {
             get_tensor_data_split(tensor, offset, size, il);
+        } else if (n_threads > 1 && buf && ggml_backend_buffer_is_host(buf)) {
+            GGML_ASSERT(tensor->data && offset + size <= ggml_nbytes(tensor));
+            copies.push_back({ ptr, (const uint8_t *) tensor->data + offset, size });
         } else {
             ggml_backend_tensor_get(tensor, ptr, offset, size);
         }
@@ -14804,6 +14808,16 @@ bool llama_state_save_file(struct llama_context * ctx, const char * path_session
     }
 }
 
+// How many threads copy the state of a sequence into a checkpoint. A prompt that is read gets one after every batch: 50 to 60 ms
+// each on the 2-socket server when one thread made them. LLAMA_CKPT_THREADS=1 in the environment: one, as before.
+static int llama_state_copy_threads() {
+    static const int n = [] {
+        const char * env = getenv("LLAMA_CKPT_THREADS");
+        return env && env[0] ? std::max(1, std::min(atoi(env), 64)) : 8;
+    }();
+    return n;
+}
+
 static size_t llama_state_seq_get_data_internal(struct llama_context * ctx, llama_data_write & data_ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (!llama_state_io_supported(ctx, __func__, flags, seq_id)) {
         return 0;
@@ -14827,8 +14841,11 @@ size_t llama_state_seq_get_size(struct llama_context * ctx, llama_seq_id seq_id,
 
 size_t llama_state_seq_get_data(struct llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
     llama_data_write_buffer data_ctx(dst, size, ctx->model);
+    data_ctx.n_threads = std::min((int) ctx->cparams.n_threads_batch, llama_state_copy_threads());
     try {
-        return llama_state_seq_get_data_internal(ctx, data_ctx, seq_id, flags);
+        const size_t n = llama_state_seq_get_data_internal(ctx, data_ctx, seq_id, flags);
+        data_ctx.finish();
+        return n;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving sequence state: %s\n", __func__, err.what());
         return 0;
