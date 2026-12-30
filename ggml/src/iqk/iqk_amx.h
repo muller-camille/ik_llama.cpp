@@ -103,8 +103,11 @@ IQK_API int iqk_amx_indexer_fits(int d, int n_head);
 // See above. It counts every rounding of both kernels, whatever the order of their sums.
 IQK_API double iqk_amx_indexer_bound(int d, int n_head);
 
-// The same for the first of the three products alone, for the profile: how many rows it would leave undecided
-IQK_API double iqk_amx_indexer_rough_bound(int d, int n_head);
+// The first of the three products alone, K1.Q1, a rough score: from the two parts of a row, x = K1 + K2, and of a query, q = Q1 +
+// what is left of it, x.q - K1.Q1 = K2.Q1 + x.(q - Q1), so for a head it is off by |K2|*|Q1| + |x|*|q - Q1| at most, besides the
+// roundings that the bound above counts. With the norms as they are, and not the largest that rounding allows, this is some 3.5
+// times less than what holds for any values. q1, rest: |Q1| and |q - Q1| of each head.
+IQK_API void iqk_amx_indexer_query_norms(int d, int n_head, const float * q, long stride, double * q1, double * rest);
 
 // bytes that iqk_amx_indexer_query and iqk_amx_indexer_keys write (multiples of 64)
 IQK_API long iqk_amx_indexer_query_size(int d, int n_head);
@@ -113,15 +116,21 @@ IQK_API long iqk_amx_indexer_keys_size(int d);
 // The query of a token, n_head rows of d floats stride bytes apart, as the tiles take it
 IQK_API void iqk_amx_indexer_query(int d, int n_head, const float * q, long stride, void * out);
 
-// 32 rows of the index keys, d f16 values each, stride bytes apart, as the tiles take them, and their norms
-IQK_API void iqk_amx_indexer_keys(int d, const uint16_t * k, long stride, void * out, float * norm);
+// 32 rows of the index keys, d f16 values each, as the tiles take them, their norms, and those of their second parts (norm2 may
+// be NULL)
+IQK_API void iqk_amx_indexer_keys(int d, const uint16_t * const * rows, void * out, float * norm, float * norm2);
 
 // For each of the n_tok tokens t: score[t][r] += the score of row r, for the 32 rows of iqk_amx_indexer_keys. w[t]: n_head
 // weights, with zeros after them up to a multiple of 32. Between iqk_amx_tiles_begin and iqk_amx_tiles_end, on the same thread.
-IQK_API void iqk_amx_indexer_scores(int d, int n_head, const void * keys, int n_tok, const void * const * query, const float * const * w, float * const * score);
+// rough: with the first of the three products alone.
+IQK_API void iqk_amx_indexer_scores(int d, int n_head, const void * keys, int n_tok, const void * const * query, const float * const * w, float * const * score,
+        int rough);
 // for the tests and llama-amx-bench: how many tokens later the products of a token are taken up, 0 to 2; -1 = as
 // GGML_AMX_INDEXER_AHEAD says, 0 if it says nothing. The scores are the same bit for bit.
 IQK_API void iqk_amx_indexer_ahead(int ahead);
+// for llama-amx-bench (iqk_indexer_512.cpp): 1 = the first product of every row comes first, 0 = all three; -1 = as
+// GGML_INDEXER_ROUGH says, 1 if it says nothing. The rows chosen are the same.
+IQK_API void iqk_indexer512_rough(int on);
 
 // the tiles of this thread: 8 of 16 rows of 64 bytes
 IQK_API void iqk_amx_tiles_begin(void);
@@ -142,7 +151,8 @@ IQK_API void iqk_amx_tiles_end(void);
 // For the profile (GGML_PROFILE=1): where the time of the threads goes in the attention of a batch, in the experts, in the
 // shared expert and in the other matrix products.
 // iqk_amx_phases_add: the ticks of the processor's clock that n phases took from phase `first` on, for n_tok tokens
-enum { IQK_AMX_ATTN_PHASES = 0, IQK_AMX_EXPERT_PHASES = 7, IQK_AMX_SHARED_PHASES = 11, IQK_AMX_MUL_PHASES = 15, IQK_AMX_N_PHASES = 18 };
+enum { IQK_AMX_ATTN_PHASES = 0, IQK_AMX_EXPERT_PHASES = 7, IQK_AMX_SHARED_PHASES = 11, IQK_AMX_MUL_PHASES = 15,
+       IQK_AMX_INDEXER_PHASES = 18, IQK_AMX_INDEXER_FEW_PHASES = 21, IQK_AMX_N_PHASES = 24 };
 IQK_API int  iqk_amx_phases_on(void);
 IQK_API void iqk_amx_phases_add(int first, const uint64_t * ticks, int n, long n_tok);
 IQK_API void iqk_amx_phases_report(void);

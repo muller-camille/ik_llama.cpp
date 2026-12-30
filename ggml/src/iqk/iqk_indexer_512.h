@@ -19,7 +19,7 @@ extern "C" {
 bool   iqk_indexer512_usable(const struct ggml_tensor * dst);
 size_t iqk_indexer512_work_size(const struct ggml_tensor * dst, int nth);
 void   iqk_indexer512(struct ggml_tensor * dst, void * work_buffer, barrier_t barrier, void * barrier_data, int ith, int nth);
-// adds to the report of GGML_PROFILE how many rows a first, rough product would leave to compute
+// adds to the report of GGML_PROFILE how many rows the first, rough product leaves undecided, and how many get the exact score
 void   iqk_indexer512_report(void);
 
 #ifdef __cplusplus

@@ -288,16 +288,15 @@ static void indexer() {
     for (int t = 0; t < n_tok; ++t) ((int32_t *) m->data)[t] = n_kv - (n_tok - t)/2;
     ggml_tensor * node = ggml_indexer_topk(ctx, k, q, w, m, nullptr, GGML_UNARY_OP_RELU, n_top, 0, false, nullptr);
     ggml_cgraph * gf = graph_of(ctx, node, mem.take(ggml_nbytes(node)));
-    const auto ahead = [] (int n) { return [=] { iqk_amx_enable(1); iqk_amx_indexer_ahead(n); }; };
+    const auto rough = [] (int on) { return [=] { iqk_amx_enable(1); iqk_indexer512_rough(on); }; };
     const int rounds = n_rounds;
     n_rounds = std::min(n_rounds, 5);   // a tenth of a second each
     compare("indexer, 79744 rows", { gf }, {
-        { "the products of a token taken up at once", ahead(0) },
-        { "one token later",                          ahead(1) },
-        { "two tokens later",                         ahead(2) },
+        { "one product first, in use",             rough(1) },
+        { "three products for every row (b5489)",  rough(0) },
     }, node);
     n_rounds = rounds;
-    iqk_amx_indexer_ahead(-1);
+    iqk_indexer512_rough(-1);
     ggml_free(ctx);
 }
 

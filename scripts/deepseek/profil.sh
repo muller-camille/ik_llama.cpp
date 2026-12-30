@@ -66,6 +66,9 @@
 #              - GGML_INDEXER_AMX=0 fait calculer les scores de l'indexeur en AVX-512, comme jusqu'à rhel8-b5472, au
 #                lieu des tuiles AMX : les mêmes lignes, donc le même texte ; l'écart grandit avec le contexte
 #                (CONTEXTE=100000)
+#              - GGML_INDEXER_ROUGH=0 fait calculer les trois produits AMX de l'indexeur pour toutes les lignes, comme jusqu'à
+#                rhel8-b5489, au lieu d'un seul d'abord et du reste pour les lignes qu'il laisse indécises : les mêmes
+#                lignes, donc le même texte ; l'écart se voit avec un contexte long (INDEXER_TOPK)
 #              - GGML_AMX_EXPERTS=0 fait calculer les experts d'un lot en AVX-512, comme jusqu'à rhel8-b5475, au lieu des
 #                tuiles AMX : les mêmes résultats au bit près, donc le même texte ; l'écart se voit à la lecture
 #                (MOE_FUSED_UP_GATE et MUL_MAT_ID), avec n'importe quelle longueur de texte. Un nombre à la place de
@@ -217,7 +220,7 @@ if [ "$RAPIDE" = 1 ]; then
     ESSAIS=${ESSAIS:-2}
     LECTURES=${LECTURES:-1}
 fi
-VARS=${VARS-GGML_AMX=0 GGML_AMX_ATTN=1 UBATCH=512 UBATCH=4096 GGML_INDEXER_512=0 GGML_FA_ROW_GROUPS=-1 GGML_LAZY_CONCAT=0 GGML_FA_SKIP_MASKED=0 GGML_SHARE_ROWS=0 GGML_HC_PROJ=0 GGML_SERIAL_NODES=0 IQK_PREFETCH=0 GGML_NUMA_BARRIER=0 GGML_INDEXER_PAR=0 GGML_INDEXER_AMX=0 GGML_AMX_EXPERTS=0 GGML_EXPERT_PIECES=32 GGML_AMX_MUL=0 GGML_AMX_MUL=1 GGML_AMX_SHARED_EXPERT=0 GGML_HC_BATCH=0 GGML_SHARE_SLICES=0 GGML_EXPERT_RUNS=0 GGML_READ_AHEAD=0 LLAMA_GRAPH_SLOTS=0 LLAMA_REPLAY_BOUNDARY=0 LLAMA_REPLAY_LAST=0}
+VARS=${VARS-GGML_AMX=0 GGML_AMX_ATTN=1 UBATCH=512 UBATCH=4096 GGML_INDEXER_512=0 GGML_FA_ROW_GROUPS=-1 GGML_LAZY_CONCAT=0 GGML_FA_SKIP_MASKED=0 GGML_SHARE_ROWS=0 GGML_HC_PROJ=0 GGML_SERIAL_NODES=0 IQK_PREFETCH=0 GGML_NUMA_BARRIER=0 GGML_INDEXER_PAR=0 GGML_INDEXER_AMX=0 GGML_INDEXER_ROUGH=0 GGML_AMX_EXPERTS=0 GGML_EXPERT_PIECES=32 GGML_AMX_MUL=0 GGML_AMX_MUL=1 GGML_AMX_SHARED_EXPERT=0 GGML_HC_BATCH=0 GGML_SHARE_SLICES=0 GGML_EXPERT_RUNS=0 GGML_READ_AHEAD=0 LLAMA_GRAPH_SLOTS=0 LLAMA_REPLAY_BOUNDARY=0 LLAMA_REPLAY_LAST=0}
 CONTEXTE=${CONTEXTE:-16000}
 CTX=${CTX:-131072}
 UBATCH=${UBATCH:-2048}

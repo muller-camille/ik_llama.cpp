@@ -1,7 +1,8 @@
 // The indexer top-k with its scores from the tiles of Intel AMX (iqk_indexer_512.cpp, iqk_amx_indexer_* in
 // ggml/src/iqk/iqk_amx.cpp) against the same operation without them (GGML_INDEXER_AMX=0).
 //   - The bound: a score from the tiles is within iqk_amx_indexer_bound of the exact one, on random values and on
-//     values chosen for all the roundings to add up. The rows to compute again are chosen with this bound.
+//     values chosen for all the roundings to add up. The rows to compute again are chosen with this bound. The same for the
+//     rough score, from one product of the three, and its own bound.
 //   - The rows: the same ones in the same order with and without the tiles, for a batch and for a few tokens that
 //     all the threads finish together, with and without groups of rows and blocks to keep, on keys that make the
 //     choice hard: rows that differ by one bit, rows with equal scores, rows that only the last bits of their
@@ -32,8 +33,10 @@ double iqk_amx_indexer_bound(int d, int n_head);
 long   iqk_amx_indexer_query_size(int d, int n_head);
 long   iqk_amx_indexer_keys_size(int d);
 void   iqk_amx_indexer_query(int d, int n_head, const float * q, long stride, void * out);
-void   iqk_amx_indexer_keys(int d, const uint16_t * k, long stride, void * out, float * norm);
-void   iqk_amx_indexer_scores(int d, int n_head, const void * keys, int n_tok, const void * const * query, const float * const * w, float * const * score);
+void   iqk_amx_indexer_query_norms(int d, int n_head, const float * q, long stride, double * q1, double * rest);
+void   iqk_amx_indexer_keys(int d, const uint16_t * const * rows, void * out, float * norm, float * norm2);
+void   iqk_amx_indexer_scores(int d, int n_head, const void * keys, int n_tok, const void * const * query, const float * const * w, float * const * score,
+        int rough);
 void   iqk_amx_indexer_ahead(int ahead);
 void   iqk_amx_tiles_begin(void);
 void   iqk_amx_tiles_end(void);
@@ -52,7 +55,7 @@ static const char * values_name[] = { "random", "positive", "all roundings one w
 
 static int test_bound() {
     int n_fail = 0;
-    double worst[VALUES_N] = {};
+    double worst[VALUES_N] = {}, worst_rough[VALUES_N] = {};
     for (int d : { 32, 64, 128, 256, 1024 }) {
         for (int n_head : { 1, 16, 17, 32, 40, 64 }) {
             for (int kind = 0; kind < VALUES_N; ++kind) {
@@ -80,28 +83,32 @@ static int test_bound() {
                     }
                     for (int h = 0; h < n_head; ++h) w[h] = kind == VALUES_ALIGNED ? 1.0f : gauss(rng);
                     std::vector<char> bk(iqk_amx_indexer_keys_size(d) + 64), bq(iqk_amx_indexer_query_size(d, n_head) + 64);
-                    float norm[32], score[32] = {};
+                    float norm[32], norm2[32], score[32] = {}, rough[32] = {};
+                    const uint16_t * rows[32];
+                    for (int r = 0; r < 32; ++r) rows[r] = k.data() + (size_t) r*d;
                     iqk_amx_tiles_begin();
                     iqk_amx_indexer_query(d, n_head, q.data(), d*sizeof(float), bq.data());
-                    iqk_amx_indexer_keys(d, k.data(), d*sizeof(uint16_t), bk.data(), norm);
+                    iqk_amx_indexer_keys(d, rows, bk.data(), norm, norm2);
                     const void  * pq = bq.data();
                     const float * pw = w.data();
                     float       * ps = score;
-                    iqk_amx_indexer_scores(d, n_head, bk.data(), 1, &pq, &pw, &ps);
+                    iqk_amx_indexer_scores(d, n_head, bk.data(), 1, &pq, &pw, &ps, 0);
+                    ps = rough;
+                    iqk_amx_indexer_scores(d, n_head, bk.data(), 1, &pq, &pw, &ps, 1);
                     // several tokens at once, whose products are taken up later: the same scores, for each of them
-                    for (int n_tok : { 1, 2, 3, 7 }) for (int ahead = 0; ahead < 3; ++ahead) {
+                    for (int n_tok : { 1, 2, 3, 7 }) for (int ahead = 0; ahead < 3; ++ahead) for (int one_product : { 0, 1 }) {
                         std::vector<float> many((size_t) 32*n_tok, 0.5f), w2(w.size(), 0.0f), one(32, 0.5f), other(32, 0.5f);
                         for (int h = 0; h < n_head; ++h) w2[h] = 2*w[h] - 1;
                         const float * pw2 = w2.data();
                         ps = one.data();
                         iqk_amx_indexer_ahead(0);
-                        iqk_amx_indexer_scores(d, n_head, bk.data(), 1, &pq, &pw, &ps);
+                        iqk_amx_indexer_scores(d, n_head, bk.data(), 1, &pq, &pw, &ps, one_product);
                         ps = other.data();
-                        iqk_amx_indexer_scores(d, n_head, bk.data(), 1, &pq, &pw2, &ps);
+                        iqk_amx_indexer_scores(d, n_head, bk.data(), 1, &pq, &pw2, &ps, one_product);
                         const void * qs[7]; const float * ws[7]; float * ss[7];
                         for (int t = 0; t < n_tok; ++t) { qs[t] = pq; ws[t] = t%3 == 1 ? pw2 : pw; ss[t] = many.data() + 32*t; }
                         iqk_amx_indexer_ahead(ahead);
-                        iqk_amx_indexer_scores(d, n_head, bk.data(), n_tok, qs, ws, ss);
+                        iqk_amx_indexer_scores(d, n_head, bk.data(), n_tok, qs, ws, ss, one_product);
                         iqk_amx_indexer_ahead(-1);
                         for (int t = 0; t < n_tok; ++t) {
                             if (memcmp(ss[t], t%3 == 1 ? other.data() : one.data(), 32*sizeof(float)) != 0 && n_fail++ < 5) {
@@ -110,8 +117,12 @@ static int test_bound() {
                         }
                     }
                     iqk_amx_tiles_end();
-                    double sum = 0, sum_w = 0;
+                    double sum = 0, sum_w = 0, first = 0, second = 0;
+                    std::vector<double> q1(n_head), rest(n_head);
+                    iqk_amx_indexer_query_norms(d, n_head, q.data(), d*sizeof(float), q1.data(), rest.data());
                     for (int h = 0; h < n_head; ++h) {
+                        first  += std::fabs((double) w[h])*q1[h];
+                        second += std::fabs((double) w[h])*rest[h];
                         double n2 = 0;
                         for (int i = 0; i < d; ++i) n2 += (double) q[h*d + i]*q[h*d + i];
                         sum   += std::fabs((double) w[h])*std::sqrt(n2);
@@ -132,6 +143,14 @@ static int test_bound() {
                             plain += (double) w[h]*std::max(b, 0.0f);
                         }
                         const double lim = iqk_amx_indexer_bound(d, n_head)*norm[r]*sum + (1 + sum_w)*std::ldexp(1.0, -96);
+                        // as idx512_tok_rough, without its room for the norms in fp32
+                        const double lim_rough = lim + first*norm2[r] + second*norm[r];
+                        const double err_rough = std::max(std::fabs(rough[r] - exact), std::fabs(rough[r] - plain));
+                        worst_rough[kind] = std::max(worst_rough[kind], err_rough/lim_rough);
+                        if (!(err_rough <= 1.00001*lim_rough) && n_fail++ < 5) {
+                            fprintf(stderr, "FAILED: %d values, %d heads, %s: the rough score of row %d is %g from the exact one, the bound is %g\n",
+                                    d, n_head, values_name[kind], r, err_rough, lim_rough);
+                        }
                         const double err = std::max(std::fabs(score[r] - exact), std::fabs(score[r] - plain));
                         worst[kind] = std::max(worst[kind], err/lim);
                         if (!(err <= lim)) {
@@ -146,7 +165,8 @@ static int test_bound() {
         }
     }
     for (int kind = 0; kind < VALUES_N; ++kind) {
-        printf("%-7s the bound, values %s: the largest distance is %.3f of it\n", worst[kind] <= 1 ? "ok" : "FAILED", values_name[kind], worst[kind]);
+        printf("%-7s the bound, values %s: the largest distance is %.3f of it, and %.3f for the rough scores\n",
+                worst[kind] <= 1 && worst_rough[kind] <= 1.00001 ? "ok" : "FAILED", values_name[kind], worst[kind], worst_rough[kind]);
     }
     // a bound that nothing comes near would hide a mistake in the products
     if (worst[VALUES_ALIGNED] < 0.05) {
@@ -158,8 +178,8 @@ static int test_bound() {
 
 // ------------------------------------------------------------------------------------------------ the rows
 
-enum { KEYS_RANDOM, KEYS_NEAR, KEYS_EQUAL, KEYS_SAME_SUM, KEYS_GROWING, KEYS_NORMS, KEYS_ZEROS, KEYS_INF, KEYS_NAN, KEYS_N };
-static const char * keys_name[] = { "random", "one bit apart", "equal", "with the same sums", "growing", "norms far apart", "many zeros", "an infinite one", "one that is no number" };
+enum { KEYS_RANDOM, KEYS_NEAR, KEYS_EQUAL, KEYS_SAME_SUM, KEYS_GROWING, KEYS_NORMS, KEYS_ZEROS, KEYS_ROUGH, KEYS_ROUGH_Q, KEYS_INF, KEYS_NAN, KEYS_N };
+static const char * keys_name[] = { "random", "one bit apart", "equal", "with the same sums", "growing", "norms far apart", "many zeros", "that the first product puts in the wrong order", "the same by the query", "an infinite one", "one that is no number" };
 
 struct rows_case {
     int d, n_head, n_kv, n_tok, n_top, n_threads;
@@ -216,6 +236,9 @@ static std::vector<int32_t> run_case(const rows_case & c, int seed) {
         const float x = (0.5f*dir[i % c.d] + gauss(rng))*qs;
         // two values in a row are the same for the keys with the same sums
         ((float *) q->data)[i] = c.keys == KEYS_SAME_SUM && i % 2 ? ((float *) q->data)[i - 1] : x;
+        // a query that is its first part, or one whose first part leaves out as much as it can, up or down by turns
+        if (c.keys == KEYS_ROUGH)   ((float *) q->data)[i] = qs;
+        if (c.keys == KEYS_ROUGH_Q) ((float *) q->data)[i] = qs*(1 + (i % 2 ? -0.98f : 0.98f)/256);
     }
     ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.n_head, c.n_tok);
     for (int64_t i = 0; i < ggml_nelements(w); ++i) {
@@ -242,6 +265,24 @@ static std::vector<int32_t> run_case(const rows_case & c, int seed) {
                 const int move = (int) (rng() % 401) - 200;
                 x[i]     = 0x3c00 + 300 + 7*(i % 60) + move;   // 1 + n/1024
                 x[i + 1] = 0x3c00 + 700 - 5*(i % 60) - move;
+            }
+            continue;
+        }
+        if (c.keys == KEYS_ROUGH) {
+            // In units of 1/1024, of which the first part of a value has the multiples of 8: rows of 2 and 3, that is 0 for the
+            // first product, and rows that are by halves 4 and 5, that is 8, and 0 and 1. Their sums are about the same.
+            const bool up = rng() % 2;
+            for (int i = 0; i < c.d; ++i) {
+                x[i] = 0x3c00 + 8*(10 + i*7 % 90) + (up ? (i % 2 ? 4 : 0) + rng() % 2 : 2 + rng() % 2);
+            }
+            continue;
+        }
+        if (c.keys == KEYS_ROUGH_Q) {
+            // Large values where the query is more than its first part, or where it is less and then a few that are a little
+            // larger: the first product prefers the second kind, the whole query the first one. All are their first parts.
+            const bool more = rng() % 2;
+            for (int i = 0; i < c.d; ++i) {
+                x[i] = (i % 2 == 0) == more ? 0x4000 + (!more && rng() % 4 == 0 ? 8 : 0) : 0x3c00;
             }
             continue;
         }
@@ -284,13 +325,14 @@ static std::vector<int32_t> run_case(const rows_case & c, int seed) {
 }
 
 // what every case gives, computed in a process of its own with this environment, into a file
-static pid_t start(const std::vector<rows_case> & cases, FILE * f, const char * amx, const char * par) {
+static pid_t start(const std::vector<rows_case> & cases, FILE * f, const char * amx, const char * par, const char * rough) {
     fflush(stdout);
     fflush(stderr);
     const pid_t pid = fork();
     if (pid == 0) {
         setenv("GGML_INDEXER_AMX", amx, 1);
         setenv("GGML_INDEXER_PAR", par, 1);
+        setenv("GGML_INDEXER_ROUGH", rough, 1);
         for (size_t i = 0; i < cases.size(); ++i) {
             const auto res = run_case(cases[i], (int) i + 1);
             if (fwrite(res.data(), sizeof(int32_t), res.size(), f) != res.size()) _exit(2);
@@ -300,14 +342,14 @@ static pid_t start(const std::vector<rows_case> & cases, FILE * f, const char * 
     return pid;
 }
 
-static int test_rows(bool large, const char * par) {
+static int test_rows(bool large, const char * par, const char * rough) {
     const auto cases = make_cases(large);
     FILE * f[2] = { tmpfile(), tmpfile() };
     if (!f[0] || !f[1]) { perror("tmpfile"); return 1; }
     for (int j = 0; j < 2; ++j) {
         // one after the other: the threads of both would be too many for the cores
         int status = 0;
-        const pid_t pid = start(cases, f[j], j ? "1" : "0", par);
+        const pid_t pid = start(cases, f[j], j ? "1" : "0", par, rough);
         if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
             fprintf(stderr, "FAILED: the run %s the tiles stopped\n", j ? "with" : "without");
             return 1;
@@ -331,17 +373,23 @@ static int test_rows(bool large, const char * par) {
     }
     fclose(f[0]);
     fclose(f[1]);
-    printf("%-7s the rows, %s, GGML_INDEXER_PAR=%s: %zu of %zu cases give the same rows in the same order with and without the tiles\n",
-            n_fail ? "FAILED" : "ok", large ? "8192 rows or more" : "up to 2080 rows", par, cases.size() - n_fail, cases.size());
+    printf("%-7s the rows, %s, GGML_INDEXER_PAR=%s, GGML_INDEXER_ROUGH=%s: %zu of %zu cases give the same rows in the same order with and without the tiles\n",
+            n_fail ? "FAILED" : "ok", large ? "8192 rows or more" : "up to 2080 rows", par, rough, cases.size() - n_fail, cases.size());
     return n_fail;
 }
 
-int main() {
-    int n_fail = 0;
+// without arguments everything; with a number, 0 to 8, one part, to run them side by side
+int main(int argc, char ** argv) {
+    int n_fail = 0, k = 0;
+    const int only = argc > 1 ? atoi(argv[1]) : -1;
+    const auto part = [&] { return only < 0 || k++ == only; };
     // the processes of the rows first: they start before this one has threads or tiles
-    n_fail += test_rows(false, "1");
-    n_fail += test_rows(false, "2");
-    n_fail += test_rows(true,  "2"); // 2 or 3 tokens for the 4 threads together, as in a draft
+    for (const char * rough : { "1", "0" }) {
+        if (part()) n_fail += test_rows(false, "1", rough);
+        if (part()) n_fail += test_rows(false, "2", rough);
+        if (part()) n_fail += test_rows(true,  "2", rough); // 2 or 3 tokens for the 4 threads together, as in a draft
+        if (part()) n_fail += test_rows(true,  "0", rough);
+    }
     if (!iqk_amx_bf16()) {
         printf("no AMX-BF16 here: the tiles were not used, and their scores are not checked\n");
         return n_fail ? 1 : 0;
@@ -349,7 +397,7 @@ int main() {
     ggml_init_params ip = { (size_t) 1 << 20, nullptr, false };
     ggml_free(ggml_init(ip));   // fills the table that ggml_fp16_to_fp32 reads
     GGML_ASSERT(ggml_fp16_to_fp32(ggml_fp32_to_fp16(1.5f)) == 1.5f);
-    n_fail += test_bound();
+    if (part()) n_fail += test_bound();
     printf(n_fail ? "%d failure(s)\n" : "all passed\n", n_fail);
     return n_fail ? 1 : 0;
 }

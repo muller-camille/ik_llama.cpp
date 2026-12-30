@@ -19890,6 +19890,54 @@ static inline void ggml_share_unit_range(int64_t r0, int64_t r1, uint32_t u, int
 }
 #endif
 
+// The same for a matrix in groups, each with its own part of the input: attn_output_a of DeepSeek-V4, 8 times 1024 rows of 4096
+// values. Every thread has a run of rows of one group, as iqk_mul_mat_4d gives them out: with 32 threads and a few tokens 256
+// rows, 1.1 MB. They do not end together, busy 71 to 79% of the node (rhel8-b5489), so those that are done take rows from the
+// end of the runs of the others. Every run is a multiple of 16 rows, and so is what a thread takes: the values are the same.
+// Every thread calls the first function before the threads synchronise; the second one computes the node.
+#if GGML_USE_IQK_MULMAT
+static bool ggml_mul_mat_groups_share_init(const struct ggml_compute_params * params, const struct ggml_tensor * dst, enum ggml_type vec_dot_type) {
+    const struct ggml_tensor * w = dst->src[0], * x = dst->src[1];
+    const int64_t n_groups = w->ne[2], n_rows = w->ne[1];
+    if (!params->shared->share || params->nth < 2 || n_groups < 2 || x->ne[2] != n_groups || w->ne[3] != 1 || x->ne[3] != 1 ||
+        x->ne[1] > 8 || dst->type != GGML_TYPE_F32 || params->nth % n_groups != 0) {
+        return false;
+    }
+    const int64_t parts = params->nth/n_groups;   // threads of a group
+    const int unit = iqk_share_unit_rows(n_rows, x->ne[1], w->ne[0], w->type, vec_dot_type);
+    if (unit <= 0 || GGML_SHARE_UNIT_ROWS % unit != 0 || n_rows % (GGML_SHARE_UNIT_ROWS*parts) != 0 ||
+        n_rows/parts*w->nb[1] < 256*1024) {
+        return false;
+    }
+    iqk_share_open(params->shared->share, params->ith, 0, 0, (uint32_t)(n_rows/parts/GGML_SHARE_UNIT_ROWS));
+    return true;
+}
+
+static void ggml_mul_mat_groups_share_run(const struct ggml_compute_params * params, const struct ggml_tensor * dst,
+        enum ggml_type vec_dot_type, const char * wdata, size_t row_size) {
+    const struct ggml_tensor * w = dst->src[0], * x = dst->src[1];
+    const int nth = params->nth, ith = params->ith, n_groups = (int)w->ne[2];
+    const int64_t n_own = w->ne[1]/(nth/n_groups);
+    const char * weights = (const char *) ggml_numa_local(w->data, ith);
+    void * const slots = params->shared->share;
+    // as iqk_mul_mat_share_run: about 128 kB at a time from its own rows, half of that from the rows of another thread
+    const int take_own = (int)MAX(1, 128*1024/(GGML_SHARE_UNIT_ROWS*w->nb[1])), take_other = MAX(1, take_own/2);
+    for (int k = 0; k < nth; ++k) {
+        const int from = (ith + k)%nth, group = from%n_groups;
+        const int64_t r0 = n_own*(from/n_groups);
+        uint32_t first = 0, id = 0;
+        int n, goes_on = 0;
+        while ((n = k == 0 ? iqk_share_take(slots, ith, take_own, &first) : iqk_share_steal(slots, from, take_other, &id, &first)) > 0) {
+            const int64_t row = r0 + (int64_t)first*GGML_SHARE_UNIT_ROWS, n_rows = (int64_t)n*GGML_SHARE_UNIT_ROWS;
+            if (!iqk_mul_mat_moe_rows(row, n_rows, k == 0 ? r0 + n_own : row + n_rows, goes_on, x->ne[1], w->ne[0], (int)x->ne[1],
+                        w->type, weights + group*w->nb[2], w->nb[1], vec_dot_type, wdata + group*x->ne[1]*row_size, row_size,
+                        (float *)((char *)dst->data + group*dst->nb[2]), dst->nb[1], dst->nb[2], NULL)) GGML_ABORT("fatal error");
+            goes_on = k == 0;
+        }
+    }
+}
+#endif
+
 // The values of a few tokens as the kernels take them, by all the threads. One thread per token had the others wait: with one
 // token a single thread turned 8192 values, which 32 threads had just computed, into the input of attn_output_b. The threads
 // share the values in runs of 512, 9 cache lines of blocks of 4 x 32 (Q8_2_X4), which do not depend on each other.
@@ -19968,6 +20016,7 @@ static int ggml_compute_forward_mul_mat(
 
     // the matrices whose rows the threads take from each other, see ggml_mul_mat_share_init
     uint32_t share_mask = 0;
+    bool share_groups = false;
 
     // The activations in the form the kernels read. As bf16 for the tiles of AMX, each row starts a cache line:
     // a tile is loaded 64 bytes of 16 tokens at a time, and a third slower when each of them spans two lines.
@@ -20033,6 +20082,7 @@ static int ggml_compute_forward_mul_mat(
 
 #if GGML_USE_IQK_MULMAT
         share_mask = ggml_mul_mat_share_init(params, dst, cgraph, node_n, vec_dot_type);
+        share_groups = !share_mask && ggml_mul_mat_groups_share_init(params, dst, vec_dot_type);
 #endif
 
         ggml_barrier(params->shared);
@@ -20052,6 +20102,8 @@ static int ggml_compute_forward_mul_mat(
         bool done = true;
         if (share_mask & 1) {
             ggml_mul_mat_share_run(params, dst, 0, 0, vec_dot_type, wdata, row_size);
+        } else if (share_groups) {
+            ggml_mul_mat_groups_share_run(params, dst, vec_dot_type, (const char *)wdata, row_size);
         } else {
             done = iqk_mul_mat_4d(ne01, ne11, ne00,
                     ne02, ne03, ne12, ne13, nb02, nb03, row_size*ne11, row_size*ne11*ne12,

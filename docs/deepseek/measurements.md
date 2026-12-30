@@ -517,7 +517,8 @@ A batch of 2048 tokens takes 2,638 ms instead of 3,396:
 - **While tokens are written**, the experts in long runs of rows and the reading ahead give 5% each. The reading ahead has a price: the norms, which one thread computes, take 1.5 ms of a graph instead of 0.9, as the memory is no longer idle meanwhile.
 - **The attention of a draft after the long text does not gain**: 195 µs a node instead of 190, with 8 rows asked for in advance instead of 3, or with the threads that wait asking for them. So the rows are not what its time goes to, unlike what the model in `iqk_flash_attn.cpp` says.
 - **The indexer is now 13% of a batch.** With the first of its three products alone, 19% of the rows would be left in question: the two others are computed for nothing for the rest.
-- **The server**: transparent huge pages `always`, governor and energy preference `performance`, two memory nodes. The clock of the uncore, which the L3 cache and the way to the memory run at, goes from 0.8 to 2.2 GHz by itself and was at 1.4 when it was read.
+- **The server**: transparent huge pages `always`, governor and energy preference `performance`, two memory nodes.
+- **Holding the clock of the uncore at its highest does nothing.** The L3 cache and the way to the memory run at this clock, which goes from 0.8 to 2.2 GHz by itself. With `min_freq_khz` at 2.2 GHz on both processors, after a short prompt: 32.97 tokens/s (28.90 to 36.53) instead of 33.26, a step of the draft 61.7 ms instead of 61.1, the experts read at 394 GB/s instead of 400. All within what two runs differ by, so it is best left as it was.
 
 ## Where the time goes
 
