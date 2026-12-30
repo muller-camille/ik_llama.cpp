@@ -2898,6 +2898,17 @@ extern "C" {
 
     GGML_API int64_t ggml_hc_proj_sum_offset(int64_t M, int64_t T);
 
+    // The same node for a batch of tokens: every thread computes whole tokens. The results are bit for bit those of
+    // ggml_rms_norm() of the streams, ggml_mul_mat() with fn and ggml_mul_multi_add() with pre. Only where
+    // ggml_hc_proj_tokens_fits(); worth it with several tokens per thread.
+    GGML_API bool ggml_hc_proj_tokens_fits(const struct ggml_tensor * fn, const struct ggml_tensor * x);
+    GGML_API struct ggml_tensor * ggml_hc_proj_tokens(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * fn,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * pre,
+            float                 eps);
+
     GGML_API struct ggml_tensor * ggml_mask_to_index(
             struct ggml_context * ctx,
             struct ggml_tensor  * mask,

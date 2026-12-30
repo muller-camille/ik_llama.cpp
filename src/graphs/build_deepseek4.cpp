@@ -762,11 +762,14 @@ static ggml_tensor * build_hc_pre(
     ggml_tensor * summed = nullptr; // the streams collapsed with pre_in, when hc_proj computes it too
     // the threads llama_decode will use for this graph
     const uint32_t n_threads = nt == 1 ? llm.cparams.n_threads : llm.cparams.n_threads_batch;
-    if (nt <= 8 && n_threads >= 4 && hc_proj_enabled() &&
-        hc_fn->type == GGML_TYPE_F32 && hc_fn->ne[0] == n_embd * hc && hc_fn->ne[1] <= 64 && hc <= 8) {
-        // A few tokens and several threads: one node for the norm, the projection and the collapse, each thread
-        // on its part of x. With one thread, or many tokens, the separate nodes below are as fast or faster.
-        auto proj = ggml_hc_proj(ctx0, hc_fn, x, pre_in, norm_rms_eps);
+    // One node for the norm, the projection and the collapse. With a few tokens and several threads, each thread takes
+    // its part of every token; with a batch, tokens of its own, and the results are those of the separate nodes below
+    // to the bit. In between, or with one thread and a token, these are as fast or faster.
+    const bool by_parts  = nt <= 8 && n_threads >= 4 && hc_proj_enabled() &&
+        hc_fn->type == GGML_TYPE_F32 && hc_fn->ne[0] == n_embd * hc && hc_fn->ne[1] <= 64 && hc <= 8;
+    const bool by_tokens = !by_parts && nt >= 32 && nt >= 4*(int64_t) n_threads && hc_proj_enabled() && ggml_hc_proj_tokens_fits(hc_fn, x);
+    if (by_parts || by_tokens) {
+        auto proj = by_tokens ? ggml_hc_proj_tokens(ctx0, hc_fn, x, pre_in, norm_rms_eps) : ggml_hc_proj(ctx0, hc_fn, x, pre_in, norm_rms_eps);
         cb(proj, "hc_pre", il);
         if (pre_in) {
             const int64_t n_mix = hc_fn->ne[1];

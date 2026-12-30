@@ -1,6 +1,8 @@
 // The small operations that were rewritten for speed give the values of their plain definitions, for one
 // thread and for several: rms_norm (sum of squares on several chains), hc_post (vectorized per token), hc_proj
 // (norm, projection and collapse in one node), rope (cos/sin tables kept between nodes) and argmax (AVX512).
+// For a batch, hc_proj by tokens and the products with a float matrix shared by tokens give, bit for bit, what the
+// separate nodes give for each token alone.
 
 #include "ggml.h"
 
@@ -12,6 +14,7 @@
 #include <vector>
 
 static int n_fail = 0;
+static int n_hc_tokens = 0;   // cases of hc_proj by tokens, 0 where there is no AVX-512
 static std::mt19937 rng(57);
 
 #define CHECK(cond) do { \
@@ -205,6 +208,108 @@ static void test_hc_chain(int ne0, int S, int T) {
     ggml_free(ctx);
 }
 
+static bool same_bits(const float * a, const float * b, size_t n) {
+    return memcmp(a, b, n*sizeof(float)) == 0;
+}
+
+// A sum of two tensors and the weighted sum of the experts, for a token and for the few of a draft: whether the threads
+// share the rows or the elements of each row, the results are those of one thread
+static void test_long_rows(int n, int T) {
+    constexpr int n_used = 6;
+    ggml_init_params ip = { (size_t) 4*n*T*(2*n_used + 40) + ((size_t) 16 << 20), nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * a = rnd(ctx, n, T), * b = rnd(ctx, n + 7, T), * x = rnd(ctx, n, n_used, T), * w = rnd(ctx, 1, n_used, T);
+    ggml_tensor * bv = ggml_view_2d(ctx, b, n, T, b->nb[1], 3*sizeof(float));   // rows that are not side by side
+    ggml_tensor * scales = rnd(ctx, 40), * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, T);
+    for (int i = 0; i < n_used*T; ++i) ((int32_t *) ids->data)[i] = rng()%40;
+    std::vector<float> ref[4];
+    for (int n_threads : k_threads) {
+        ggml_tensor * scaled = ggml_mul_multi_add(ctx, x, w);
+        scaled->src[2] = scales;
+        scaled->src[3] = ids;
+        ggml_tensor * nodes[4] = { ggml_add(ctx, a, bv), ggml_add_inplace(ctx, ggml_dup(ctx, a), bv), ggml_mul_multi_add(ctx, x, w), scaled };
+        for (int k = 0; k < 4; ++k) {
+            const std::vector<float> y = compute(ctx, nodes[k], n_threads);
+            if (n_threads == 1) { ref[k] = y; continue; }
+            if (!same_bits(y.data(), ref[k].data(), y.size())) {
+                fprintf(stderr, "FAILED: %s of %d values, %d tokens, %d threads\n", k < 2 ? "sum" : "weighted sum", n, T, n_threads);
+                n_fail++;
+            }
+        }
+    }
+    for (int i = 0; i < n*T; ++i) {
+        CHECK(ref[0][i] == ((const float *) a->data)[i] + ((const float *) b->data)[(size_t) i/n*(n + 7) + i%n + 3] && ref[1][i] == ref[0][i]);
+        if (n_fail > 20) break;
+    }
+    ggml_free(ctx);
+}
+
+// The products of a batch with a float matrix: the results of each token computed alone
+static void test_float_batch(ggml_type type, int n, int n_rows, int T) {
+    ggml_init_params ip = { (size_t) 16*n*(n_rows + 2*T) + (size_t) 64*n_rows*T + ((size_t) 16 << 20), nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * wf = rnd(ctx, n, n_rows), * w = wf;
+    if (type == GGML_TYPE_F16) {
+        w = ggml_new_tensor_2d(ctx, type, n, n_rows);
+        ggml_fp32_to_fp16_row((const float *) wf->data, (ggml_fp16_t *) w->data, ggml_nelements(w));
+    }
+    ggml_tensor * x = rnd(ctx, n, T, 1, 3.0f);
+    std::vector<float> ref;
+    for (int t = 0; t < T; ++t) {
+        const std::vector<float> r = compute(ctx, ggml_mul_mat(ctx, w, ggml_view_2d(ctx, x, n, 1, x->nb[1], t*x->nb[1])), 1);
+        ref.insert(ref.end(), r.begin(), r.end());
+    }
+    for (int n_threads : k_threads) {
+        const std::vector<float> y = compute(ctx, ggml_mul_mat(ctx, w, x), n_threads);
+        if (y.size() != ref.size() || !same_bits(y.data(), ref.data(), y.size())) {
+            fprintf(stderr, "FAILED: %s matrix of %d x %d by %d tokens, %d threads\n", ggml_type_name(type), n, n_rows, T, n_threads);
+            n_fail++;
+        }
+    }
+    ggml_free(ctx);
+}
+
+// hc_proj by tokens against rms_norm, mul_mat and mul_multi_add on each token alone
+static void test_hc_tokens(int ne0, int T) {
+    constexpr int S = 4, M = 24;
+    ggml_init_params ip = { (size_t) 64*ne0*S*(T + 16) + ((size_t) 64 << 20), nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+    const float eps = 1e-6f;
+    ggml_tensor * x   = rnd(ctx, ne0, S, T, 2.0f);
+    ggml_tensor * fn  = rnd(ctx, ne0*S, M, 1, 0.02f);
+    ggml_tensor * pre = rnd(ctx, S, T);
+    if (!ggml_hc_proj_tokens_fits(fn, x)) {
+        ggml_free(ctx);
+        return;
+    }
+    for (int t = 0; t < T; ++t) {   // among them a token of zeros, of tiny and of large values
+        const float f = t%11 == 3 ? 0.0f : t%11 == 5 ? 1e-22f : t%11 == 7 ? -1e15f : 1.0f;
+        for (int i = 0; i < ne0*S; ++i) ((float *) x->data)[(size_t) t*ne0*S + i] *= f;
+    }
+    std::vector<float> mixes, sum;
+    for (int t = 0; t < T; ++t) {
+        ggml_tensor * xt = ggml_view_3d(ctx, x, ne0, S, 1, x->nb[1], x->nb[2], t*x->nb[2]);
+        ggml_tensor * pt = ggml_view_2d(ctx, pre, S, 1, pre->nb[1], t*pre->nb[1]);
+        const std::vector<float> m = compute(ctx, ggml_mul_mat(ctx, fn, ggml_rms_norm(ctx, ggml_reshape_2d(ctx, xt, ne0*S, 1), eps)), 1);
+        const std::vector<float> s = compute(ctx, ggml_mul_multi_add(ctx, xt, ggml_reshape_4d(ctx, pt, 1, S, 1, 1)), 1);
+        mixes.insert(mixes.end(), m.begin(), m.end());
+        sum.insert(sum.end(), s.begin(), s.end());
+    }
+    for (int n_threads : k_threads) {
+        for (bool with_pre : { false, true }) {
+            const std::vector<float> y = compute(ctx, ggml_hc_proj_tokens(ctx, fn, x, with_pre ? pre : nullptr, eps), n_threads);
+            const size_t off = ggml_hc_proj_sum_offset(M, T);
+            const bool size  = y.size() == (with_pre ? off + sum.size() : mixes.size());
+            if (!size || !same_bits(y.data(), mixes.data(), mixes.size()) || (with_pre && !same_bits(y.data() + off, sum.data(), sum.size()))) {
+                fprintf(stderr, "FAILED: hc_proj by tokens, %d x %d streams, %d tokens%s, %d threads\n", ne0, S, T, with_pre ? ", pre" : "", n_threads);
+                n_fail++;
+            }
+        }
+    }
+    ++n_hc_tokens;
+    ggml_free(ctx);
+}
+
 // plain rope on the last n_dims of each row when flipped, on the first ones otherwise; back = inverse rotation
 static void test_rope(int ne0, int n_dims, int n_head, int T, bool back) {
     ggml_init_params ip = { (size_t) 64 << 20, nullptr, false };
@@ -333,6 +438,24 @@ int main() {
     }
     for (int T : { 1, 5, 32 }) {
         test_hc_chain(5120, 4, T);
+    }
+    for (int T : { 1, 3, 15, 16, 17, 40, 131 }) {
+        test_hc_tokens(5120, T);
+        test_hc_tokens(64,   T);
+        test_hc_tokens(320,  T);    // 1280 values: 5 times the columns taken at a time
+    }
+    printf("hc_proj by tokens: %d cases\n", n_hc_tokens);
+    for (int T : { 1, 2, 3, 5, 7, 9 }) {
+        test_long_rows(5120,   T);   // the experts of DeepSeek-V4.1, and their sum with the shared one
+        test_long_rows(4099,   T);
+        test_long_rows(100,    T);
+        test_long_rows(129280, T);   // the tokens it knows: what the drafter adds to its scores
+    }
+    for (int T : { 17, 32, 33, 131, 200 }) {
+        test_float_batch(GGML_TYPE_F32, 5120, 384, T);   // the gate of the experts of DeepSeek-V4.1
+        test_float_batch(GGML_TYPE_F32, 20480, 24, T);   // its hyper-connections
+        test_float_batch(GGML_TYPE_F32, 100,   37, T);
+        test_float_batch(GGML_TYPE_F16, 384,   50, T);
     }
     for (bool back : { false, true }) {
         test_rope(512,  64, 64, 1, back); // DeepSeek-V4 query: many rows, one position

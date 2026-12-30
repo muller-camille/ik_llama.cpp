@@ -810,6 +810,23 @@ extern "C" IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
             }
             return true;
         }
+        if (is_float && Ny >= 4*nth) {
+            // A batch, and a matrix with few rows: every thread takes tokens of its own, once. (Rows of the matrix by
+            // blocks of tokens had each thread read most of the batch again, and an uneven share where the rows are
+            // not a multiple of 16.) A tile fits in the L2 cache with its tokens.
+            constexpr int k_nrc = 5;    // rows and tokens of the largest kernel
+            const int x_step = k_nrc*std::max<long>(1, (512*1024/k_nrc)/strideA);
+            const int y_step = k_nrc*std::max<long>(1, (768*1024/k_nrc)/strideB);
+            const int last_y = (int)((int64_t)Ny*(ith + 1)/nth);
+            for (int iy = (int)((int64_t)Ny*ith/nth); iy < last_y; iy += y_step) {
+                for (int ix = 0; ix < Nx; ix += x_step) {
+                    const int nrc_x = std::min<int>(x_step, Nx - ix);
+                    DataInfo info{C + ix, (const char *)B, (size_t)stride_C, row_size_qy, iy, 1, nullptr, 0};
+                    mm.mul_mat_NxM(ne00, (const char *)A + ix*row_size_qx, row_size_qx, info, nrc_x, std::min(last_y, iy + y_step));
+                }
+            }
+            return true;
+        }
         if (is_float) {
             constexpr int k_tile_x = 16;
             int ntile_x = (Nx + k_tile_x - 1)/k_tile_x;

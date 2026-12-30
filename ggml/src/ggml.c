@@ -14,6 +14,7 @@
 #include "ggml-moe-prefetch.h"
 #include "iqk/iqk_quantize.h"
 #include "iqk/iqk_cpu_ops.h"
+#include "iqk/iqk_hc_proj.h"
 #if GGML_USE_IQK_MULMAT
 #include "iqk/iqk_mul_mat.h"
 #include "iqk/iqk_amx.h"
@@ -11577,6 +11578,28 @@ struct ggml_tensor * ggml_hc_proj(
     return result;
 }
 
+bool ggml_hc_proj_tokens_fits(const struct ggml_tensor * fn, const struct ggml_tensor * x) {
+    return fn->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && fn->nb[0] == sizeof(float) && ggml_is_contiguous(x) &&
+        fn->ne[0] == x->ne[0]*x->ne[1] && iqk_hc_proj_tokens_fits(x->ne[0], x->ne[1], fn->ne[1]);
+}
+
+struct ggml_tensor * ggml_hc_proj_tokens(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * fn,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * pre,
+            float                 eps) {
+    GGML_ASSERT(ggml_hc_proj_tokens_fits(fn, x));
+    struct ggml_tensor * result = ggml_hc_proj(ctx, fn, x, pre, eps);
+    result->op_params[1] = 1;
+    return result;
+}
+
+// true for the node of ggml_hc_proj_tokens(), whose threads leave nothing to add up
+static inline bool ggml_hc_proj_by_tokens(const struct ggml_tensor * node) {
+    return node->op_params[1] != 0;
+}
+
 struct ggml_tensor * ggml_mask_to_index(
             struct ggml_context * ctx,
             struct ggml_tensor  * mask,
@@ -14461,6 +14484,39 @@ static void ggml_compute_forward_dup(
 
 // ggml_compute_forward_add
 
+// The threads share the elements of a token in whole cache lines: [first, last) for thread ith. hc_post,
+// hc_proj, add and mul_multi_add split the same way, so a thread finds in its own cache the part of its input that it
+// has just written.
+static inline void ggml_hc_slice(int ne0, int ith, int nth, int * first, int * last) {
+    const int nblock = (ne0 + 15)/16;
+    *first = 16*(int)((int64_t)nblock*ith/nth);
+    *last  = MIN(ne0, 16*(int)((int64_t)nblock*(ith + 1)/nth));
+}
+
+// A sum of long rows, fewer of them than threads: every thread adds its slice of each row. By rows one thread did all
+// the work of the token, or of the few of a draft, on values that the others had just computed.
+// GGML_SHARE_SLICES=0 in the environment: by rows, as before, to compare.
+static bool ggml_share_slices_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_SHARE_SLICES");
+        enabled = !(env && strcmp(env, "0") == 0);
+    }
+    return enabled;
+}
+
+static inline bool ggml_add_by_slices(const struct ggml_tensor * node, int nth) {
+    const struct ggml_tensor * a = node->src[0], * b = node->src[1];
+    return node->ne[0] >= 4096 && ggml_nelements(node) >= 8192 && ggml_nrows(node) < nth && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
+        node->type == GGML_TYPE_F32 && a->nb[0] == sizeof(float) && b->nb[0] == sizeof(float) && node->nb[0] == sizeof(float) &&
+        ggml_are_same_shape(a, b) && node->ne[0] <= INT_MAX && ggml_share_slices_enabled();
+}
+
+static inline bool ggml_mul_multi_add_by_slices(const struct ggml_tensor * node, int nth) {
+    const struct ggml_tensor * a = node->src[0];
+    return node->ne[1] < nth && a->ne[0] >= 1024 && ggml_nelements(a) >= 16384 && ggml_share_slices_enabled();
+}
+
 static void ggml_compute_forward_add_f32(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst) {
@@ -14479,6 +14535,17 @@ static void ggml_compute_forward_add_f32(
 
     GGML_ASSERT( nb0 == sizeof(float));
     GGML_ASSERT(nb00 == sizeof(float));
+
+    if (ggml_add_by_slices(dst, nth)) {
+        int first, last;
+        ggml_hc_slice((int)ne0, ith, nth, &first, &last);
+        for (int64_t i3 = 0; i3 < ne3 && first < last; ++i3) for (int64_t i2 = 0; i2 < ne2; ++i2) for (int64_t i1 = 0; i1 < ne1; ++i1) {
+            ggml_vec_add_f32(last - first, (float *) ((char *) dst->data + i3*nb3 + i2*nb2 + i1*nb1) + first,
+                    (const float *) ((const char *) src0->data + i3*nb03 + i2*nb02 + i1*nb01) + first,
+                    (const float *) ((const char *) src1->data + i3*nb13 + i2*nb12 + i1*nb11) + first);
+        }
+        return;
+    }
 
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
@@ -26917,14 +26984,6 @@ static bool ggml_hc_proj_enabled(void) {
     return enabled;
 }
 
-// The threads share the elements of a token in whole cache lines: [first, last) for thread ith. hc_post and
-// hc_proj split the same way, so a thread finds in its own cache the part of the streams it has just written.
-static inline void ggml_hc_slice(int ne0, int ith, int nth, int * first, int * last) {
-    const int nblock = (ne0 + 15)/16;
-    *first = 16*(int)((int64_t)nblock*ith/nth);
-    *last  = MIN(ne0, 16*(int)((int64_t)nblock*(ith + 1)/nth));
-}
-
 static void ggml_hc_post_token_f32(int S, int first, int last,
         const float * x, const float * post, const float * comb,
         const char * res, size_t res_nb1, char * dst, size_t dst_nb1) {
@@ -27059,6 +27118,18 @@ static void ggml_compute_forward_hc_proj_f32(
     const int     S   = x->ne[1];
     const int64_t T   = x->ne[2];
     const int     M   = fn->ne[1];
+
+    if (ggml_hc_proj_by_tokens(dst)) {
+        const size_t size = iqk_hc_proj_tokens_work_size();
+        GGML_ASSERT(params->wsize >= nth*size + 64);
+        float eps;
+        memcpy(&eps, dst->op_params, sizeof(float));
+        iqk_hc_proj_tokens(ne0, S, T, (const char *)ggml_numa_local(fn->data, ith), fn->nb[1], (const float *)x->data,
+                pre ? (const char *)pre->data : NULL, pre ? pre->nb[1] : 0, eps, (float *)dst->data,
+                pre ? (float *)dst->data + ggml_hc_proj_sum_offset(M, T) : NULL,
+                (char *)GGML_PAD((uintptr_t)params->wdata, 64) + ith*size, ith, nth);
+        return;
+    }
 
     const size_t part_size = ggml_hc_proj_part_size(M, T);
     GGML_ASSERT(params->wsize >= nth*part_size*sizeof(double));
@@ -29157,7 +29228,13 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_MUL_MULTI_ADD:
             {
-                iqk_mul_multi_add(tensor, params->ith, params->nth);
+                if (ggml_mul_multi_add_by_slices(tensor, params->nth)) {
+                    int first, last;
+                    ggml_hc_slice((int)tensor->ne[0], params->ith, params->nth, &first, &last);
+                    iqk_mul_multi_add_slice(tensor, first, last);
+                } else {
+                    iqk_mul_multi_add(tensor, params->ith, params->nth);
+                }
             } break;
         case GGML_OP_HADAMARD:
             {
@@ -31832,7 +31909,8 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
                 } break;
             case GGML_OP_HC_PROJ:
                 {
-                    cur = n_threads*ggml_hc_proj_part_size(node->src[0]->ne[1], node->src[1]->ne[2])*sizeof(double);
+                    cur = ggml_hc_proj_by_tokens(node) ? n_threads*iqk_hc_proj_tokens_work_size() + 64 :
+                        n_threads*ggml_hc_proj_part_size(node->src[0]->ne[1], node->src[1]->ne[2])*sizeof(double);
                 } break;
             case GGML_OP_COUNT:
                 {
@@ -32278,9 +32356,11 @@ static bool ggml_serial_nodes_enabled(void) {
 //  - one thread computes it about as fast as all of them. For most of these operations the threads share the
 //    rows, so with one row (a single token) one thread does all the work anyway.
 // GGML_SERIAL_NODES=0 in the environment turns this off.
-static inline bool ggml_node_is_serial(const struct ggml_tensor * node) {
+static inline bool ggml_node_is_serial(const struct ggml_tensor * node, int nth) {
     switch (node->op) {
         case GGML_OP_ADD:
+            if (ggml_add_by_slices(node, nth)) return false;
+            return ggml_nelements(node) <= 32768;
         case GGML_OP_MUL:
         case GGML_OP_SQRT:
         case GGML_OP_CLAMP:
@@ -32293,6 +32373,8 @@ static inline bool ggml_node_is_serial(const struct ggml_tensor * node) {
             // cache any more, and one thread waits for the memory much longer than 32 threads do.
             return ggml_nelements(node) <= (ggml_hc_proj_enabled() ? 8192 : 65536);
         case GGML_OP_MUL_MULTI_ADD:
+            if (ggml_mul_multi_add_by_slices(node, nth)) return false;
+            return ggml_nelements(node) <= 16384;
         case GGML_OP_REPEAT:
         case GGML_OP_CONCAT:
         case GGML_OP_GET_ROWS:
@@ -32356,7 +32438,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         if (ggml_is_noop(node)) continue;
 
-        if (serial_nodes && ggml_node_is_serial(node)) {
+        if (serial_nodes && ggml_node_is_serial(node, params.nth)) {
             if (state->ith == 0) {
                 ggml_compute_forward(&params_serial, node, cgraph, node_n);
                 if (prof_time) {
@@ -32425,7 +32507,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             }
         }
 
-        if (node->op == GGML_OP_HC_PROJ) {
+        if (node->op == GGML_OP_HC_PROJ && !ggml_hc_proj_by_tokens(node)) {
             // the threads left partial results: thread 0 adds them up, the way it computes a serial node
             if (state->ith == 0) {
                 ggml_compute_forward_hc_proj_tail(&params, node);

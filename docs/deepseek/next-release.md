@@ -1,5 +1,8 @@
-since: rhel8-b5475
+since: rhel8-b5477
 
-- **The experts of a prompt go through Intel AMX.** They are the largest part of the reading of a prompt, 38% of a batch. An expert that 16 tokens of a batch or more have picked is multiplied with the integer tiles of the processor. The results are the same as before bit for bit, so the text is the same. The speed is not measured yet; `GGML_AMX_EXPERTS=0` goes back, to compare. Generation does not change: it has too few tokens per expert.
-- **A token written alone has its indexer in AVX-512 again.** With the tiles of AMX it took 3.56 ms instead of 3.32 after 318,961 tokens. The batches of a prompt and the drafts keep the tiles. The same rows, so the same text.
-- Measured with `rhel8-b5474`, on a text of 318,961 tokens: read at 505.6 tokens/s instead of 457.0 with `GGML_INDEXER_AMX=0`, the same text ([measurements](https://github.com/muller-camille/ik_llama.cpp/blob/main/docs/deepseek/measurements.md#rhel8-b5474-the-indexer-through-amx)). With the drafter: 500.7 instead of 455.5, and 24.78 tokens/s generated after it.
+Four changes for speed, all with the same results bit for bit, so the same text. None is measured yet; each has a switch to compare, except the second one.
+
+- **The hyper-connections of a prompt batch in one node.** Each thread computes tokens of its own in its cache, instead of writing the normalized streams of the batch to memory and reading them back. These nodes were 267 ms of a batch of 4025. `GGML_HC_BATCH=0` goes back.
+- **The gate that picks the experts** is shared by tokens in a batch: the threads no longer read most of the batch each.
+- **The attention of a prompt batch** (with `GGML_AMX_ATTN=1`) converts the rows that two tokens in a row read only once, asks for the next ones while it computes, and no longer copies the whole compressed cache first. `GGML_AMX_ATTN_REUSE=0` and `GGML_LAZY_CONCAT=0` go back. `GGML_PROFILE=1` says how many rows were taken over.
+- **The sums of a draft** (its experts, the shared expert, the scores of the drafter) are computed by all the threads instead of one. `GGML_SHARE_SLICES=0` goes back.

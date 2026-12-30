@@ -30,6 +30,8 @@ void iqk_glm45moe_experts(struct ggml_tensor * dst, struct ggml_tensor * topk_vi
 void iqk_openai_experts(struct ggml_tensor * topk, struct ggml_tensor * softmax, int ith, int nth);
 
 void iqk_mul_multi_add(struct ggml_tensor * dst, int ith, int nth);
+// the elements [first, last) of every row, for a caller that shares out the elements of a few rows
+void iqk_mul_multi_add_slice(struct ggml_tensor * dst, int first, int last);
 
 void iqk_hadamard(struct ggml_tensor * dst, int ith, int nth);
 
