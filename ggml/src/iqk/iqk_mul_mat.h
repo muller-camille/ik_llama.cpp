@@ -123,6 +123,29 @@ struct iqk_fa_two_parts {
     long         stride1;
 };
 
+// The rows of the cache that thread ith of nth will read in an attention node with few query rows, for it to ask for them in
+// advance: iqk_fa_ahead_init() finds them (false: nothing is known), when the mask and the lists of the node are computed, and
+// iqk_fa_ahead_next() gives them one by one, row_size bytes each; NULL after the last one.
+#define IQK_FA_AHEAD_PIECES 8
+struct iqk_fa_ahead {
+    size_t row_size;
+    int    t, i;                                                                   // the next one
+    int    n_pieces;                                                               // rows read where they are
+    struct { const char * k; long stride; int n; } piece[IQK_FA_AHEAD_PIECES];
+    const char * lists;                                                            // or those of the lists, NULL: pieces
+    size_t stride_l;
+    int    n_idx, n_lists;
+    const char * mask;
+    size_t stride_m;
+    int    lo, hi;
+    struct iqk_fa_two_parts parts;
+};
+IQK_API bool iqk_fa_ahead_init(struct iqk_fa_ahead * out, const struct ggml_tensor * node, const struct iqk_fa_two_parts * two, int ith, int nth);
+IQK_API const char * iqk_fa_ahead_next(struct iqk_fa_ahead * s);
+
+// The rows [first, first + n) of a matrix that thread ith of nth starts with in iqk_mul_mat, for a few tokens
+IQK_API void iqk_mul_mat_first_rows(long Nx, long Ny, int typeA, long strideA, int typeB, int ith, int nth, long * first, long * n);
+
 IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float max_bias,
                             int neq3, int neq2, long nbq3, long nbq2,
                             int nek3, int nek2, long nbk3, long nbk2,

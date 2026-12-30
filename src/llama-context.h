@@ -602,6 +602,12 @@ struct llama_context : public llama_graph_state {
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     size_t  logits_size = 0; // capacity (of floats) for logits
+    // The logits of a DFlash/DSpark drafter are read once, right after the graph, and not copied out of its memory: they are
+    // here until the next graph of this context. NULL: in logits, as for every other model.
+    float * logits_in_place = nullptr;
+    float * logits_rows() const { return logits_in_place ? logits_in_place : logits; }
+    // while a graph is built: the node to put between the choice of the experts and the experts (llm_build_moe_ffn), or NULL
+    struct ggml_tensor * build_before_experts = nullptr;
     float * logits      = nullptr;
 
     std::vector<int32_t> output_ids; // map batch token positions to ids of the logits and embd buffers

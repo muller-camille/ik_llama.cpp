@@ -101,7 +101,7 @@ constexpr int    k_fa_seen_max_pieces = k_fa_seen_max_runs + 1;   // a run may s
 constexpr int    k_fa_seen_max_q      = 8;     // query rows: with 8 and more, K is repacked for all the threads
 constexpr int    k_fa_seen_max_rows   = 8192;  // of the cache: the mask is scanned by every thread
 constexpr int    k_fa_seen_max_groups = 8;     // of rows
-constexpr int    k_fa_listed_ahead    = 3;     // rows of a list asked for before they are copied
+constexpr int    k_fa_listed_ahead    = 8;     // rows of a list asked for before they are copied
 
 // What the choice of R goes by, in microseconds. Measured on 2 x 16 cores with 32 threads, DeepSeek-V4.1 (64 heads
 // of 512, 1 kB per row of K), by letting every node draw its R (GGML_FA_ROW_GROUPS=-1) and timing it:
@@ -140,10 +140,12 @@ inline bool fa_env_parts_ahead() {
     static const bool on = [] { const char * e = getenv("GGML_FA_PARTS_AHEAD"); return !(e && e[0] == '0'); }();
     return on;
 }
-// GGML_FA_ROWS_AHEAD=0: rows gathered from the two parts of K are not asked for in advance.
-inline bool fa_env_rows_ahead() {
-    static const bool on = [] { const char * e = getenv("GGML_FA_ROWS_AHEAD"); return !(e && e[0] == '0'); }();
-    return on;
+// GGML_FA_ROWS_AHEAD: how many rows gathered from the two parts of K are asked for before they are copied; 0: none. With 3, as
+// up to rhel8-b5488, a thread gets some 5 GB/s of rows that lie anywhere in the cache (rhel8-b5482, by the model above), where it
+// reads weights at 11 to 14: each row is on a page of its own, which has to be found first.
+inline int fa_env_rows_ahead() {
+    static const int n = [] { const char * e = getenv("GGML_FA_ROWS_AHEAD"); return e && e[0] ? std::max(0, std::min(64, atoi(e))) : k_fa_listed_ahead; }();
+    return n;
 }
 // A number that all the threads of a node find and that changes from node to node: the bits of the first query.
 inline uint32_t fa_draw(const void * q) {
@@ -419,13 +421,10 @@ bool fa_grid_run(const fa_grid_args & a, const fa_piece * piece, int n_pieces, s
 // The rows in view are whole blocks of the cache, read where they are: row group a.ith % R takes its share of the
 // blocks, as pieces of the runs. With K in two parts, a piece ends where the first part does: that is at a whole
 // block (the caller sees to it).
-bool iqk_fa_seen_rows(const fa_grid_args & a, int n_runs, const int * first, const int * last,
-        const fa_rows & rows, const char * mask, int stride_m) {
-    const int r = a.ith%a.R;
-    fa_piece piece[k_fa_seen_max_pieces];
+int fa_seen_pieces(int R, int r, int n_runs, const int * first, const int * last, const fa_rows & rows, const char * mask, fa_piece * piece) {
     int n_pieces = 0, n_blocks = 0;
     for (int i = 0; i < n_runs; ++i) n_blocks += last[i] - first[i];
-    const int b0 = int(int64_t(n_blocks)*r/a.R), b1 = int(int64_t(n_blocks)*(r + 1)/a.R);
+    const int b0 = int(int64_t(n_blocks)*r/R), b1 = int(int64_t(n_blocks)*(r + 1)/R);
     const int cut = rows.two ? rows.two->n0/32 : -1;   // the block where the second part begins
     auto add = [&] (int block_lo, int block_hi) {
         if (block_lo >= block_hi) return;
@@ -448,6 +447,13 @@ bool iqk_fa_seen_rows(const fa_grid_args & a, int n_runs, const int * first, con
             add(block_lo, block_hi);
         }
     }
+    return n_pieces;
+}
+
+bool iqk_fa_seen_rows(const fa_grid_args & a, int n_runs, const int * first, const int * last,
+        const fa_rows & rows, const char * mask, int stride_m) {
+    fa_piece piece[k_fa_seen_max_pieces];
+    const int n_pieces = fa_seen_pieces(a.R, a.ith%a.R, n_runs, first, last, rows, mask, piece);
     return fa_grid_run(a, piece, n_pieces, stride_m);
 }
 
@@ -469,7 +475,7 @@ struct fa_listed {
     const fa_rows * rows;  // where K and V are
     size_t       row_size_k, row_size_v;
     int          lo, hi;   // the range of the row group of the thread: lo <= row < hi
-    bool         ahead;    // ask for the rows a few places further in the list while one is copied
+    int          ahead;    // ask for the row so many places further in the range while one is copied, 0: do not
     char       * buf;      // for the rows of one query row: K, V if it is not K, the mask
     int          cap;      // rows that buf holds
 };
@@ -496,23 +502,28 @@ static bool fa_listed_own_rows(void * ctx, int t, fa_piece & piece) {
     auto local_k = L.buf;
     auto local_v = own_v ? local_k + size_t(L.cap)*L.row_size_k : local_k;
     auto local_m = (uint16_t *)(local_k + size_t(L.cap)*(L.row_size_k + (own_v ? L.row_size_v : 0)));
+    // Rows that were not just copied next to each other come from the memory, one cache miss after the other unless several are
+    // on their way at a time: L.ahead of those of the range are, from the first one on.
+    int asked = 0;
+    auto ask = [&] () {
+        while (asked < L.n_idx) {
+            const int next = id[asked++];
+            if (!fa_listed_in_view(next, m, L.lo, L.hi)) continue;
+            auto pk = L.rows->row_k(next);
+            for (size_t o = 0; o < L.row_size_k; o += 64) FA_PREFETCH(pk + o);
+            if (own_v) {
+                auto pv = L.rows->row_v(next);
+                for (size_t o = 0; o < L.row_size_v; o += 64) FA_PREFETCH(pv + o);
+            }
+            return;
+        }
+    };
+    for (int n = 0; n < L.ahead; ++n) ask();
     int j = 0;
     for (int i = 0; i < L.n_idx; ++i) {
-        if (L.ahead && i + k_fa_listed_ahead < L.n_idx) {
-            // Rows that were not just copied next to each other come from the memory, one cache miss after the
-            // other unless several are on their way at a time.
-            const int next = id[i + k_fa_listed_ahead];
-            if (next >= L.lo && next < L.hi) {
-                auto pk = L.rows->row_k(next);
-                for (size_t o = 0; o < L.row_size_k; o += 64) FA_PREFETCH(pk + o);
-                if (own_v) {
-                    auto pv = L.rows->row_v(next);
-                    for (size_t o = 0; o < L.row_size_v; o += 64) FA_PREFETCH(pv + o);
-                }
-            }
-        }
         const int row = id[i];
         if (!fa_listed_in_view(row, m, L.lo, L.hi)) continue;
+        if (L.ahead) ask();
         std::memcpy(local_k + size_t(j)*L.row_size_k, L.rows->row_k(row), L.row_size_k);
         if (own_v) std::memcpy(local_v + size_t(j)*L.row_size_v, L.rows->row_v(row), L.row_size_v);
         // a mask may hold other values than 0 for a row in view
@@ -538,12 +549,10 @@ int fa_listed_count(const ggml_tensor * indexer, const char * mask, int nek1) {
     return n;
 }
 
-bool iqk_fa_listed_rows(const fa_grid_args & a, const ggml_tensor * indexer, int n_first, int nek1,
-        const fa_rows & rows, size_t row_size_k, size_t row_size_v, const char * mask, int stride_m) {
-    const int R = a.R, r = a.ith%R;
-    // The ranges: the rows of the first list in view, R parts of them. They need not be in rising order for the
-    // ranges to cover the cache without overlap, only for the parts to be alike.
-    int lo = 0, hi = nek1;
+// The ranges: the rows of the first list in view, R parts of them. They need not be in rising order for the
+// ranges to cover the cache without overlap, only for the parts to be alike.
+void fa_listed_range(int R, int r, const ggml_tensor * indexer, int n_first, int nek1, const char * mask, int & lo, int & hi) {
+    lo = 0; hi = nek1;
     if (R > 1) {
         auto id = (const int32_t *)indexer->data;
         int count = 0, cut = 1, at = 0;
@@ -558,13 +567,19 @@ bool iqk_fa_listed_rows(const fa_grid_args & a, const ggml_tensor * indexer, int
             ++count;
         }
     }
+}
+
+bool iqk_fa_listed_rows(const fa_grid_args & a, const ggml_tensor * indexer, int n_first, int nek1,
+        const fa_rows & rows, size_t row_size_k, size_t row_size_v, const char * mask, int stride_m) {
+    int lo, hi;
+    fa_listed_range(a.R, a.ith%a.R, indexer, n_first, nek1, mask, lo, hi);
     const int n_idx = int(indexer->ne[0]);
     // the rows start on a cache line
     auto buf = a.work + size_t(a.ith)*a.size_thread + fa_seen_thread_size(a.Dv, a.neq1, a.neq2, a.nth);
     buf += (64 - (uintptr_t(buf) & 63)) & 63;
     // rows in two parts were not copied next to each other a moment ago: they are asked for in advance
     fa_listed L = { (const char *)indexer->data, size_t(indexer->nb[1]), n_idx, mask, size_t(stride_m), &rows,
-        row_size_k, row_size_v, lo, hi, rows.two != nullptr && a.rows_ahead, buf, fa_listed_rows_cap(n_idx) };
+        row_size_k, row_size_v, lo, hi, rows.two != nullptr && a.rows_ahead ? std::max(1, fa_env_rows_ahead()) : 0, buf, fa_listed_rows_cap(n_idx) };
     return fa_grid_run(a, nullptr, 0, 0, fa_listed_own_rows, &L);
 }
 
@@ -857,6 +872,101 @@ static bool fa_kernel_available(int type_k, int type_v, int Dk, int Dv) {
     return ok;
 }
 
+// The way a node with one K/V head and few query rows takes, and its rows: found by every thread, and by those that ask for the
+// rows in advance.
+struct fa_way {
+    int  R = 0;            // row groups, 0: neither of the two ways
+    bool listed = false;   // the rows of the lists are gathered, or the runs of blocks are read where they are
+    int  n_first = 0;      // rows of the first list in view
+    int  n_runs = 0, first[k_fa_seen_max_runs], last[k_fa_seen_max_runs];
+};
+
+static fa_way fa_grid_way(const ggml_tensor * indexer, const char * mask, int stride_m, const iqk_fa_two_parts * two_parts, size_t row_size_k,
+        int Dk, int Dv, int neq1, int neq2, int nek1, int nth, uint32_t draw) {
+    fa_way w;
+    // A mask, and no index list or one that only repeats the mask: the blocks of the cache with a row in
+    // view are read where they are. When the rows in view are scattered, so that their blocks hold more
+    // than twice as many rows, the list is used. In two parts, the first one has to end at a whole block.
+    int n_seen = 0;
+    if (mask && nek1%32 == 0 && nek1 <= k_fa_seen_max_rows && (!two_parts || two_parts->n0%32 == 0) &&
+        (!indexer || fa_index_is_mask(indexer, mask, neq1, stride_m, nek1, n_seen))) {
+        w.n_runs = fa_seen_runs(mask, neq1, stride_m, nek1, w.first, w.last);
+        int n_blocks = 0;
+        for (int r = 0; r < w.n_runs; ++r) n_blocks += w.last[r] - w.first[r];
+        const bool scattered = indexer && 32*n_blocks > 2*n_seen;
+        w.R = w.n_runs > 0 && !scattered ? fa_seen_row_groups(32*n_blocks, 32*n_blocks, row_size_k, false, Dk, Dv, neq1, neq2, nth,
+                draw) : 0;
+        if (w.R > 0) return w;
+    }
+    // An index list per query row: every query row on the rows of its list, gathered by the threads of the grid.
+    if (indexer && indexer->type == GGML_TYPE_I32 && indexer->ne[2] == 1 && indexer->ne[1] >= neq1) {
+        w.listed  = true;
+        w.n_first = fa_listed_count(indexer, mask, nek1);
+        // the lists of the other query rows name some rows that the first one does not: a quarter, as a guess
+        w.R = fa_seen_row_groups(w.n_first, w.n_first*(1 + 0.25*(neq1 - 1)), row_size_k, true, Dk, Dv, neq1, neq2, nth, draw);
+    }
+    return w;
+}
+
+extern "C" IQK_API bool iqk_fa_ahead_init(struct iqk_fa_ahead * out, const struct ggml_tensor * node, const struct iqk_fa_two_parts * two, int ith, int nth) {
+    const ggml_tensor * q = node->src[0], * k = node->src[1], * v = node->src[2], * mask = node->src[3], * indexer = node->src[5];
+    // only what is sure to go this way, with one row to read where K and V are the same
+    if (q->ne[1] >= k_fa_seen_max_q || q->ne[3] != 1 || k->ne[2] != 1 || k->ne[3] != 1 || v->ne[2] != 1 || v->ne[3] != 1 || !iqk_fa_skip_masked() ||
+        fa_env_row_groups() < 0 || k->type != v->type || !are_kv_types_supported(k->type, v->type) || k->ne[0] != v->ne[0] ||
+        (!two && (k->data != v->data || k->nb[1] != v->nb[1])) || (mask && mask->type != GGML_TYPE_F16)) return false;
+    const int Dk = k->ne[0], nek1 = k->ne[1], neq1 = q->ne[1];
+    const size_t row = ggml_row_size(k->type, Dk);
+    const char * m = mask ? (const char *)mask->data : nullptr;
+    const int stride_m = mask ? mask->nb[1] : 0;
+    const fa_way w = fa_grid_way(indexer, m, stride_m, two, row, Dk, Dk, neq1, q->ne[2], nek1, nth, 0);
+    if (w.R <= 0) return false;
+    const char * k0 = (const char *)k->data;
+    *out = {};
+    out->row_size = row;
+    if (!w.listed) {
+        const fa_rows rows = { two ? nullptr : k0, two ? nullptr : k0, int(k->nb[1]), int(k->nb[1]), two };
+        fa_piece piece[k_fa_seen_max_pieces];
+        static_assert(k_fa_seen_max_pieces <= IQK_FA_AHEAD_PIECES, "IQK_FA_AHEAD_PIECES");
+        out->n_pieces = fa_seen_pieces(w.R, ith%w.R, w.n_runs, w.first, w.last, rows, m, piece);
+        for (int i = 0; i < out->n_pieces; ++i) out->piece[i] = { piece[i].k, piece[i].stride_k, piece[i].nk };
+        return out->n_pieces > 0;
+    }
+    out->lists    = (const char *)indexer->data;
+    out->stride_l = indexer->nb[1];
+    out->n_idx    = int(indexer->ne[0]);
+    out->n_lists  = neq1;
+    out->mask     = m;
+    out->stride_m = stride_m;
+    if (two) {
+        out->parts = *two;
+    } else {
+        out->parts = { k0, long(k->nb[1]), INT32_MAX, nullptr, 0 };
+    }
+    fa_listed_range(w.R, ith%w.R, indexer, w.n_first, nek1, m, out->lo, out->hi);
+    return true;
+}
+
+extern "C" IQK_API const char * iqk_fa_ahead_next(struct iqk_fa_ahead * s) {
+    if (!s->lists) {
+        for (; s->t < s->n_pieces; ++s->t, s->i = 0) {
+            const auto & p = s->piece[s->t];
+            if (s->i < p.n) return p.k + size_t(s->i++)*p.stride;
+        }
+        return nullptr;
+    }
+    for (; s->t < s->n_lists; ++s->t, s->i = 0) {
+        auto id = (const int32_t *)(s->lists + size_t(s->t)*s->stride_l);
+        auto m  = s->mask ? (const uint16_t *)(s->mask + size_t(s->t)*s->stride_m) : nullptr;
+        while (s->i < s->n_idx) {
+            const int row = id[s->i++];
+            if (!fa_listed_in_view(row, m, s->lo, s->hi)) continue;
+            return row < s->parts.n0 ? (const char *)s->parts.k0 + size_t(row)*s->parts.stride0
+                                     : (const char *)s->parts.k1 + size_t(row - s->parts.n0)*s->parts.stride1;
+        }
+    }
+    return nullptr;
+}
+
 // TODO: get the ggml_type enum here without pollution
 //
 extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float max_bias,
@@ -919,50 +1029,23 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
         const fa_rows rows = { two_parts ? nullptr : (const char *)k, two_parts ? nullptr : (const char *)v, stride_k, stride_v, two_parts };
         const size_t row_size_k = ggml_row_size(ggml_type(int_type_k_in), Dk);
         const size_t row_size_v = ggml_row_size(ggml_type(int_type_v), Dv);
-        // A mask, and no index list or one that only repeats the mask: the blocks of the cache with a row in
-        // view are read where they are. When the rows in view are scattered, so that their blocks hold more
-        // than twice as many rows, the list is used. In two parts, the first one has to end at a whole block.
-        int n_seen = 0;
-        if (mask && nek1%32 == 0 && nek1 <= k_fa_seen_max_rows && (!two_parts || two_parts->n0%32 == 0) &&
-            (!indexer || fa_index_is_mask(indexer, (const char *)mask, neq1, stride_m, nek1, n_seen))) {
-            int first[k_fa_seen_max_runs], last[k_fa_seen_max_runs];
-            const int n_runs = fa_seen_runs((const char *)mask, neq1, stride_m, nek1, first, last);
-            int n_blocks = 0;
-            for (int r = 0; r < n_runs; ++r) n_blocks += last[r] - first[r];
-            const bool scattered = indexer && 32*n_blocks > 2*n_seen;
-            const uint32_t draw = fa_draw(q);
-            a.R = n_runs > 0 && !scattered ? fa_seen_row_groups(32*n_blocks, 32*n_blocks, row_size_k, false, Dk, Dv, neq1, neq2, nth,
-                    draw) : 0;
-            if (a.R > 0) {
-                a.parts_ahead = fa_parts_ahead(a.R, draw);
-                const uint64_t t0 = ith == 0 ? fa_now_ns() : 0;
-                const bool ok = iqk_fa_seen_rows(a, n_runs, first, last, rows, (const char *)mask, stride_m);
-                if (ith == 0) {
-                    fa_stats[a.parts_ahead ? k_fa_in_place : k_fa_in_place_not_ahead][a.R].add(fa_now_ns() - t0);
-                    if (two_parts) fa_n_two_parts.fetch_add(1, std::memory_order_relaxed);
-                }
-                return ok;
+        const uint32_t draw = fa_draw(q);
+        const fa_way w = fa_grid_way(indexer, (const char *)mask, stride_m, two_parts, row_size_k, Dk, Dv, neq1, neq2, nek1, nth, draw);
+        a.R = w.R;
+        if (a.R > 0) {
+            a.parts_ahead = fa_parts_ahead(a.R, draw);
+            // drawn together with the parts when R is drawn: the profile then compares asking in advance with not
+            a.rows_ahead  = fa_env_row_groups() < 0 ? a.parts_ahead : fa_env_rows_ahead() > 0;
+            if (w.listed) a.size_thread += fa_listed_gather_size(int(indexer->ne[0]), row_size_k, row_size_v);
+            const uint64_t t0 = ith == 0 ? fa_now_ns() : 0;
+            const bool ok = w.listed ?
+                iqk_fa_listed_rows(a, indexer, w.n_first, nek1, rows, row_size_k, row_size_v, (const char *)mask, stride_m) :
+                iqk_fa_seen_rows(a, w.n_runs, w.first, w.last, rows, (const char *)mask, stride_m);
+            if (ith == 0) {
+                fa_stats[w.listed ? a.parts_ahead ? k_fa_listed : k_fa_listed_not_ahead : a.parts_ahead ? k_fa_in_place : k_fa_in_place_not_ahead][a.R].add(fa_now_ns() - t0);
+                if (two_parts) fa_n_two_parts.fetch_add(1, std::memory_order_relaxed);
             }
-        }
-        // An index list per query row: every query row on the rows of its list, gathered by the threads of the grid.
-        if (indexer && indexer->type == GGML_TYPE_I32 && indexer->ne[2] == 1 && indexer->ne[1] >= neq1) {
-            const int n_first = fa_listed_count(indexer, (const char *)mask, nek1);
-            // the lists of the other query rows name some rows that the first one does not: a quarter, as a guess
-            const uint32_t draw = fa_draw(q);
-            a.R = fa_seen_row_groups(n_first, n_first*(1 + 0.25*(neq1 - 1)), row_size_k, true, Dk, Dv, neq1, neq2, nth, draw);
-            if (a.R > 0) {
-                a.parts_ahead = fa_parts_ahead(a.R, draw);
-                // drawn together with the parts when R is drawn: the profile then compares asking in advance with not
-                a.rows_ahead  = fa_env_row_groups() < 0 ? a.parts_ahead : fa_env_rows_ahead();
-                a.size_thread += fa_listed_gather_size(int(indexer->ne[0]), row_size_k, row_size_v);
-                const uint64_t t0 = ith == 0 ? fa_now_ns() : 0;
-                const bool ok = iqk_fa_listed_rows(a, indexer, n_first, nek1, rows, row_size_k, row_size_v, (const char *)mask, stride_m);
-                if (ith == 0) {
-                    fa_stats[a.parts_ahead ? k_fa_listed : k_fa_listed_not_ahead][a.R].add(fa_now_ns() - t0);
-                    if (two_parts) fa_n_two_parts.fetch_add(1, std::memory_order_relaxed);
-                }
-                return ok;
-            }
+            return ok;
         }
         if (two_parts) return false;
         if (ith == 0) fa_n_neither.fetch_add(1, std::memory_order_relaxed);
@@ -1508,6 +1591,8 @@ bool iqk_flash_attn_noalibi([[maybe_unused]] int type_q, [[maybe_unused]] int ty
 
 extern "C" IQK_API void iqk_fa_report(void) {}
 extern "C" IQK_API long long iqk_fa_batch_rows(int) { return 0; }
+extern "C" IQK_API bool iqk_fa_ahead_init(struct iqk_fa_ahead *, const struct ggml_tensor *, const struct iqk_fa_two_parts *, int, int) { return false; }
+extern "C" IQK_API const char * iqk_fa_ahead_next(struct iqk_fa_ahead *) { return nullptr; }
 
 #endif
 

@@ -1366,6 +1366,10 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
 
+    // For the tests: what thread ith of nth would ask for in advance for a node of a graph (GGML_READ_AHEAD), run by run
+    GGML_API void ggml_read_ahead_of(const struct ggml_cgraph * cgraph, int node, int ith, int nth,
+            void (*run)(void * data, const char * p, size_t size), void * data);
+
     // argmax along rows
     GGML_API struct ggml_tensor * ggml_argmax(
             struct ggml_context * ctx,

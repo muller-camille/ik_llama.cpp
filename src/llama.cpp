@@ -8246,6 +8246,7 @@ static size_t llama_output_reserve(
     float * output_base = (float *) ggml_backend_buffer_get_base(lctx.buf_output);
 
     lctx.logits = has_logits ? output_base               : nullptr;
+    lctx.logits_in_place = nullptr;
     lctx.embd   = has_embd   ? output_base + logits_size : nullptr;
 
     lctx.output_size = n_outputs_max;
@@ -8982,7 +8983,11 @@ static int llama_decode_internal(
                 float * logits_out = lctx.logits + n_outputs_prev*n_vocab;
                 const int32_t n_outputs_new = lctx.n_outputs;
 
-                if (n_outputs_new) {
+                if (n_outputs_new && llm_arch_is_dflash_family(lctx.model.arch) && n_tokens == n_tokens_all && n_outputs_prev == 0 &&
+                    res->type == GGML_TYPE_F32 && res->ne[0] == n_vocab && res->ne[1] == n_outputs_new && ggml_is_contiguous(res) &&
+                    res->data != nullptr && ggml_backend_buffer_is_host(res->view_src ? res->view_src->buffer : res->buffer)) {
+                    lctx.logits_in_place = (float *) res->data;
+                } else if (n_outputs_new) {
                     GGML_ASSERT( n_outputs_prev + n_outputs_new <= n_outputs);
                     GGML_ASSERT((n_outputs_prev + n_outputs_new)*n_vocab <= (int64_t) lctx.logits_size);
 
@@ -12738,7 +12743,7 @@ struct llama_data_write {
         write(&logits_size, sizeof(logits_size));
 
         if (logits_size) {
-            write(ctx->logits, logits_size * sizeof(float));
+            write(ctx->logits_rows(), logits_size * sizeof(float));
         }
     }
 
@@ -13400,6 +13405,7 @@ struct llama_data_read {
         }
 
         if (logits_size) {
+            ctx->logits_in_place = nullptr;
             read_to(ctx->logits, logits_size * sizeof(float));
         }
     }
@@ -15138,7 +15144,7 @@ void llama_synchronize(struct llama_context * ctx) {
 float * llama_get_logits(struct llama_context * ctx) {
     llama_synchronize(ctx);
 
-    return ctx->logits;
+    return ctx->logits_rows();
 }
 
 float * llama_get_logits_ith(struct llama_context * ctx, int32_t i) {
@@ -15169,7 +15175,7 @@ float * llama_get_logits_ith(struct llama_context * ctx, int32_t i) {
             throw std::runtime_error(format("corrupt output buffer (j=%d, n_outputs=%d)", j, ctx->n_outputs));
         }
 
-        return ctx->logits + j*ctx->model.hparams.n_vocab;
+        return ctx->logits_rows() + j*ctx->model.hparams.n_vocab;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
 #ifndef NDEBUG

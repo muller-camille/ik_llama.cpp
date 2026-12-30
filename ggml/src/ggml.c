@@ -5240,6 +5240,67 @@ inline static void ggml_critical_section_start(void) {
     }
 }
 
+// --- What the next nodes read, asked for by the threads that wait --------------------------------------------------
+//
+// While a token or a draft is computed the memory sets the speed: a step reads some 15 GB of weights. But in the nodes that
+// read little (norms, hyper-connections, activations, the choice of the experts) most threads wait for the others: 3.8 ms of
+// a step of 55 with 32 threads (rhel8-b5482), when the memory has next to nothing to do. What comes next is known by then:
+// the graph gives the next matrices and the cache rows of the next attention, and each thread the part it will compute. So a
+// thread that waits asks for its part, a few cache lines at a time between two looks at the barrier, into its L2 cache.
+// These are hints to the processor: nothing is computed with them, and the results cannot change.
+//
+// Not beyond the experts: which ones the tokens pick is not known, and reading them pushes everything else out of the cache.
+// GGML_READ_AHEAD=<kB>: how much a thread may have asked for in all and not used yet, 1024 unless set (half of the L2 cache
+// of a Sapphire Rapids core), 0: none.
+#if GGML_USE_IQK_MULMAT && defined(__GNUC__) && !defined(_MSC_VER)
+#define GGML_READ_AHEAD 1
+
+#define GGML_AHEAD_MAX_NODES  16   // with something asked for and not used yet
+#define GGML_AHEAD_MAX_TOKENS 16
+
+struct ggml_ahead {
+    const struct ggml_cgraph * cgraph;   // NULL: nothing is asked for in advance
+    int    ith, nth;
+    int    done;                         // the nodes before this one are computed
+    int    from;                         // the nodes before this one need nothing any more
+    int    node, part;                   // the node whose data is being asked for, and which part of it
+    bool   open;                         // the fields below are those of this part
+    bool   idle;                         // nothing more to ask for until `from` moves
+    size_t budget, asked;                // asked: by the nodes in log
+    struct { int node; size_t bytes; } log[GGML_AHEAD_MAX_NODES];
+    int    n_log;
+    // runs of bytes: run k starts at p[k % n_p] + (k/n_p)*stride, count of them for each p
+    const char * p[2];
+    int    n_p;
+    size_t len, stride, size;            // size: of all the runs of one p, the last one may be shorter
+    int    count, k;
+    // or rows of the cache
+    bool   rows;
+    struct iqk_fa_ahead fa;
+    // what is left of the run or the row at hand
+    const char * at, * end;
+};
+
+static _Thread_local struct ggml_ahead g_ahead;
+
+static void ggml_ahead_step(struct ggml_ahead * a);
+#endif
+
+// Between two looks at what a thread waits for
+static inline void ggml_wait_pause(void) {
+#ifdef GGML_READ_AHEAD
+    if (g_ahead.cgraph && !g_ahead.idle) {
+        ggml_ahead_step(&g_ahead);
+        return;
+    }
+#endif
+#if defined(__SSE3__)
+    _mm_pause();
+#elif defined __ARM_NEON
+    __asm__ __volatile__("isb\n");
+#endif
+}
+
 static inline void ggml_barrier_impl(struct ggml_compute_state_shared * shared) {
     if (shared->n_threads == 1) {
         return;
@@ -5263,11 +5324,7 @@ static inline void ggml_barrier_impl(struct ggml_compute_state_shared * shared) 
                 if (atomic_load(n_barrier_passed) != passed_old) {
                     return;
                 }
-            #if defined(__SSE3__)
-                _mm_pause();
-            #elif defined __ARM_NEON
-                __asm__ __volatile__("isb\n");
-            #endif
+                ggml_wait_pause();
             }
             sched_yield();
         }
@@ -5288,11 +5345,7 @@ static inline void ggml_barrier_spin_until_changed(atomic_int * a, int old) {
             if (atomic_load(a) != old) {
                 return;
             }
-        #if defined(__SSE3__)
-            _mm_pause();
-        #elif defined __ARM_NEON
-            __asm__ __volatile__("isb\n");
-        #endif
+            ggml_wait_pause();
         }
         sched_yield();
     }
@@ -16784,11 +16837,60 @@ static void ggml_compute_forward_mean(
 
 // ggml_compute_forward_argmax
 
+// The largest of a long row, such as the 129,280 logits of a token: each thread looks at a slice of it, about the one it has just
+// computed. Thread 0 alone took 35 us, most of them to get the values from the caches of the others (rhel8-b5482).
+#define GGML_ARGMAX_MAX_ROWS 8
+struct ggml_argmax_slice {
+    float   max[GGML_ARGMAX_MAX_ROWS];
+    int32_t at [GGML_ARGMAX_MAX_ROWS];
+    int32_t nan;
+    char    pad[128 - (2*GGML_ARGMAX_MAX_ROWS + 1)*4];
+};
+
+static bool ggml_argmax_by_slices(const struct ggml_tensor * node, int nth) {
+    const struct ggml_tensor * x = node->src[0];
+    return nth > 1 && x->ne[0] >= 16384 && x->ne[1] <= GGML_ARGMAX_MAX_ROWS && x->ne[2] == 1 && x->ne[3] == 1 && ggml_share_slices_enabled();
+}
+
 static void ggml_compute_forward_argmax_f32(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst) {
 
     const struct ggml_tensor * src0 = dst->src[0];
+
+    if (ggml_argmax_by_slices(dst, params->nth)) {
+        const int64_t n = src0->ne[0], n_rows = src0->ne[1];
+        const int nth = params->nth;
+        const int64_t first = n*params->ith/nth, last = n*(params->ith + 1)/nth;
+        struct ggml_argmax_slice * all = (struct ggml_argmax_slice *)GGML_PAD((uintptr_t)params->wdata, 64);
+        struct ggml_argmax_slice * mine = all + params->ith;
+        int nan = 0;
+        for (int64_t r = 0; r < n_rows; ++r) {
+            const float * x = (const float *)((const char *)src0->data + r*src0->nb[1]) + first;
+            int at = 0;
+            ggml_vec_argmax_f32((int)(last - first), &at, x);
+            for (int64_t i = 0; i < last - first; ++i) nan |= x[i] != x[i];
+            mine->max[r] = x[at];
+            mine->at [r] = (int32_t)(first + at);
+        }
+        mine->nan = nan;
+        ggml_barrier(params->shared);
+        if (params->ith != 0) {
+            return;
+        }
+        for (int ith = 0; ith < nth; ++ith) nan |= all[ith].nan;
+        if (!nan) {
+            for (int64_t r = 0; r < n_rows; ++r) {
+                // the last one of equal values, as ggml_vec_argmax_f32
+                int best = 0;
+                for (int ith = 1; ith < nth; ++ith) {
+                    if (all[ith].max[r] >= all[best].max[r]) best = ith;
+                }
+                *(int32_t *)((char *)dst->data + r*dst->nb[0]) = all[best].at[r]; // the result has one dimension
+            }
+            return;
+        }
+    }
 
     if (params->ith != 0) {
         return;
@@ -31633,11 +31735,14 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_LOG:
         case GGML_OP_SUM:
         case GGML_OP_MEAN:
-        case GGML_OP_ARGMAX:
         case GGML_OP_REPEAT_BACK:
         case GGML_OP_LEAKY_RELU:
             {
                 n_tasks = 1;
+            } break;
+        case GGML_OP_ARGMAX:
+            {
+                n_tasks = ggml_argmax_by_slices(node, n_threads) ? n_threads : 1;
             } break;
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(node)) {
@@ -32062,6 +32167,10 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
                         cur  = sizeof(float)*mxDn*n_tasks; // TODO: this can become (n_tasks-1)
                         cur += sizeof(float)*mxDn*n_tasks; // this is overestimated by x2
                     }
+                } break;
+            case GGML_OP_ARGMAX:
+                {
+                    if (n_tasks > 1) cur = n_tasks*sizeof(struct ggml_argmax_slice) + 64;
                 } break;
             case GGML_OP_INDEXER_TOPK:
                 {
@@ -32572,11 +32681,228 @@ static inline bool ggml_node_is_serial(const struct ggml_tensor * node, int nth)
         case GGML_OP_HC_PRE:
             return ggml_nelements(node) <= 1024;
         case GGML_OP_ARGMAX:
-            return true; // thread 0 only, whatever the size
+            return !ggml_argmax_by_slices(node, nth); // otherwise thread 0 only
         default:
             return false;
     }
 }
+
+#ifdef GGML_READ_AHEAD
+// a matrix of the model: no node computes it, and --numa-shard does not cut it
+static inline bool ggml_ahead_is_weight(const struct ggml_tensor * w) {
+    const struct ggml_tensor * base = w->view_src ? w->view_src : w;
+    return w->data && base->op == GGML_OP_NONE && !ggml_numa_shard_find(w->data);
+}
+
+static size_t ggml_ahead_budget(void) {
+    static long kb = -1;
+    if (kb < 0) {
+        const char * env = getenv("GGML_READ_AHEAD");
+        kb = env && env[0] ? MAX(0, atol(env)) : 1024;
+    }
+    return (size_t)kb*1024;
+}
+
+static void ggml_ahead_begin(const struct ggml_cgraph * cgraph, int ith, int nth) {
+    struct ggml_ahead * a = &g_ahead;
+    a->budget = ggml_ahead_budget();
+    a->cgraph = nth > 1 && a->budget > 0 ? cgraph : NULL;
+    a->ith = ith;
+    a->nth = nth;
+    a->done = a->from = a->node = a->part = a->n_log = 0;
+    a->asked = 0;
+    a->open = a->idle = false;
+}
+
+// The thread needs nothing any more for the nodes before `from`, and those before `done` are computed.
+static inline void ggml_ahead_move(int from, int done) {
+    struct ggml_ahead * a = &g_ahead;
+    if (!a->cgraph) return;
+    a->from = from;
+    a->done = done;
+    int n = 0;
+    while (n < a->n_log && a->log[n].node < from) a->asked -= a->log[n++].bytes;
+    if (n > 0) {
+        a->n_log -= n;
+        memmove(a->log, a->log + n, a->n_log*sizeof(a->log[0]));
+    }
+    if (a->node < from) {
+        a->node = from;
+        a->part = 0;
+        a->open = false;
+    }
+    a->idle = a->asked >= a->budget;
+}
+
+static void ggml_ahead_runs(struct ggml_ahead * a, const void * p, const void * p2, size_t len, size_t stride, size_t size) {
+    a->p[0] = (const char *)p;
+    a->p[1] = (const char *)p2;
+    a->n_p  = p2 ? 2 : 1;
+    a->len  = len;
+    a->stride = stride;
+    a->size   = size;
+    a->count  = (int)((size + len - 1)/len);
+    a->k      = 0;
+    a->rows   = false;
+    a->at = a->end = NULL;
+}
+
+// Part a->part of what the thread reads of node t: false when there is none
+static bool ggml_ahead_part(struct ggml_ahead * a, const struct ggml_tensor * t) {
+    const struct ggml_tensor * w = t->src[0];
+    const int ith = a->ith, nth = a->nth;
+    switch (t->op) {
+        case GGML_OP_MUL_MAT:
+            {
+                const struct ggml_tensor * x = t->src[1];
+                const int64_t n_mat = x->ne[2];
+                if (!ggml_ahead_is_weight(w) || x->ne[1] > GGML_AHEAD_MAX_TOKENS || w->ne[3] != 1 || x->ne[3] != 1 || w->ne[2] != n_mat ||
+                    w->nb[1] < w->nb[0] || t->type != GGML_TYPE_F32) return false;
+                // as iqk_mul_mat_4d: matrix i is for the threads with the same rest as i
+                int64_t g = n_mat, r = nth;
+                while (r) { const int64_t rest = g % r; g = r; r = rest; }
+                const int64_t i = ith % g + a->part*g;
+                if (i >= n_mat) return false;
+                long first, n;
+                iqk_mul_mat_first_rows(w->ne[1], x->ne[1], w->type, w->nb[1],
+                        x->type == GGML_TYPE_F32 ? (int)ggml_mul_mat_vec_dot_type(w, x->ne[1], GGML_OP_MUL_MAT) : (int)x->type,
+                        (int)(ith/g), (int)(nth/g), &first, &n);
+                if (n <= 0) return false;
+                const size_t size = (size_t)n*w->nb[1];
+                ggml_ahead_runs(a, (const char *)ggml_numa_local(w->data, ith) + i*w->nb[2] + first*w->nb[1], NULL, size, 0, size);
+                return true;
+            }
+        case GGML_OP_FUSED_UP_GATE:
+            {
+                const struct ggml_tensor * gate = t->src[1], * x = t->src[2];
+                if (a->part > 0 || x->ne[1] > GGML_AHEAD_MAX_TOKENS || x->ne[2] != 1 || !ggml_ahead_is_weight(w) || !ggml_ahead_is_weight(gate)) return false;
+                const int64_t rows = iqk_share_unit_rows(w->ne[1], x->ne[1], w->ne[0], w->type, type_traits[w->type].vec_dot_type);
+                if (rows <= 0) return false;
+                const int64_t r0 = rows*((w->ne[1]/rows)*ith/nth), r1 = rows*((w->ne[1]/rows)*(ith + 1)/nth);
+                if (r1 <= r0) return false;
+                // the kernel goes from one matrix to the other, the gate first
+                const size_t len = 16*w->nb[1];
+                ggml_ahead_runs(a, (const char *)ggml_numa_local(gate->data, ith) + r0*w->nb[1], (const char *)ggml_numa_local(w->data, ith) + r0*w->nb[1],
+                        len, len, (r1 - r0)*w->nb[1]);
+                return true;
+            }
+        case GGML_OP_HC_PROJ:
+            {
+                // as ggml_compute_forward_hc_proj_f32: for each stream, the columns of the thread in every row
+                const struct ggml_tensor * x = t->src[1];
+                int first, last;
+                ggml_hc_slice((int)x->ne[0], ith, nth, &first, &last);
+                if (a->part >= x->ne[1] || last <= first || x->ne[2] > GGML_AHEAD_MAX_TOKENS || ggml_hc_proj_by_tokens(t) || !ggml_ahead_is_weight(w)) return false;
+                const size_t len = (last - first)*sizeof(float);
+                ggml_ahead_runs(a, (const char *)ggml_numa_local(w->data, ith) + ((size_t)a->part*x->ne[0] + first)*sizeof(float), NULL,
+                        len, w->nb[1], len*w->ne[1]);
+                return true;
+            }
+        case GGML_OP_FLASH_ATTN_EXT:
+            {
+                if (a->part > 0 || t->src[0]->ne[1] > GGML_AHEAD_MAX_TOKENS || t->op_params[4] == GGML_FLASH_ATTN_EXT_IQK_DISABLED) return false;
+                struct ggml_tensor * cat = ggml_flash_attn_ext_kv_concat(t);
+                struct iqk_fa_two_parts two;
+                const bool in_two = cat != NULL && ggml_get_op_params_i32(cat, 1) == 1;
+                if (in_two) {
+                    two.k0 = cat->src[0]->data; two.stride0 = (long)cat->src[0]->nb[2]; two.n0 = (int)cat->src[0]->ne[2];
+                    two.k1 = cat->src[1]->data; two.stride1 = (long)cat->src[1]->nb[2];
+                }
+                if (!iqk_fa_ahead_init(&a->fa, t, in_two ? &two : NULL, ith, nth)) return false;
+                a->rows = true;
+                a->at = a->end = NULL;
+                return true;
+            }
+        default:
+            return false;
+    }
+}
+
+// Whether t, which node a->node reads, is computed: it is not one of the nodes in between
+static bool ggml_ahead_ready(const struct ggml_ahead * a, const struct ggml_tensor * t) {
+    if (!t) return true;
+    const struct ggml_tensor * base = t->view_src ? t->view_src : t;
+    for (int i = a->done; i < a->node; ++i) {
+        const struct ggml_tensor * n = a->cgraph->nodes[i];
+        if (n == t || n == base || n->view_src == base) return false;
+    }
+    return true;
+}
+
+// The next run of bytes of the part at hand, in a->at and a->end: false when there is none left
+static bool ggml_ahead_next_run(struct ggml_ahead * a) {
+    if (a->rows) {
+        a->at  = iqk_fa_ahead_next(&a->fa);
+        a->end = a->at ? a->at + a->fa.row_size : NULL;
+    } else if (a->k < a->count*a->n_p) {
+        const int i = a->k/a->n_p;
+        a->at  = a->p[a->k % a->n_p] + i*a->stride;
+        a->end = a->at + MIN(a->len, a->size - i*a->len);
+        a->k++;
+    } else {
+        a->at = NULL;
+    }
+    return a->at != NULL;
+}
+
+void ggml_read_ahead_of(const struct ggml_cgraph * cgraph, int node, int ith, int nth,
+        void (*run)(void * data, const char * p, size_t size), void * data) {
+    struct ggml_ahead a;
+    memset(&a, 0, sizeof(a));
+    a.cgraph = cgraph;
+    a.ith = ith;
+    a.nth = nth;
+    for (; ggml_ahead_part(&a, cgraph->nodes[node]); a.part++) {
+        while (ggml_ahead_next_run(&a)) run(data, a.at, a.end - a.at);
+    }
+}
+
+static void ggml_ahead_step(struct ggml_ahead * a) {
+    if (!a->open) {
+        // the next node that reads something known, a few nodes at a time
+        for (int look = 0; look < 16; ++look) {
+            if (a->node >= a->cgraph->n_nodes) { a->idle = true; return; }
+            const struct ggml_tensor * t = a->cgraph->nodes[a->node];
+            if (t->op == GGML_OP_MUL_MAT_ID || t->op == GGML_OP_MOE_FUSED_UP_GATE || t->op == GGML_OP_INDEXER_TOPK) { a->idle = true; return; }
+            if (t->op == GGML_OP_FLASH_ATTN_EXT && !(ggml_ahead_ready(a, t->src[3]) && ggml_ahead_ready(a, t->src[5]))) { a->idle = true; return; }
+            if (ggml_ahead_part(a, t)) {
+                a->open = true;
+                break;
+            }
+            a->part = 0;
+            a->node++;
+        }
+        return; // a look at the barrier before anything is asked for
+    }
+    if (a->at >= a->end) {
+        if (!ggml_ahead_next_run(a)) {
+            a->open = false;
+            a->part++;
+            return;
+        }
+        a->at = (const char *)((uintptr_t)a->at & ~(uintptr_t)63);
+    }
+    const char * const first = a->at;
+    for (int i = 0; i < 8 && a->at < a->end; ++i, a->at += 64) {
+        __builtin_prefetch(a->at, 0, 2);
+    }
+    if (a->n_log == 0 || a->log[a->n_log - 1].node != a->node) {
+        if (a->n_log == GGML_AHEAD_MAX_NODES) { a->idle = true; return; }
+        a->log[a->n_log].node = a->node;
+        a->log[a->n_log++].bytes = 0;
+    }
+    a->log[a->n_log - 1].bytes += a->at - first;
+    a->asked += a->at - first;
+    if (a->asked >= a->budget) a->idle = true;
+}
+#else
+static inline void ggml_ahead_begin(const struct ggml_cgraph * cgraph, int ith, int nth) { UNUSED(cgraph); UNUSED(ith); UNUSED(nth); }
+static inline void ggml_ahead_move(int from, int done) { UNUSED(from); UNUSED(done); }
+void ggml_read_ahead_of(const struct ggml_cgraph * cgraph, int node, int ith, int nth,
+        void (*run)(void * data, const char * p, size_t size), void * data) {
+    UNUSED(cgraph); UNUSED(node); UNUSED(ith); UNUSED(nth); UNUSED(run); UNUSED(data);
+}
+#endif
 
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
@@ -32619,6 +32945,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     params_serial.nth = 1;
     // serial nodes were passed since the last barrier
     bool serial_pending = false;
+    int  done = 0; // the nodes before this one are computed, as far as this thread knows
+    ggml_ahead_begin(cgraph, state->ith, params.nth);
 
     for (int node_n = 0; node_n < cgraph->n_nodes; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
@@ -32643,15 +32971,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             if (state->ith == 0) {
                 atomic_store(&state->shared->serial_node, node_n);
             } else {
+                ggml_ahead_move(node_n, done);
                 // Thread 0 is rarely more than some tens of microseconds behind. If it is, it may not be running
                 // at all (more threads than free cores): spinning on would keep it off the core.
                 for (int spin = 0; atomic_load(&state->shared->serial_node) < node_n; ++spin) {
                     if (spin < 1000) {
-#if defined(__SSE3__)
-                        _mm_pause();
-#elif defined __ARM_NEON
-                        __asm__ __volatile__("isb\n");
-#endif
+                        ggml_wait_pause();
                     } else {
                         sched_yield();
                     }
@@ -32665,6 +32990,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         }
 
         const int prof_node = node_n; // the call below moves node_n when it computes the next nodes too
+        ggml_ahead_move(node_n, node_n);
 
 #if IK_PRINT_TIMING
         int64_t tim1 = ggml_time_us();
@@ -32681,7 +33007,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         const int64_t prof_t1 = prof_time ? ggml_prof_ns() : 0;
 
+        ggml_ahead_move(node_n + 1, prof_node);
         ggml_barrier(state->shared);
+        done = node_n + 1;
 
         if (prof_time) {
             const int64_t prof_t2 = ggml_prof_ns();
@@ -32718,6 +33046,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             break;
         }
     }
+    ggml_ahead_begin(NULL, 0, 0);
 #if IK_PRINT_TIMING
     int64_t t_end = ggml_time_us();
     if (state->ith == 0) printf("ggml_barrier(...): %d us\n", (int)(t_end - t_start - t_eval));

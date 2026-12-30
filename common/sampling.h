@@ -396,6 +396,9 @@ llama_token_data_array * common_sampler_get_candidates(struct common_sampler * c
 // std::max_element(x, x + n) - x
 int common_argmax(const float * x, int n);
 
+// 1/sum(exp(x - max)), the probability of the largest of n logits; by 16 or by 8 values at a time, for the tests: the same result
+float common_prob_of_max(const float * x, int n, float max, bool by_16);
+
 std::vector<llama_token> llama_sampling_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<llama_token> & draft);
 
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const std::vector<llama_token> & draft, bool grammar_first = false, positional_ban_set * positional_ban = nullptr);

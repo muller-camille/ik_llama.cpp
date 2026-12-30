@@ -4,6 +4,9 @@
 #include "ggml-rpc.h"
 #include "ggml-moe-prefetch.h"
 
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #include <cassert>
 #include <climits>
 #include <cstdarg>
@@ -709,6 +712,17 @@ GGML_CALL static ggml_backend_buffer_t ggml_backend_cpu_buffer_type_alloc_buffer
         fprintf(stderr, "%s: failed to allocate buffer of size %zu\n", __func__, size);
         return NULL;
     }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    // The cache of a long context is tens of GB, and the attention reads rows of it that lie anywhere: with pages of 4 kB each
+    // of them is on a page of its own to be found first. Where transparent huge pages are on request ("madvise") this is the
+    // request; where they are always or never used it changes nothing.
+    if (size >= ((size_t)64 << 20)) {
+        const uintptr_t huge = (uintptr_t)2 << 20, from = ((uintptr_t)data + huge - 1) & ~(huge - 1), to = ((uintptr_t)data + size) & ~(huge - 1);
+        if (from < to) {
+            madvise((void *)from, to - from, MADV_HUGEPAGE);
+        }
+    }
+#endif
 
     return ggml_backend_buffer_init(buft, cpu_backend_buffer_i, data, size);
 }

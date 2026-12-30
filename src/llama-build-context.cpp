@@ -1898,6 +1898,9 @@ llm_expert_gating_func_type   gating_op,
 
     if (graph) {
         ggml_build_forward_expand(graph, weights);
+        if (lctx.build_before_experts) {
+            ggml_build_forward_expand(graph, lctx.build_before_experts);
+        }
     }
 
     ggml_tensor * cache_ids = nullptr;

@@ -224,6 +224,10 @@ llama_test(test-share-rows)
 llama_build(test-expert-runs.cpp)
 llama_test(test-expert-runs)
 
+# what the threads that wait ask for in advance, the largest logit by all the threads, how sure the drafter is
+llama_build(test-read-ahead.cpp)
+llama_test(test-read-ahead)
+
 # the profile is printed when the process exits: both matrix multiplications in one row, the add in another
 llama_build(test-profile.cpp)
 llama_test(test-profile)

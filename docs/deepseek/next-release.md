@@ -1,7 +1,7 @@
-since: rhel8-b5487
+since: rhel8-b5488
 
-The same tokens: the results are the same bit for bit. All three are for the tokens being written, and none is measured yet.
+The same tokens: the results are the same bit for bit. All of it is for the tokens being written, and none is measured yet.
 
-- **The experts in long runs of rows**: each thread reads one stretch of the experts that the tokens picked, instead of a small piece of every one of them. `GGML_EXPERT_RUNS=0` goes back.
-- **The input of a matrix is prepared by all the threads**, no longer by one thread per token.
-- **At temperature 0 the most likely token is read from the logits**, without a table of the whole vocabulary, when no grammar, bias, ban or penalty changes them.
+- **The threads that wait read ahead**: they ask for the weights and the rows of the cache that they will need next, while the memory has little else to do. `GGML_READ_AHEAD=0` goes back.
+- **After a long text, the rows of the cache are fetched faster** for the attention of a draft: more of them asked for in advance, on large memory pages where the system gives them on request, and one list for the layers that share it.
+- **The drafter's choice of tokens** by all the threads, without a copy of its logits.

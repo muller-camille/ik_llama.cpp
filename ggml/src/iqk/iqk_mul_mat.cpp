@@ -992,6 +992,16 @@ extern "C" IQK_API bool iqk_mul_mat_share_init(void * vslots, long Nx, long Ny, 
     return true;
 }
 
+extern "C" IQK_API void iqk_mul_mat_first_rows(long Nx, long Ny, int typeA, long strideA, int typeB, int ith, int nth, long * first, long * n) {
+    const bool is_float = typeA == GGML_TYPE_F32 || typeA == GGML_TYPE_F16 || typeA == GGML_TYPE_BF16;
+    int rows = is_float ? 1 : share_unit_rows(Nx, Ny, typeA, typeB, strideA, nth);
+    if (!rows) rows = split_rows(ggml_type(typeA), Ny);
+    int f, m;
+    split_units(Nx/rows, ith, nth, f, m);
+    *first = (long)f*rows;
+    *n     = (long)m*rows;
+}
+
 extern "C" IQK_API bool iqk_mul_mat_share_run(void * vslots, int steal, long Nx, long Ny, long ne00,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
@@ -3372,6 +3382,8 @@ extern "C" IQK_API bool iqk_mul_mat_4d(long /*Nx*/, long /*Ny*/, long /*ne00*/,
 extern "C" IQK_API bool iqk_mul_mat_share_init(void *, long, long, long, int, long, int, int, int) {
     return false;
 }
+
+extern "C" IQK_API void iqk_mul_mat_first_rows(long, long, int, long, int, int, int, long * first, long * n) { *first = *n = 0; }
 
 extern "C" IQK_API bool iqk_mul_mat_share_run(void *, int, long, long, long, int, const void *, long, int, const void *, long, float *, long, int, int) {
     return false;

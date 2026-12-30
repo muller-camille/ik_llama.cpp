@@ -2478,11 +2478,21 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
         cb(extra_k, (tag + "_k").c_str(), il);
         cb(k_all, (tag + "_k_all").c_str(), il);
 
+        const bool cpu_alone = lctx.backends.size() == 1 && lctx.backends.front() == lctx.backend_cpu;
         ggml_tensor * kq_mask = nullptr;
         ggml_tensor * kv_idx  = nullptr;
         const int n_idx = GGML_PAD(n_swa_eff, 256);
         if (cparams.flash_attn && top_k && extra_k->ne[3] == 1 && n_idx < raw_mask->ne[0] + extra_mask->ne[0]) {
-            kv_idx = ggml_mask_to_index_topk(ctx0, raw_mask, top_k, n_visible, n_idx);
+            // The layers after an index source take its rows, and all of them see the same window: one list for them.
+            if (cpu_alone) {
+                for (ggml_tensor * t : llm.dsv41_kv_lists) {
+                    if (t->src[0] == raw_mask && t->src[1] == top_k && t->src[2] == n_visible && t->ne[0] == n_idx) kv_idx = t;
+                }
+            }
+            if (!kv_idx) {
+                kv_idx = ggml_mask_to_index_topk(ctx0, raw_mask, top_k, n_visible, n_idx);
+                llm.dsv41_kv_lists.push_back(kv_idx);
+            }
             cb(kv_idx, (tag + "_kv_idx").c_str(), il);
         } else {
             kq_mask = ggml_concat(ctx0, raw_mask, extra_mask, 0);
@@ -2490,7 +2500,6 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
         }
 
         // k_all is read by this attention node alone
-        const bool cpu_alone = lctx.backends.size() == 1 && lctx.backends.front() == lctx.backend_cpu;
         auto attn = dsv4_build_attn(ctx0, hparams, cparams, q, k_all, k_all, kq_mask,
                 model.layers[il].attn_sinks, kq_scale, cb, il, n_swa_eff, gf, kv_idx, cpu_alone);
         return attn;
@@ -3155,6 +3164,14 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
             ? layer.ffn_exp_probs_b_vl
             : layer.ffn_exp_probs_b;
         ggml_tensor * selected_experts = nullptr;
+        ggml_tensor * ffn_shexp = llm_build_ffn(ctx0, lctx, nullptr, cur,
+                layer.ffn_up_shexp, nullptr, nullptr,
+                layer.ffn_gate_shexp, nullptr, nullptr,
+                layer.ffn_down_shexp, nullptr, nullptr,
+                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, cb, il);
+        // For the few tokens of a decode it comes right after the choice of the experts, where most threads wait: what it reads is
+        // known by then and can be asked for in advance, unlike the experts (see GGML_READ_AHEAD).
+        lctx.build_before_experts = n_tokens <= 16 && lctx.backends.size() == 1 ? ffn_shexp : nullptr;
         ggml_tensor * moe_out = llm_build_moe_ffn(ctx0, lctx, cur,
                 layer.ffn_gate_inp, nullptr,
                 layer.ffn_up_exps, nullptr,
@@ -3167,12 +3184,8 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
                 (enum llm_expert_gating_func_type) hparams.expert_gating_func,
                 cb, il, gf, false, layer.ffn_up_gate_exps, nullptr, nullptr, nullptr,
                 selected_experts);
+        lctx.build_before_experts = nullptr;
         ggml_build_forward_expand(gf, moe_out);
-        ggml_tensor * ffn_shexp = llm_build_ffn(ctx0, lctx, nullptr, cur,
-                layer.ffn_up_shexp, nullptr, nullptr,
-                layer.ffn_gate_shexp, nullptr, nullptr,
-                layer.ffn_down_shexp, nullptr, nullptr,
-                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, cb, il);
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
         inpL = build_mhc_post(cur, post, residual, comb, n_embd, hc, true);
         cb(inpL, "hc_ffn_post", il);
