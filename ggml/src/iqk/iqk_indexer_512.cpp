@@ -37,9 +37,11 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -778,6 +780,30 @@ void idx512_mend_groups(const idx512_plan & p, idx512_mend & c, const int32_t * 
     }
 }
 
+// For the profile, of one token in 16 of a batch: the rows in view, and those that the first of the three products of a score
+// would leave in question. That product alone gives a score to within e1*norm; it rules a row out if it stays under the
+// n-th highest score by that much, so if the score itself does by twice as much.
+std::atomic<int64_t> idx512_n_asked{0}, idx512_n_rows{0}, idx512_n_left{0};
+
+__attribute__((noinline))
+void idx512_count_rough(const idx512_plan & p, const float * score, const idx512_mend & c, const int32_t * ids) {
+    float cut = FLT_MAX;
+    for (int j = 0; j < p.n_top; ++j) cut = std::min(cut, score[ids[j]]);
+    if (!(cut > -INFINITY)) return;
+    static const float ratio = (float) (iqk_amx_indexer_rough_bound(p.d, p.n_head)/iqk_amx_indexer_bound(p.d, p.n_head));
+    const __m512 e = _mm512_set1_ps(2*c.tok.e*ratio), v_cut = _mm512_set1_ps(cut - 2*c.tok.a), none = _mm512_set1_ps(-INFINITY);
+    int64_t n_rows = 0, n_left = 0;
+    for (int i = 0; i + 16 <= p.n_kv; i += 16) {
+        const __m512 s = _mm512_loadu_ps(score + i);
+        const __mmask16 in_view = _mm512_cmp_ps_mask(s, none, _CMP_GT_OQ);
+        n_rows += __builtin_popcount(in_view);
+        n_left += __builtin_popcount(_mm512_mask_cmp_ps_mask(in_view, _mm512_fmadd_ps(e, _mm512_loadu_ps(c.norm + i), s), v_cut, _CMP_GE_OQ));
+    }
+    idx512_n_asked.fetch_add(1, std::memory_order_relaxed);
+    idx512_n_rows.fetch_add(n_rows, std::memory_order_relaxed);
+    idx512_n_left.fetch_add(n_left, std::memory_order_relaxed);
+}
+
 // idx512_finish with scores from the tiles
 void idx512_mend_finish(const idx512_plan & p, struct ggml_tensor * dst, int iq, float * score, idx512_mend & c) {
     auto keys = (uint32_t *)(c.slice + p.off_keys);
@@ -1276,6 +1302,9 @@ void iqk_indexer512(struct ggml_tensor * dst, void * work_buffer, barrier_t barr
                 float * s = score + (size_t) t*p.n_kv;
                 if (c[t].tok.usable) {
                     idx512_mend_finish(p, dst, tok[t], s, c[t]);
+                    if (p.group_size == 0 && tok[t]%16 == 0 && iqk_amx_phases_on()) {
+                        idx512_count_rough(p, s, c[t], (const int32_t *)((const char *) dst->data + (size_t) tok[t]*dst->nb[1]));
+                    }
                 } else {
                     idx512_score_token(p, dst, tok[t], 0, p.n_kv/k_unit, s, slice);
                     idx512_finish(p, dst, tok[t], s, slice);
@@ -1362,7 +1391,17 @@ void iqk_indexer512(struct ggml_tensor * dst, void * work_buffer, barrier_t barr
     }
 }
 
+void iqk_indexer512_report(void) {
+    const double asked = (double) idx512_n_asked.load(), rows = (double) idx512_n_rows.load(), left = (double) idx512_n_left.load();
+    if (asked <= 0 || rows <= 0) return;
+    fprintf(stderr, "ggml_profile:\nggml_profile: indexer of a batch through AMX: with the first of its three products alone, %.1f%% of the rows in view\n"
+            "ggml_profile: would be left in question, %.0f of %.0f for a token (one token in 16 looked at)\n", 100*left/rows, left/asked, rows/asked);
+}
+
 #else
+
+void iqk_indexer512_report(void) {
+}
 
 bool iqk_indexer512_usable(const struct ggml_tensor *) {
     return false;

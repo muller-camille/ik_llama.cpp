@@ -165,8 +165,18 @@ void count_rows(long listed, long converted) {
 // processor, by phase, and how many tokens they are for
 const char * const k_phase_names[IQK_AMX_N_PHASES] = {
     "lists of rows compared", "queries as tiles", "rows read and converted", "rows as tiles", "scores", "softmax", "sums and result",
-    "weights as tiles", "tokens as tiles", "products", "activation and result" };
-std::atomic<uint64_t> g_phase[IQK_AMX_N_PHASES], g_phase_tokens[2];
+    "weights as tiles", "tokens as tiles", "products", "activation and result",
+    "weights as tiles", "tokens as tiles", "products", "activation and result",
+    "weights as tiles", "tokens packed", "products" };
+struct PhaseKind { int first, end; const char * what, * unit; };
+const PhaseKind k_phase_kinds[] = {
+    { IQK_AMX_ATTN_PHASES,   IQK_AMX_EXPERT_PHASES, "attention of a batch",              "us, a token in a layer" },
+    { IQK_AMX_EXPERT_PHASES, IQK_AMX_SHARED_PHASES, "experts of a batch",                "us, a token of an expert, rows of one thread" },
+    { IQK_AMX_SHARED_PHASES, IQK_AMX_MUL_PHASES,    "shared expert of a batch",          "us, a token, rows of one thread" },
+    { IQK_AMX_MUL_PHASES,    IQK_AMX_N_PHASES,      "matrix products of a batch (bf16)", "us, a token in a matrix, rows of one thread" },
+};
+constexpr int k_n_phase_kinds = sizeof(k_phase_kinds)/sizeof(k_phase_kinds[0]);
+std::atomic<uint64_t> g_phase[IQK_AMX_N_PHASES], g_phase_tokens[k_n_phase_kinds];
 std::atomic<uint64_t> g_clock_ticks{0}, g_clock_ns{0};   // both clocks, at the first call
 
 uint64_t clock_ns() {
@@ -208,6 +218,60 @@ void attn_factors(int nq, const float * M, const float * S, const float * sinks,
 inline void split(long nunit, int ith, int nth, long & first, long & n) {
     first = nunit*ith/nth;
     n     = nunit*(ith + 1)/nth - first;
+}
+
+// How the products of a batch are shared out. GGML_AMX_MUL=0: by rows, as up to rhel8-b5485; 1: by rows and tokens; 2,
+// unless told otherwise: the same, and the columns are taken in blocks for which the tokens stay in the L1 cache
+constexpr int k_mul_mode = 2;
+std::atomic<int> g_mul_forced{-1};
+int mul_mode() {
+    static const int mode = [] {
+        const char * env = getenv("GGML_AMX_MUL");
+        const int want = env && *env ? atoi(env) : k_mul_mode;
+        return want < 0 || want > 2 ? k_mul_mode : want;
+    }();
+    const int forced = g_mul_forced.load(std::memory_order_relaxed);
+    return forced < 0 ? mode : forced;
+}
+
+// The threads as a grid: parts_t groups of tokens by nth/parts_t groups of rows, and for a thread the columns of a pass
+// and the blocks of its rows. A thread reads its tokens once per block of rows, and its rows once: with every thread on
+// all the tokens, the smaller matrices of a layer spent most of their time reading tokens (rhel8-b5482: 32 threads on a
+// matrix of 1280 rows by 5120 columns did 150 G products a second each, those on 32768 rows by 1280 columns 320).
+struct MulPlan {
+    int  parts_t;
+    long kc;      // columns of a pass, a multiple of 32
+    long n_blk;   // blocks of rows whose converted weights fit in the L2 cache, for a pass
+};
+
+constexpr long k_mul_w_bytes = 5L << 18;   // converted weights kept at hand: 1.25 MB of the 2 MB of the L2 cache
+
+MulPlan mul_plan(long nx, long ny, long ne00, int nth) {
+    // Nanoseconds, for a thread. Only the order of the plans depends on them, not the results.
+    constexpr double t_product = 1e-3;   // a weight by a token
+    constexpr double t_value   = 0.17;   // a value of a token that comes from the L3 cache; a weight read and converted
+    constexpr double t_sum     = 0.3;    // a sum put aside after a pass and taken back
+    const long nux = (nx + 31)/32, nchunk = (ny + 31)/32;
+    MulPlan best = { 1, 0, 0 };
+    double t_best = 0;
+    for (int parts_t = 1; parts_t <= nth && parts_t <= nchunk; ++parts_t) {
+        if (nth%parts_t != 0) continue;
+        const long parts_x = nth/parts_t;
+        const long rows   = 32*((nux + parts_x - 1)/parts_x);
+        const long tokens = 32*((nchunk + parts_t - 1)/parts_t);
+        for (long n_pass = 1; n_pass == 1 || ne00/n_pass >= 256; ++n_pass) {
+            const long kc = ((ne00 + n_pass - 1)/n_pass + 31) & ~31L;
+            const long rb = (k_mul_w_bytes/(2*kc)) & ~31L;
+            if (rb < 32) continue;
+            const long n_blk = (rows + rb - 1)/rb;
+            const double t = (double)rows*tokens*ne00*t_product + (double)n_blk*tokens*ne00*t_value + (double)rows*ne00*t_value
+                + (double)(n_pass - 1)*rows*tokens*t_sum;
+            if (best.kc == 0 || t < 0.999*t_best) { best = { parts_t, kc, n_blk }; t_best = t; }
+            if (n_blk == 1) break;   // more passes only add to it
+        }
+    }
+    if (best.kc == 0) best = { 1, 32, (nx + 31)/32 };   // cannot be: 32 rows of 256 columns fit
+    return best;
 }
 
 }
@@ -324,6 +388,53 @@ void product_32x32(const char * a, long a_stride, const char * w0, const char * 
     _tile_stored(7, c + 16*c_stride + 16, cs);
 }
 
+// The same with tokens that were packed, and sums that come from one place and go to another. a: for each block of 32
+// columns the 32 tokens one after the other, 64 bytes each. from: the sums so far, or nullptr for zeros.
+__attribute__((noinline))
+void product_packed(const char * a, const char * w0, const char * w1, int nb, const float * from, long from_stride, float * to, long to_stride) {
+    if (from) {
+        const long fs = from_stride*(long)sizeof(float);
+        _tile_loadd(4, from, fs);
+        _tile_loadd(5, from + 16, fs);
+        _tile_loadd(6, from + 16*from_stride, fs);
+        _tile_loadd(7, from + 16*from_stride + 16, fs);
+    } else {
+        _tile_zero(4);
+        _tile_zero(5);
+        _tile_zero(6);
+        _tile_zero(7);
+    }
+    for (int ib = 0; ib < nb; ++ib) {
+        _tile_loadd(0, a + 2048*(size_t)ib, 64);
+        _tile_loadd(1, a + 2048*(size_t)ib + 1024, 64);
+        _tile_loadd(2, w0 + 1024*(size_t)ib, 64);
+        _tile_loadd(3, w1 + 1024*(size_t)ib, 64);
+        _tile_dpbf16ps(4, 0, 2);
+        _tile_dpbf16ps(5, 0, 3);
+        _tile_dpbf16ps(6, 1, 2);
+        _tile_dpbf16ps(7, 1, 3);
+    }
+    const long ts = to_stride*(long)sizeof(float);
+    _tile_stored(4, to, ts);
+    _tile_stored(5, to + 16, ts);
+    _tile_stored(6, to + 16*to_stride, ts);
+    _tile_stored(7, to + 16*to_stride + 16, ts);
+}
+
+// nt tokens (32 at most, the others are zeros), nb blocks of 32 columns each, as product_packed takes them. 8 tokens are
+// read side by side.
+__attribute__((noinline))
+void pack_tokens(const char * a, long a_stride, int nt, int nb, char * out) {
+    for (int t0 = 0; t0 < 32; t0 += 8) {
+        for (int ib = 0; ib < nb; ++ib) {
+            char * o = out + 2048*(size_t)ib + 64*t0;
+            for (int t = t0; t < t0 + 8; ++t, o += 64) {
+                _mm512_store_si512((__m512i *)o, t < nt ? _mm512_loadu_si512((const __m512i *)(a + (size_t)t*a_stride + 64*(size_t)ib)) : _mm512_setzero_si512());
+            }
+        }
+    }
+}
+
 // n activations to bf16, rounded to the nearest
 __attribute__((noinline))
 void to_bf16(const float * x, uint16_t * y, int64_t n) {
@@ -395,11 +506,94 @@ void product(long x0, long x1, long t0, long t1, long ne00, const char * A, long
     }
 }
 
+
+// The same as product(), as a plan says. Every sum is made of the same instructions in the same order whatever the plan is,
+// one for each block of 32 columns: the results do not depend on it, bit for bit. depth: the blocks of 32 columns that are
+// taken for all the rows before the next ones, so that the tokens stay in the L1 cache.
+void product_by_plan(long x0, long x1, long t0, long t1, long ne00, const char * A, long strideA,
+                     const char * B, long strideB, float * C, long stride_C, const MulPlan & plan, int depth) {
+    if (x0 >= x1 || t0 >= t1) return;
+    const long n_blk = plan.n_blk < 1 ? 1 : plan.n_blk;
+    const long rows  = ((x1 - x0 + n_blk - 1)/n_blk + 31) & ~31L;
+    const int  nb_max = (int)(plan.kc/32);
+
+    auto & buf = buffers();
+    char * w   = grow(buf.w, buf.w_size, (size_t)rows*plan.kc*2);
+    // the tokens at hand, packed, and their sums between two blocks of columns: 32 x 32 for each unit of 32 rows
+    char * packed = grow(buf.a, buf.a_size, (size_t)2048*nb_max + (size_t)4096*(rows/32));
+    float * acc   = (float *)(packed + (size_t)2048*nb_max);
+
+    const bool prof = iqk_amx_phases_on();
+    uint64_t ticks[3] = {}, last = prof ? __rdtsc() : 0;
+    const auto lap = [&] (int phase) {
+        if (!prof) return;
+        const uint64_t t = __rdtsc();
+        ticks[phase] += t - last;
+        last = t;
+    };
+
+    for (long xb = x0; xb < x1; xb += rows) {
+        const int nr = (int)(x1 - xb < rows ? x1 - xb : rows);
+        const int nu = (nr + 31)/32;
+        for (long k0 = 0; k0 < ne00; k0 += plan.kc) {
+            const int nb = (int)((ne00 - k0 < plan.kc ? ne00 - k0 : plan.kc)/32);
+            convert_q8_0_r8(A + (size_t)xb*strideA, strideA, nr, 2*nu, (int)(k0/32), nb, w);
+            lap(0);
+            for (long t = t0; t < t1; t += 32) {
+                const int nt = (int)(t1 - t < 32 ? t1 - t : 32);
+                pack_tokens(B + (size_t)t*strideB + 2*k0, strideB, nt, nb, packed);
+                lap(1);
+                float * ct = C + (size_t)t*stride_C + xb;
+                const int step = depth > 0 && nb > depth + depth/2 ? depth : nb;
+                for (int b0 = 0; b0 < nb; b0 += step) {
+                    const int  n1    = nb - b0 < step ? nb - b0 : step;
+                    const bool first = b0 == 0, final = b0 + n1 == nb;
+                    for (int u = 0; u < nu; ++u) {
+                        const int nx = nr - 32*u < 32 ? nr - 32*u : 32;
+                        const char * w0 = w + (size_t)(2*u)*nb*1024 + (size_t)1024*b0;
+                        const char * w1 = w0 + (size_t)nb*1024;
+                        float * c = ct + 32*u, * ac = acc + (size_t)1024*u;
+                        const bool whole = nt == 32 && nx == 32;
+                        const float * from = first ? (k0 > 0 ? (whole ? c : ac) : nullptr) : ac;
+                        if (first && k0 > 0 && !whole) {
+                            // the results a thread may write are fewer than 32 x 32: through a copy
+                            memset(ac, 0, 4096);
+                            for (int i = 0; i < nt; ++i) memcpy(ac + 32*i, c + (size_t)i*stride_C, nx*sizeof(float));
+                        }
+                        float * to = final && whole ? c : ac;
+                        product_packed(packed + (size_t)2048*b0, w0, w1, n1, from, from == c ? stride_C : 32, to, to == c ? stride_C : 32);
+                        if (final && !whole) {
+                            for (int i = 0; i < nt; ++i) memcpy(c + (size_t)i*stride_C, ac + 32*i, nx*sizeof(float));
+                        }
+                    }
+                }
+                lap(2);
+            }
+        }
+    }
+    if (prof) iqk_amx_phases_add(IQK_AMX_MUL_PHASES, ticks, 3, t1 - t0);
+}
+
 }
 
 bool iqk_amx_mul_mat(long Nx, long Ny, long ne00, int typeA, const void * A, long strideA,
                      const void * B, long strideB, float * C, long stride_C, int ith, int nth) {
     if (!iqk_amx_wanted(typeA, Nx, Ny, ne00)) return false;
+
+    if (const int mode = mul_mode(); mode > 0) {
+        // thread ith is in group ith/parts_x of the tokens: the threads next to each other, on one socket, share them
+        const MulPlan plan = mul_plan(Nx, Ny, ne00, nth);
+        const int parts_x = nth/plan.parts_t;
+        long x, nx, t, nt;
+        split((Nx + 31)/32, ith%parts_x, parts_x, x, nx);
+        split((Ny + 31)/32, ith/parts_x, plan.parts_t, t, nt);
+        if (nx <= 0 || nt <= 0) return true;
+        const long x1 = 32*(x + nx) < Nx ? 32*(x + nx) : Nx, t1 = 32*(t + nt) < Ny ? 32*(t + nt) : Ny;
+        configure_tiles();
+        product_by_plan(32*x, x1, 32*t, t1, ne00, (const char *)A, strideA, (const char *)B, strideB, C, stride_C, plan, mode > 1 ? 8 : 0);
+        _tile_release();
+        return true;
+    }
 
     // The work is cut in units of 32 rows, and when there are few of them for the threads, the tokens are cut
     // too: a thread then has whole units, and at each end of its range a unit for some of the token slices only.
@@ -1160,6 +1354,32 @@ void iqk_amx_experts_weights(int n, int n_rows, const void * A, long strideA, in
     }
 }
 
+void iqk_amx_experts_weights_q8(int n, int n_rows, const void * A, long strideA, int prefetch, void * out) {
+    const int nb = n/32;
+    char * o = (char *)out;
+    for (int r = 0; r < n_rows; r += 16) {
+        const block_q8_0_r8 * x0 = (const block_q8_0_r8 *)((const char *)A + (size_t)(r + 0)*strideA);
+        const block_q8_0_r8 * x1 = (const block_q8_0_r8 *)((const char *)A + (size_t)(r + 8)*strideA);
+        for (int ib = 0; ib < nb; ++ib) {
+            if (prefetch > 0) {
+                for (int l = 0; l < 320; l += 64) {   // a block is 272 bytes
+                    _mm_prefetch((const char *)(x0 + ib) + prefetch + l, _MM_HINT_T0);
+                    _mm_prefetch((const char *)(x1 + ib) + prefetch + l, _MM_HINT_T0);
+                }
+            }
+            const __m256i d = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)x0[ib].d)),
+                                                      _mm_loadu_si128((const __m128i *)x1[ib].d), 1);
+            _mm512_storeu_ps((float *)o, _mm512_cvtph_ps(d));
+            // 4 columns of the 8 rows of a group are 32 bytes in a row, as the tiles take them for 16 rows
+            for (int j = 0; j < 8; ++j) {
+                _mm512_storeu_si512((__m512i *)(o + 64 + 64*j), _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)x0[ib].qs + j)),
+                                                                                   _mm256_loadu_si256((const __m256i *)x1[ib].qs + j), 1));
+            }
+            o += k_x_block;
+        }
+    }
+}
+
 void iqk_amx_experts_tokens(int n, int n_tok, const char * const * rows, void * out) {
     const int nb = n/32, nb4 = nb/4;
     char  * y  = (char *)out;
@@ -1232,21 +1452,22 @@ int iqk_amx_phases_on(void) {
 
 void iqk_amx_phases_add(int first, const uint64_t * ticks, int n, long n_tok) {
     for (int i = 0; i < n; ++i) g_phase[first + i].fetch_add(ticks[i], std::memory_order_relaxed);
-    g_phase_tokens[first == IQK_AMX_ATTN_PHASES ? 0 : 1].fetch_add(n_tok, std::memory_order_relaxed);
+    for (int k = 0; k < k_n_phase_kinds; ++k) {
+        if (k_phase_kinds[k].first == first) g_phase_tokens[k].fetch_add(n_tok, std::memory_order_relaxed);
+    }
 }
 
 void iqk_amx_phases_report(void) {
     if (!phases_on()) return;
     const double us = 1e-3*(clock_ns() - g_clock_ns.load())/(double)(__builtin_ia32_rdtsc() - g_clock_ticks.load());   // of a tick
-    for (int k = 0; k < 2; ++k) {
-        const int first = k ? IQK_AMX_EXPERT_PHASES : IQK_AMX_ATTN_PHASES, end = k ? IQK_AMX_N_PHASES : IQK_AMX_EXPERT_PHASES;
+    for (int k = 0; k < k_n_phase_kinds; ++k) {
+        const int first = k_phase_kinds[k].first, end = k_phase_kinds[k].end;
         const double tokens = (double)g_phase_tokens[k].load();
         double all = 0;
         for (int i = first; i < end; ++i) all += (double)g_phase[i].load();
         if (all <= 0 || tokens <= 0) continue;
-        fprintf(stderr, "ggml_profile:\nggml_profile: %s through AMX, time of a thread, by phase:\n",
-                k ? "experts of a batch" : "attention of a batch");
-        fprintf(stderr, "ggml_profile:  %s   share  phase\n", k ? "us, a token of an expert, rows of one thread" : "us, a token in a layer");
+        fprintf(stderr, "ggml_profile:\nggml_profile: %s through AMX, time of a thread, by phase:\n", k_phase_kinds[k].what);
+        fprintf(stderr, "ggml_profile:  %s   share  phase\n", k_phase_kinds[k].unit);
         for (int i = first; i < end; ++i) {
             const double t = (double)g_phase[i].load();
             fprintf(stderr, "ggml_profile: %10.3f  %5.1f%%  %s\n", us*t/tokens, 100*t/all, k_phase_names[i]);
@@ -1269,6 +1490,10 @@ int iqk_amx_bf16(void) {
 
 void iqk_amx_enable(int on) {
     g_forced.store(on ? 1 : 0, std::memory_order_relaxed);
+}
+
+void iqk_amx_mul_mode(int mode) {
+    g_mul_forced.store(mode, std::memory_order_relaxed);
 }
 
 int iqk_amx_attn(void) {
@@ -1314,6 +1539,12 @@ double iqk_amx_indexer_bound(int d, int n_head) {
     return 1.001*(b*b*(3 + 2*b) + 1.02*u*(5.0*d + 2.0*(n_head + 48) + 16));
 }
 
+double iqk_amx_indexer_rough_bound(int d, int n_head) {
+    // K1.Q1 alone, see above: K2.Q1 is under 2b(1 + b) of |x|.|q|, K1.Q2 and K2.Q2 are under b(1 + 2b)
+    const double b = 1.0/256;
+    return iqk_amx_indexer_bound(d, n_head) + 1.001*b*(3 + 4*b);
+}
+
 int iqk_amx_wanted(int typeA, long nx, long ny, long ne00) {
     if (typeA != GGML_TYPE_Q8_0_R8) return 0;
     if (ny < k_min_tokens || nx < 32 || nx%8 != 0 || ne00 < 64 || ne00%32 != 0) return 0;
@@ -1325,6 +1556,7 @@ int iqk_amx_wanted(int typeA, long nx, long ny, long ne00) {
 int  iqk_amx_bf16(void) { return 0; }
 int  iqk_amx_wanted(int, long, long, long) { return 0; }
 void iqk_amx_enable(int) {}
+void iqk_amx_mul_mode(int) {}
 void iqk_amx_from_float(const float *, void *, int64_t) {}
 bool iqk_amx_mul_mat(long, long, long, int, const void *, long, const void *, long, float *, long, int, int) { return false; }
 int  iqk_amx_attn(void) { return 0; }
@@ -1338,11 +1570,13 @@ void iqk_amx_phases_report(void) {}
 long iqk_amx_experts_weights_size(int, int) { return 0; }
 long iqk_amx_experts_tokens_size(int) { return 0; }
 void iqk_amx_experts_weights(int, int, const void *, long, int, int, void *) {}
+void iqk_amx_experts_weights_q8(int, int, const void *, long, int, void *) {}
 void iqk_amx_experts_tokens(int, int, const char * const *, void *) {}
 void iqk_amx_experts_product(int, int, int, const void *, const void *, int, float *) {}
 int  iqk_amx_attn_fits(int, int, int, int, int, float) { return 0; }
 int    iqk_amx_indexer_fits(int, int) { return 0; }
 double iqk_amx_indexer_bound(int, int) { return 0; }
+double iqk_amx_indexer_rough_bound(int, int) { return 0; }
 long   iqk_amx_indexer_query_size(int, int) { return 0; }
 long   iqk_amx_indexer_keys_size(int) { return 0; }
 void   iqk_amx_indexer_query(int, int, const float *, long, void *) {}

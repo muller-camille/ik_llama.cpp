@@ -1165,23 +1165,64 @@ inline bool expert_through_amx(long Nx, long Ny, long ne00, int typeA, int typeB
 #endif
 }
 
-// Rows [first_x, first_x + nrc_x) for the Ny tokens of info. Agate = nullptr: the product by A alone, else what
-// MulMat::mul_mat_up_gate_NxM computes. info.s is the place of row first_x.
-void expert_amx(int n, int Ny, int first_x, int nrc_x, const char * A, const char * Agate, size_t strideA, const DataInfo & info,
-        const float * up_b, const float * gate_b, ggml_unary_op op, float limit, float situ_beta, float situ_beta_linear) {
-    constexpr int k_rows = 64;     // of a product at a time
-    constexpr int k_tok  = 16;
+// The shared expert of a batch the same way: Q8_0_R8 weights, up and gate, by all the tokens. From 32 tokens on its kernel
+// goes over to Q8_0_R16, whose sums the tiles give. GGML_AMX_SHARED_EXPERT=0 leaves it to that kernel.
+inline bool shared_expert_through_amx(long Nx, long Ny, long ne00, int typeA, int typeB, const void * row_mapping) {
+#ifdef HAVE_FANCY_SIMD
+    if (typeA != GGML_TYPE_Q8_0_R8 || typeB != GGML_TYPE_Q8_2_X4 || row_mapping || Nx%16 != 0 || ne00%32 != 0 || Ny < 64) return false;
+    static const bool on = [] { const char * e = getenv("GGML_AMX_SHARED_EXPERT"); return !(e && e[0] == '0'); }();
+    return on && iqk_amx_experts() > 0 && MulMat::is_dequant_better(GGML_TYPE_Q8_0_R8, Ny) == GGML_TYPE_Q8_0_R16;
+#else
+    (void)Nx; (void)Ny; (void)ne00; (void)typeA; (void)typeB; (void)row_mapping;
+    return false;
+#endif
+}
+
+// How long a thread is busy with what surrounds the products of nx rows by ny tokens, in nanoseconds for a value of a row,
+// and in which order they go. Either the tokens are written for the tiles once and stay in the L2 cache, those that fit,
+// while the weights go by, once for each lot of tokens; or the weights of some rows stay there while the tokens go by, once
+// for each lot of rows. From the profile of rhel8-b5482: a value of a token takes 0.065 ns, a weight 0.035.
+struct expert_order {
+    static constexpr int    k_rows = 64;             // of a product at a time
+    static constexpr int    k_tok  = 16;
+    static constexpr size_t k_l2   = 3u << 19;       // 1.5 MB of the 2 MB
+    bool   keep_tokens;
+    int    n_tok;      // tokens of a lot, a multiple of 16, or
+    int    n_part;     // lots of 64 rows whose weights are kept
+    double time;
+    expert_order(int n, int nx, int ny, int n_mat) {
+        const size_t w_size = n_mat*iqk_amx_experts_weights_size(n, k_rows), t_size = iqk_amx_experts_tokens_size(n);
+        const int    parts = (nx + k_rows - 1)/k_rows, n16 = (ny + k_tok - 1)/k_tok;
+        const double t_weights = 0.035*n_mat*nx;
+        n_part = std::min<int>(parts, std::max<size_t>(1, (k_l2 - std::min(k_l2, t_size))/w_size));
+        const double t1 = 0.065*ny*((parts + n_part - 1)/n_part) + t_weights;
+        const int fit   = std::max<size_t>(1, (k_l2 - std::min(k_l2, w_size))/t_size);
+        const int n_lot = (n16 + fit - 1)/fit;
+        n_tok = k_tok*((n16 + n_lot - 1)/n_lot);
+        const double t2 = 0.065*ny + t_weights*n_lot;
+        keep_tokens = t2 < t1;
+        time = std::min(t1, t2);
+    }
+};
+
+// Rows [first_x, first_x + nrc_x) for the tokens [first_y, last_y) of info, of the Ny that the expert has. Agate = nullptr: the
+// product by A alone, else what MulMat::mul_mat_up_gate_NxM computes. info.s is the place of row first_x. typeA: MXFP4_R8, or
+// Q8_0_R8 for the shared expert.
+void expert_amx(int typeA, int n, int Ny, int first_x, int nrc_x, int first_y, int last_y, const char * A, const char * Agate, size_t strideA,
+        const DataInfo & info, const float * up_b, const float * gate_b, ggml_unary_op op, float limit, float situ_beta, float situ_beta_linear) {
+    constexpr int k_rows = expert_order::k_rows, k_tok = expert_order::k_tok;
+    if (nrc_x <= 0 || first_y >= last_y) return;
+    const bool shared = typeA == GGML_TYPE_Q8_0_R8;
     // from the number of tokens at which the usual kernels go over to Q8_0_R16, the values have no offset
-    const int offset = MulMat::is_dequant_better(GGML_TYPE_MXFP4_R8, Ny) == GGML_TYPE_MXFP4_R8;
+    const int offset = !shared && MulMat::is_dequant_better(GGML_TYPE_MXFP4_R8, Ny) == GGML_TYPE_MXFP4_R8;
     const int pf     = iqk_prefetch_distance();
 
-    // The rows whose converted weights are kept at hand, in the L2 cache: all those of the thread, if they fit. The tokens
-    // are written for the tiles once for all of them.
-    const size_t w_size = iqk_amx_experts_weights_size(n, k_rows);
-    const int    n_part = std::min<int>((nrc_x + k_rows - 1)/k_rows, std::max<size_t>(1, (768 << 10)/(w_size*(Agate ? 2 : 1))));
-    const int    x_step = k_rows*n_part;
+    const expert_order order(n, nrc_x, last_y - first_y, Agate ? 2 : 1);
+    const size_t w_size = iqk_amx_experts_weights_size(n, k_rows), t_size = iqk_amx_experts_tokens_size(n);
+    const int    n_part = order.keep_tokens ? 1 : order.n_part;
+    const int    n_lot  = order.keep_tokens ? order.n_tok/k_tok : 1;
     auto& f = thread_local_work_buffer();
-    if (const size_t want = 2*n_part*w_size + iqk_amx_experts_tokens_size(n); f.size() < want) f.resize(want);
+    if (const size_t want = 2*n_part*w_size + n_lot*t_size; f.size() < want) f.resize(want);
     char * w_up = f.data(), * w_gate = w_up + n_part*w_size, * tokens = w_gate + n_part*w_size;
     alignas(64) float out[k_rows*k_tok], act[k_rows*k_tok];
 
@@ -1200,50 +1241,93 @@ void expert_amx(int n, int Ny, int first_x, int nrc_x, const char * A, const cha
         last = t;
     };
 
-    for (int ix0 = 0; ix0 < nrc_x; ix0 += x_step) {
-        const int last_x = std::min(nrc_x, ix0 + x_step);
-        for (int ix = ix0; ix < last_x; ix += k_rows) {
-            const int    nx = std::min(k_rows, last_x - ix);
-            const size_t at = (ix - ix0)/k_rows*w_size;
-            if (Agate) iqk_amx_experts_weights(n, nx, Agate + (first_x + ix)*strideA, strideA, offset, pf, w_gate + at);
-            iqk_amx_experts_weights(n, nx, A + (first_x + ix)*strideA, strideA, offset, pf, w_up + at);
+    // the weights of the rows [ix, ix + 64), as part k of those at hand
+    const auto weights = [&] (int ix, int k) {
+        const int    nx = std::min(k_rows, nrc_x - ix);
+        const size_t at = (first_x + ix)*strideA;
+        for (int m = Agate ? 0 : 1; m < 2; ++m) {
+            const char * from = m ? A + at : Agate + at;
+            char * to = (m ? w_up : w_gate) + k*w_size;
+            if (shared) iqk_amx_experts_weights_q8(n, nx, from, strideA, pf, to);
+            else        iqk_amx_experts_weights(n, nx, from, strideA, offset, pf, to);
         }
         lap(0);
-        for (int iy = 0; iy < Ny; iy += k_tok) {
-            const int ny = std::min(k_tok, Ny - iy);
-            const char * rows[k_tok];
-            for (int k = 0; k < ny; ++k) rows[k] = info.src1_row(iy + k);
-            iqk_amx_experts_tokens(n, ny, rows, tokens);
-            lap(1);
-            for (int ix = ix0; ix < last_x; ix += k_rows) {
-                const int    nx = std::min(k_rows, last_x - ix);
-                const size_t at = (ix - ix0)/k_rows*w_size;
-                if (Agate) {
-                    iqk_amx_experts_product(n, nx, ny, w_gate + at, tokens, offset, out);
-                    lap(2);
-                    for (int k = 0; k < ny; ++k) {
-                        float x[k_rows];
-                        for (int g = 0; g < nx/16; ++g) memcpy(x + 16*g, out + 256*g + 16*k, 16*sizeof(float));
-                        MulMat::finish_gate(op, nx, x, act + k_rows*k, gate_b ? gate_b + first_x + ix : nullptr, limit, situ_beta);
-                    }
-                    lap(3);
-                }
-                iqk_amx_experts_product(n, nx, ny, w_up + at, tokens, offset, out);
-                lap(2);
-                for (int k = 0; k < ny; ++k) {
-                    float * result = info.dst_row(iy + k) + ix;
-                    for (int g = 0; g < nx/16; ++g) memcpy(result + 16*g, out + 256*g + 16*k, 16*sizeof(float));
-                    if (Agate) {
-                        MulMat::finish_up(op, nx, result, act + k_rows*k, up_b ? up_b + first_x + ix : nullptr, limit, situ_beta_linear);
-                    }
-                }
-                lap(3);
+    };
+    // the tokens [iy, iy + 16), as lot k of those at hand
+    const auto activations = [&] (int iy, int k) {
+        const int ny = std::min(k_tok, last_y - iy);
+        const char * rows[k_tok];
+        for (int t = 0; t < ny; ++t) rows[t] = info.src1_row(iy + t);
+        iqk_amx_experts_tokens(n, ny, rows, tokens + k*t_size);
+        lap(1);
+    };
+    const auto products = [&] (int ix, int kx, int iy, int ky) {
+        const int nx = std::min(k_rows, nrc_x - ix), ny = std::min(k_tok, last_y - iy);
+        const char * y = tokens + ky*t_size;
+        if (Agate) {
+            iqk_amx_experts_product(n, nx, ny, w_gate + kx*w_size, y, offset, out);
+            lap(2);
+            for (int k = 0; k < ny; ++k) {
+                float x[k_rows];
+                for (int g = 0; g < nx/16; ++g) memcpy(x + 16*g, out + 256*g + 16*k, 16*sizeof(float));
+                MulMat::finish_gate(op, nx, x, act + k_rows*k, gate_b ? gate_b + first_x + ix : nullptr, limit, situ_beta);
+            }
+            lap(3);
+        }
+        iqk_amx_experts_product(n, nx, ny, w_up + kx*w_size, y, offset, out);
+        lap(2);
+        for (int k = 0; k < ny; ++k) {
+            float * result = info.dst_row(iy + k) + ix;
+            for (int g = 0; g < nx/16; ++g) memcpy(result + 16*g, out + 256*g + 16*k, 16*sizeof(float));
+            if (Agate) {
+                MulMat::finish_up(op, nx, result, act + k_rows*k, up_b ? up_b + first_x + ix : nullptr, limit, situ_beta_linear);
+            }
+        }
+        lap(3);
+    };
+
+    if (order.keep_tokens) {
+        for (int iy0 = first_y; iy0 < last_y; iy0 += order.n_tok) {
+            const int iy1 = std::min(last_y, iy0 + order.n_tok);
+            for (int iy = iy0; iy < iy1; iy += k_tok) activations(iy, (iy - iy0)/k_tok);
+            for (int ix = 0; ix < nrc_x; ix += k_rows) {
+                weights(ix, 0);
+                for (int iy = iy0; iy < iy1; iy += k_tok) products(ix, 0, iy, (iy - iy0)/k_tok);
+            }
+        }
+    } else {
+        for (int ix0 = 0; ix0 < nrc_x; ix0 += k_rows*n_part) {
+            const int ix1 = std::min(nrc_x, ix0 + k_rows*n_part);
+            for (int ix = ix0; ix < ix1; ix += k_rows) weights(ix, (ix - ix0)/k_rows);
+            for (int iy = first_y; iy < last_y; iy += k_tok) {
+                activations(iy, 0);
+                for (int ix = ix0; ix < ix1; ix += k_rows) products(ix, (ix - ix0)/k_rows, iy, 0);
             }
         }
     }
-    if (prof) iqk_amx_phases_add(IQK_AMX_EXPERT_PHASES, ticks, 4, Ny);
+    if (prof) iqk_amx_phases_add(shared ? IQK_AMX_SHARED_PHASES : IQK_AMX_EXPERT_PHASES, ticks, 4, last_y - first_y);
 }
 
+// The threads on the shared expert as a grid: groups of tokens by groups of rows. The number of groups of tokens with the
+// least time for the thread that has most: products (0.0024 ns for a weight by a token), what surrounds them, and the weights
+// read, once by every group of tokens (0.1 ns a byte).
+int shared_expert_token_groups(long Nx, long Ny, long ne00, int nth) {
+    int best = 1;
+    double t_best = 0;
+    for (int groups = 1; groups <= nth && 16*groups <= Ny; ++groups) {
+        if (nth%groups != 0) continue;
+        const int parts_x = nth/groups;
+        const int nx = 16*((Nx/16 + parts_x - 1)/parts_x), ny = 16*(((Ny + 15)/16 + groups - 1)/groups);
+        const double t = 0.0024*2*nx*ny + expert_order(ne00, nx, ny, 2).time + 0.1*1.0625*2*nx;
+        if (groups == 1 || t < 0.999*t_best) { best = groups; t_best = t; }
+    }
+    return best;
+}
+
+}
+
+extern "C" IQK_API bool iqk_moe_through_amx(long Nx, long Ny, long ne00, int typeA, int typeB) {
+    return expert_through_amx(Nx, Ny, ne00, typeA, typeB, &Nx);
 }
 
 extern "C" IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
@@ -1257,7 +1341,7 @@ extern "C" IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
         int first, n;
         split_units(Nx/16, ith, nth, first, n);
         DataInfo info{C + 16*first, (const char *)B, nb1/sizeof(float), (size_t)strideB, 0, ne11, row_mapping, nb2/sizeof(float)};
-        expert_amx(ne00, Ny, 16*first, 16*n, (const char *)A, nullptr, strideA, info, nullptr, nullptr, GGML_UNARY_OP_SILU, 0, 0, 0);
+        expert_amx(typeA, ne00, Ny, 16*first, 16*n, 0, Ny, (const char *)A, nullptr, strideA, info, nullptr, nullptr, GGML_UNARY_OP_SILU, 0, 0, 0);
         return true;
     }
 
@@ -1348,7 +1432,17 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
         int first, n;
         split_units(Nx/16, ith, nth, first, n);
         DataInfo info{C + 16*first, (const char *)B, nb1/sizeof(float), (size_t)strideB, 0, ne11, row_mapping, nb2/sizeof(float)};
-        expert_amx(ne00, Ny, 16*first, 16*n, (const char *)Aup, (const char *)Agate, strideA, info,
+        expert_amx(typeA, ne00, Ny, 16*first, 16*n, 0, Ny, (const char *)Aup, (const char *)Agate, strideA, info,
+                (const float *)up_b_c, (const float *)gate_b_c, ggml_unary_op(unary_op), limit, situ_beta, situ_beta_linear);
+        return true;
+    }
+    if (shared_expert_through_amx(Nx, Ny, ne00, typeA, typeB, row_mapping)) {
+        const int groups = shared_expert_token_groups(Nx, Ny, ne00, nth), parts_x = nth/groups;
+        int first, n, first_y, n_y;
+        split_units(Nx/16, ith%parts_x, parts_x, first, n);
+        split_units((Ny + 15)/16, ith/parts_x, groups, first_y, n_y);   // the threads next to each other share their tokens
+        DataInfo info{C + 16*first, (const char *)B, nb1/sizeof(float), (size_t)strideB, 0, ne11, nullptr, nb2/sizeof(float)};
+        expert_amx(typeA, ne00, Ny, 16*first, 16*n, 16*first_y, std::min<long>(Ny, 16*(first_y + n_y)), (const char *)Aup, (const char *)Agate, strideA, info,
                 (const float *)up_b_c, (const float *)gate_b_c, ggml_unary_op(unary_op), limit, situ_beta, situ_beta_linear);
         return true;
     }
@@ -3277,6 +3371,8 @@ extern "C" IQK_API int iqk_share_take(void *, int, int, uint32_t *) {
 extern "C" IQK_API int iqk_share_steal(void *, int, int, uint32_t *, uint32_t *) {
     return 0;
 }
+
+extern "C" IQK_API bool iqk_moe_through_amx(long, long, long, int, int) { return false; }
 
 extern "C" IQK_API bool iqk_moe_fused_up_gate_rows(long, long, long, int, long, long, int, int, int, const void *, const void *, long,
         int, const void *, long, const char *, const char *, float *, long, long, const void *, float, float, float) {

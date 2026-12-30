@@ -39,6 +39,10 @@ IQK_API void iqk_amx_from_float(const float * x, void * y, int64_t n);
 // for the tests: 0 = not from now on, 1 = again (where iqk_amx_bf16() was 1 at the start)
 IQK_API void iqk_amx_enable(int on);
 
+// How the threads share a product: 0 = by rows, 1 = by rows and tokens, 2 = and by blocks of columns; -1 = as
+// GGML_AMX_MUL in the environment says, 2 if it says nothing. The results are the same bit for bit.
+IQK_API void iqk_amx_mul_mode(int mode);
+
 // 1 if the attention of a batch of tokens goes through the tiles (iqk_amx_flash_attn below): iqk_amx_bf16() is 1
 // and GGML_AMX_ATTN=1 is in the environment. It is off unless asked for.
 IQK_API int iqk_amx_attn(void);
@@ -88,6 +92,9 @@ IQK_API int iqk_amx_indexer_fits(int d, int n_head);
 // See above. It counts every rounding of both kernels, whatever the order of their sums.
 IQK_API double iqk_amx_indexer_bound(int d, int n_head);
 
+// The same for the first of the three products alone, for the profile: how many rows it would leave undecided
+IQK_API double iqk_amx_indexer_rough_bound(int d, int n_head);
+
 // bytes that iqk_amx_indexer_query and iqk_amx_indexer_keys write (multiples of 64)
 IQK_API long iqk_amx_indexer_query_size(int d, int n_head);
 IQK_API long iqk_amx_indexer_keys_size(int d);
@@ -114,9 +121,14 @@ IQK_API void iqk_amx_tiles_end(void);
 //   from 128 tokens on      acc += sum(v*y) * (d_w*d_y)
 //   with fewer tokens       acc += sum((v + 12)*y) * (d_w*d_y),  acc_y += d_w * (d_y*sum(y)),  acc - 12*acc_y at the end
 
-// For the profile (GGML_PROFILE=1): where the time of the threads goes in the attention of a batch and in the experts.
+//
+// The shared expert, up and gate matrices in Q8_0_R8 by the same activations, goes the same way: from 32 tokens on its
+// kernel adds sum(v*y)*(d_w*d_y) up too (GGML_AMX_SHARED_EXPERT=0 leaves it to that kernel).
+
+// For the profile (GGML_PROFILE=1): where the time of the threads goes in the attention of a batch, in the experts, in the
+// shared expert and in the other matrix products.
 // iqk_amx_phases_add: the ticks of the processor's clock that n phases took from phase `first` on, for n_tok tokens
-enum { IQK_AMX_ATTN_PHASES = 0, IQK_AMX_EXPERT_PHASES = 7, IQK_AMX_N_PHASES = 11 };
+enum { IQK_AMX_ATTN_PHASES = 0, IQK_AMX_EXPERT_PHASES = 7, IQK_AMX_SHARED_PHASES = 11, IQK_AMX_MUL_PHASES = 15, IQK_AMX_N_PHASES = 18 };
 IQK_API int  iqk_amx_phases_on(void);
 IQK_API void iqk_amx_phases_add(int first, const uint64_t * ticks, int n, long n_tok);
 IQK_API void iqk_amx_phases_report(void);
@@ -132,6 +144,9 @@ IQK_API long iqk_amx_experts_tokens_size(int n);
 // n_rows rows of MXFP4_R8 weights (a multiple of 16), n values each, as the tiles take them. offset: 12 is added to the
 // values, for fewer than 128 tokens. prefetch: how far ahead the weights are asked for, in bytes
 IQK_API void iqk_amx_experts_weights(int n, int n_rows, const void * A, long strideA, int offset, int prefetch, void * out);
+
+// The same for Q8_0_R8 weights
+IQK_API void iqk_amx_experts_weights_q8(int n, int n_rows, const void * A, long strideA, int prefetch, void * out);
 
 // 1 to 16 tokens, each a row of n values in Q8_2_X4, as the tiles take them
 IQK_API void iqk_amx_experts_tokens(int n, int n_tok, const char * const * rows, void * out);

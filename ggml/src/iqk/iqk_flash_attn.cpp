@@ -8,6 +8,7 @@
 #include "iqk_mul_mat.h"
 #include "iqk_flash_impl.h"
 #include "iqk_amx.h"
+#include "iqk_indexer_512.h"
 #include "ggml.h"
 
 #if defined IQK_IMPLEMENT && defined GGML_IQK_FLASH_ATTENTION
@@ -576,6 +577,7 @@ extern "C" IQK_API void iqk_fa_report(void) {
                 1e-6*listed, 100.0*(listed - converted)/listed, (unsigned long long)fa_n_two_parts_tiles.load());
     }
     iqk_amx_phases_report();
+    iqk_indexer512_report();
     if (fa_batch_stats[0].n.load() + fa_batch_stats[1].n.load() > 0) {
         fprintf(stderr, "ggml_profile:\nggml_profile: attention with 8 query rows or more: nodes by the way they were computed,\n");
         fprintf(stderr, "ggml_profile: ms = time of thread 0 in a node, without its wait for the others at the end\n");

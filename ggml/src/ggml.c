@@ -20045,6 +20045,45 @@ static int ggml_compute_forward_mul_mat(
 
 // ggml_compute_forward_mul_mat_id
 
+// The pieces the rows of each expert are cut into, for the threads to take: pieces[a] of them for expert a, computed by one
+// thread for all. For the few tokens of a decode and for an expert with few tokens, one per thread (most): the weights come
+// from memory, and that is as fast as it gets. In a batch, the experts whose tokens go through the tiles of AMX: a piece writes
+// its tokens for the tiles before it computes, and with one piece per thread the 32 threads of a server wrote them 32 times,
+// 17% of the time of the experts (rhel8-b5482). There a piece is a quarter of what a thread has to do in all, and gets
+// smaller as less is left, down to a 64th, for the threads to end together.
+// GGML_EXPERT_PIECES=<n>: n pieces for each expert, one per thread at most, as before with n = the number of threads.
+static void ggml_expert_pieces(int64_t * pieces, int n_as, const int64_t * counts, int64_t n_rows, int64_t ne00,
+        enum ggml_type type, enum ggml_type vec_dot_type, int nth, int most) {
+#if GGML_USE_IQK_MULMAT
+    static int fixed = -1;
+    if (fixed < 0) {
+        const char * env = getenv("GGML_EXPERT_PIECES");
+        fixed = env ? MAX(0, atoi(env)) : 0;
+    }
+    // Time by row: that of the products grows with the tokens, 16 at a time; reading a row and writing it for the tiles takes
+    // as long as the products of 15 tokens.
+    double total = 0;
+    for (int a = 0; a < n_as; ++a) {
+        if (counts[a] > 0) total += GGML_PAD(counts[a], 16) + 15;
+    }
+    double left = total;
+    for (int a = 0; a < n_as; ++a) {
+        pieces[a] = counts[a] > 0 ? most : 0;
+        if (counts[a] == 0) continue;
+        const double cost = GGML_PAD(counts[a], 16) + 15;
+        if (iqk_moe_through_amx(n_rows, counts[a], ne00, type, vec_dot_type)) {
+            const double size = MAX(MIN(total/(4*nth), left/(2*nth)), total/(64*nth));
+            pieces[a] = fixed > 0 ? fixed : (int64_t)ceil(cost/size);
+            pieces[a] = MAX(1, MIN(pieces[a], most));
+        }
+        left -= cost;
+    }
+#else
+    for (int a = 0; a < n_as; ++a) pieces[a] = counts[a] > 0 ? most : 0;
+    UNUSED(n_rows); UNUSED(ne00); UNUSED(type); UNUSED(vec_dot_type); UNUSED(nth);
+#endif
+}
+
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -20098,6 +20137,7 @@ static void ggml_compute_forward_mul_mat_id(
 
     int64_t * matrix_row_counts = (int64_t *) (wdata_src1_end); // [n_as]
     struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *)(matrix_row_counts + n_as); // [n_as][ne11]
+    int64_t * const expert_pieces = (int64_t *)(matrix_rows + n_as*ne12);                          // [n_as]
 
     if (src1->type != vec_dot_type) {
         char * wdata = params->wdata;
@@ -20154,6 +20194,8 @@ static void ggml_compute_forward_mul_mat_id(
                 matrix_row_counts[i02] += 1;
             }
         }
+
+        ggml_expert_pieces(expert_pieces, n_as, matrix_row_counts, ne01, ne00, type, vec_dot_type, nth, MAX(1, MIN(nth, (int)(ne01 / 32))));
     }
 
     // --numa-shard: each node computes its own rows of the experts, from its own memory
@@ -20226,15 +20268,11 @@ static void ggml_compute_forward_mul_mat_id(
             return;
         }
 
-        // One chunk per thread and expert. With two the threads wait less at the end of the node (busy 96%
-        // instead of 93% with 32 threads on two sockets), but every chunk starts a new run of weights and the
-        // node as a whole was 7% slower there.
-        const int chunks_per_expert = MAX(1, MIN(nth, (int)(ne01 / 32)));
-
+        // One chunk per thread and expert, or larger ones in a batch, see ggml_expert_pieces. With two per thread the
+        // threads wait less at the end of the node (busy 96% instead of 93% with 32 threads on two sockets), but every
+        // chunk starts a new run of weights and the node as a whole was 7% slower there.
         int total_chunks = 0;
-        for (int a = 0; a < n_as; a++) {
-            if (matrix_row_counts[a] > 0) total_chunks += chunks_per_expert;
-        }
+        for (int a = 0; a < n_as; a++) total_chunks += (int)expert_pieces[a];
 
         int last_a = 0;
         int last_acc = 0;
@@ -20245,12 +20283,12 @@ static void ggml_compute_forward_mul_mat_id(
             int acc = last_acc, cur_a = -1, local_chunk = 0;
             for (int a = last_a; a < n_as; a++) {
                 if (matrix_row_counts[a] == 0) continue;
-                if (chunk_id < acc + chunks_per_expert) {
+                if (chunk_id < acc + (int)expert_pieces[a]) {
                     cur_a = a;
                     local_chunk = chunk_id - acc;
                     break;
                 }
-                acc += chunks_per_expert;
+                acc += (int)expert_pieces[a];
             }
             if (cur_a < 0) {
                 return;
@@ -20264,7 +20302,7 @@ static void ggml_compute_forward_mul_mat_id(
                         src0->type, src0_cur, nb01,
                         vec_dot_type, (const char *)wdata_mm, row_size_mm,
                         (float *)dst->data, nb1, nb2,
-                        matrix_rows + cur_a*ne12, local_chunk, chunks_per_expert)) goto IQK_MulMat_Not_Available0;
+                        matrix_rows + cur_a*ne12, local_chunk, (int)expert_pieces[cur_a])) goto IQK_MulMat_Not_Available0;
 
             chunk_id = atomic_fetch_add(&params->shared->current_chunk, 1);
         }
@@ -20502,6 +20540,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
 
     int64_t * matrix_row_counts = (int64_t *) (wdata_src1_end); // [n_as]
     struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *)(matrix_row_counts + n_as); // [n_as][ne11]
+    int64_t * const expert_pieces = (int64_t *)(matrix_rows + n_as*ne12);                          // [n_as]
 
     if (src1->type != vec_dot_type) {
 
@@ -20561,6 +20600,9 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
                 matrix_row_counts[i02] += 1;
             }
         }
+
+        const int64_t n_rows = src0_2 ? ne01 : ne01/2;
+        ggml_expert_pieces(expert_pieces, n_as, matrix_row_counts, n_rows, ne00, type, vec_dot_type, nth, MAX(1, MIN(nth, (int)(n_rows / 32))));
     }
 
     // --numa-shard: each node computes its own rows of the experts, from its own memory. Both matrices are split
@@ -20665,13 +20707,9 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
         return;
     }
 
-    // one chunk per thread and expert, see ggml_compute_forward_mul_mat_id
-    const int chunks_per_expert_ug = MAX(1, MIN(nth, (int)(nr0_base / 32)));
-
+    // see ggml_compute_forward_mul_mat_id
     int total_chunks_ug = 0;
-    for (int a = 0; a < n_as; a++) {
-        if (matrix_row_counts[a] > 0) total_chunks_ug += chunks_per_expert_ug;
-    }
+    for (int a = 0; a < n_as; a++) total_chunks_ug += (int)expert_pieces[a];
 
     int last_a = 0;
     int last_acc = 0;
@@ -20680,12 +20718,12 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
         int acc = last_acc, cur_a = -1, local_chunk = 0;
         for (int a = last_a; a < n_as; a++) {
             if (matrix_row_counts[a] == 0) continue;
-            if (chunk_id_ug < acc + chunks_per_expert_ug) {
+            if (chunk_id_ug < acc + (int)expert_pieces[a]) {
                 cur_a = a;
                 local_chunk = chunk_id_ug - acc;
                 break;
             }
-            acc += chunks_per_expert_ug;
+            acc += (int)expert_pieces[a];
         }
         if (cur_a < 0) {
             return;
@@ -20714,7 +20752,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
                             vec_dot_type, (const char *)wdata_ug, row_size_ug,
                             up_b_cur, gate_b_cur,
                             (float *)dst->data, nb1, nb2,
-                            matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, local_chunk, chunks_per_expert_ug)) GGML_ABORT("fatal error");
+                            matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, local_chunk, (int)expert_pieces[cur_a])) GGML_ABORT("fatal error");
 
         chunk_id_ug = atomic_fetch_add(&params->shared->current_chunk, 1);
     }
@@ -31764,6 +31802,7 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
                     cur += GGML_PAD(cur, sizeof(int64_t));       // align
                     cur += n_as * sizeof(int64_t);               // matrix_row_counts
                     cur += n_as * src1->ne[2] * sizeof(int64_t); // matrix_rows
+                    cur += n_as * sizeof(int64_t);               // expert_pieces
                 } break;
             case GGML_OP_MOE_FUSED_UP_GATE:
                 {
@@ -31778,6 +31817,7 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
                     cur += GGML_PAD(cur, sizeof(int64_t));       // align
                     cur += n_as * sizeof(int64_t);               // matrix_row_counts
                     cur += n_as * src2->ne[2] * sizeof(int64_t); // matrix_rows
+                    cur += n_as * sizeof(int64_t);               // expert_pieces
                 } break;
             case GGML_OP_FUSED_UP_GATE:
                 {

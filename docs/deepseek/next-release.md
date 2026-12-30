@@ -1,6 +1,8 @@
-since: rhel8-b5482
+since: rhel8-b5485
 
-- **Prompts of DeepSeek-V4.1: layers 0 and 1 no longer go through the rows that no token sees.** They have no compressed rows, only the sliding window of 128. For every 64 tokens of a batch of 2048 the attention went through all the 2,560 rows of its window, now through 12% of them. By the profile of `rhel8-b5482` these two layers take about 440 ms of a batch of 3,396. The same tokens: the results are the same bit for bit. Not yet measured. `GGML_FA_SKIP_MASKED=0` goes back.
-- `GGML_PROFILE=1` gives the time of the attention of batches with AMX and without, and the part of the rows gone through.
-- **The package holds one build, `avx512-bf16`** (Sapphire Rapids, Zen 4 and newer), and is about a third of its size. The builds for `avx2` and `avx512` are left out; `rhel8-b5482` is the last package that has them. `IK_LLAMA_VARIANT=avx512-bf16` in `~/.deepseek.conf` can stay.
-- Measured with `rhel8-b5482`: 29.20 tokens/s generated with the draft after a short prompt instead of 27.19, and 26.23 after a text of 318,961 tokens instead of 24.33; the same texts ([measurements](https://github.com/muller-camille/ik_llama.cpp/blob/main/docs/deepseek/measurements.md#rhel8-b5482-the-refused-tokens-of-a-draft)).
+Three changes for the reading of a prompt with DeepSeek-V4.1. The same tokens: the results are the same bit for bit. None is measured yet; the times are those of `rhel8-b5482`, where a batch of 2048 tokens takes 3,396 ms.
+
+- **The experts in larger pieces** (1,039 ms): each of the 32 threads wrote the same tokens for the tiles of AMX again, 17% of that time. Now about a fifth of that is left. `GGML_EXPERT_PIECES=32` goes back with 32 threads.
+- **The matrix products shared by rows and tokens** (about 660 ms): each thread read the values of all the tokens to compute a few rows. Now it has more rows and fewer tokens. `GGML_AMX_MUL=0` goes back.
+- **The up and gate matrices of the shared expert through AMX** (140 ms), as the other experts. `GGML_AMX_SHARED_EXPERT=0` goes back.
+- `GGML_PROFILE=1` gives these products by phase, and how many rows of the indexer a first, rough product would leave to compute.
