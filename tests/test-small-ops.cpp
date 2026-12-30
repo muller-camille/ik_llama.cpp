@@ -5,9 +5,13 @@
 // separate nodes give for each token alone.
 
 #include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "../ggml/src/iqk/iqk_hc_proj.h"
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <random>
@@ -15,6 +19,7 @@
 
 static int n_fail = 0;
 static int n_hc_tokens = 0;   // cases of hc_proj by tokens, 0 where there is no AVX-512
+static int n_hc_joined = 0;   // ... and of hc_post and hc_proj computed together
 static std::mt19937 rng(57);
 
 #define CHECK(cond) do { \
@@ -371,6 +376,152 @@ static void test_hc_tokens(int ne0, int T) {
     ggml_free(ctx);
 }
 
+// The streams of a batch written and then read by hc_proj, as DeepSeek-V4.1 does twice in a layer: whether the two nodes are
+// computed together or not, in place or not, the streams, the mixes and the sums are those of the separate nodes with one thread
+static void test_hc_joined(int ne0, int T) {
+    constexpr int S = 4, M = 24, n_steps = 3;
+    const char * env = getenv("GGML_HC_JOIN");
+    const bool joins = !env || strcmp(env, "0") != 0;   // not joined, the results are the same
+    ggml_init_params ip = { (size_t) 32*ne0*S*(T + 16) + ((size_t) 16 << 20), nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+    const float eps = 1e-6f;
+    ggml_tensor * fn = rnd(ctx, ne0*S, M, 1, 0.02f), * res0 = rnd(ctx, ne0, S, T, 2.0f);
+    if (!ggml_hc_proj_tokens_fits(fn, res0)) {
+        ggml_free(ctx);
+        return;
+    }
+    ggml_tensor * in[n_steps], * post[n_steps], * comb[n_steps], * pre[n_steps];
+    for (int k = 0; k < n_steps; ++k) {
+        in[k]   = rnd(ctx, ne0 + 16*(k == 1), T);    // rows that are not side by side
+        if (k == 1) in[k] = ggml_view_2d(ctx, in[k], ne0, T, in[k]->nb[1], 5*sizeof(float));
+        post[k] = rnd(ctx, S, T);
+        comb[k] = rnd(ctx, S, S, T, 0.5f);
+        pre[k]  = rnd(ctx, S, T);
+    }
+    const auto values = [] (const ggml_tensor * t) {
+        const float * p = (const float *) t->data;
+        return std::vector<float>(p, p + ggml_nelements(t));
+    };
+    // way 0: the streams first, for all the tokens; 1: together; 2: together and in place; 3: in place, with a node in between
+    std::vector<std::vector<float>> ref;
+    for (int n_threads : k_threads) {
+        for (int batch : { 0, 1, 7, 256 }) {
+            for (int way = 0; way < 4; ++way) {
+                if (way == 0 && (n_threads != 1 || batch != 0)) continue;
+                iqk_hc_batch(batch);
+                ggml_init_params ip2 = { (size_t) 48*ne0*S*(T + 16) + ((size_t) 16 << 20), nullptr, false };
+                ggml_context * ctx2 = ggml_init(ip2);   // for this run
+                std::vector<ggml_tensor *> out;
+                ggml_tensor * x = ggml_dup(ctx2, res0);
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, x);
+                for (int k = 0; k < n_steps; ++k) {
+                    x = way >= 2 ? ggml_hc_post_inplace(ctx2, in[k], post[k], x, comb[k]) : ggml_hc_post(ctx2, in[k], post[k], x, comb[k]);
+                    ggml_build_forward_expand(gf, x);
+                    if (way == 0 || way == 3) {
+                        // a node that is computed between the two
+                        ggml_build_forward_expand(gf, ggml_scale(ctx2, x, 2.0f));
+                    } else {
+                        // one that is not
+                        ggml_build_forward_expand(gf, ggml_view_1d(ctx2, x, ne0, 0));
+                    }
+                    // the last one without the sums
+                    ggml_tensor * y = ggml_hc_proj_tokens(ctx2, fn, x, k + 1 < n_steps ? pre[k] : nullptr, eps);
+                    CHECK(!joins || (y->src[3] == in[k] && y->src[4] == post[k] && y->src[6] == comb[k]));
+                    ggml_build_forward_expand(gf, y);
+                    out.push_back(y);
+                }
+                out.push_back(x);
+                ggml_graph_compute_with_ctx(ctx2, gf, n_threads);
+                for (size_t i = 0; i < out.size(); ++i) {
+                    const std::vector<float> y = values(out[i]);
+                    if (way == 0) { ref.push_back(y); continue; }
+                    // what is between the mixes and the sums is not written
+                    const size_t n_mix = i < out.size() - 1 ? (size_t) M*T : y.size(), off = ggml_hc_proj_sum_offset(M, T);
+                    const bool   sums  = y.size() > n_mix;
+                    if (y.size() != ref[i].size() || !same_bits(y.data(), ref[i].data(), n_mix) ||
+                            (sums && !same_bits(y.data() + off, ref[i].data() + off, y.size() - off))) {
+                        fprintf(stderr, "FAILED: streams of %d values, %d tokens, %d threads, %d at a time, way %d, result %d\n",
+                                ne0, T, n_threads, batch, way, (int) i);
+                        n_fail++;
+                    }
+                }
+                ++n_hc_joined;
+                ggml_free(ctx2);
+            }
+        }
+    }
+    iqk_hc_batch(0);
+    // the streams of the reference are those of the plain definition
+    std::vector<double> s(ggml_nelements(res0)), next(s.size());
+    for (size_t i = 0; i < s.size(); ++i) s[i] = ((const float *) res0->data)[i];
+    for (int k = 0; k < n_steps; ++k) {
+        for (int t = 0; t < T; ++t) for (int i = 0; i < S; ++i) for (int e = 0; e < ne0; ++e) {
+            double sum = (double) ((const float *) ((const char *) in[k]->data + t*in[k]->nb[1]))[e] * ((const float *) post[k]->data)[t*S + i];
+            for (int j = 0; j < S; ++j) sum += ((const float *) comb[k]->data)[(size_t) t*S*S + j*S + i]*s[((size_t) t*S + j)*ne0 + e];
+            next[((size_t) t*S + i)*ne0 + e] = sum;
+        }
+        s.swap(next);
+    }
+    CHECK(max_err(ref.back(), s) < 1e-5);
+    ggml_free(ctx);
+}
+
+// The same in the memory that the allocator of the graphs hands out, where the result of a node takes the place of what no
+// later node reads: each sublayer starts from the sums of the one before, and nothing but the results is kept.
+static void test_hc_joined_memory(int ne0, int T, int n_threads) {
+    constexpr int S = 4, M = 24, n_steps = 6;
+    ggml_init_params ip = { (size_t) 32*ne0*S*(T + 16) + ((size_t) 16 << 20), nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * fn = rnd(ctx, ne0*S, M, 1, 0.02f), * res0 = rnd(ctx, ne0, S, T, 2.0f), * more = rnd(ctx, ne0, T);
+    ggml_tensor * post = rnd(ctx, S, T), * comb = rnd(ctx, S, S, T, 0.4f), * pre = rnd(ctx, S, T);
+    if (!ggml_hc_proj_tokens_fits(fn, res0)) {
+        ggml_free(ctx);
+        return;
+    }
+    std::vector<float> ref;
+    for (int way = 0; way < 3; ++way) {     // the streams first, together, together and in place
+        ggml_init_params ip2 = { (size_t) 4 << 20, nullptr, true };
+        ggml_context * ctx2 = ggml_init(ip2);
+        ggml_cgraph * gf = ggml_new_graph(ctx2);
+        ggml_tensor * x = ggml_scale(ctx2, res0, 0.5f), * in = more;
+        std::vector<ggml_tensor *> out;
+        for (int k = 0; k < n_steps; ++k) {
+            in = ggml_add(ctx2, in, more);
+            ggml_tensor * p = ggml_scale(ctx2, post, 0.3f*k), * c = ggml_scale(ctx2, comb, 1 + 0.1f*k);
+            x = way == 2 ? ggml_hc_post_inplace(ctx2, in, p, x, c) : ggml_hc_post(ctx2, in, p, x, c);
+            ggml_build_forward_expand(gf, x);
+            if (way == 0) ggml_build_forward_expand(gf, ggml_scale(ctx2, post, 2.0f));
+            ggml_tensor * y = ggml_hc_proj_tokens(ctx2, fn, x, pre, 1e-6f);
+            ggml_tensor * mixes = ggml_cont(ctx2, ggml_view_2d(ctx2, y, M, T, M*sizeof(float), 0));
+            ggml_set_output(mixes);
+            ggml_build_forward_expand(gf, mixes);
+            out.push_back(mixes);
+            in = ggml_view_2d(ctx2, y, ne0, T, ne0*sizeof(float), ggml_hc_proj_sum_offset(M, T)*sizeof(float));
+        }
+        for (ggml_tensor * t : { x, in }) {
+            t = ggml_cont(ctx2, t);
+            ggml_set_output(t);
+            ggml_build_forward_expand(gf, t);
+            out.push_back(t);
+        }
+        ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
+        CHECK(ggml_gallocr_alloc_graph(galloc, gf));
+        ggml_graph_compute_with_ctx(ctx, gf, n_threads);
+        std::vector<float> all;
+        for (ggml_tensor * t : out) all.insert(all.end(), (const float *) t->data, (const float *) t->data + ggml_nelements(t));
+        if (way == 0) ref = all;
+        if (all.size() != ref.size() || !same_bits(all.data(), ref.data(), all.size())) {
+            fprintf(stderr, "FAILED: streams in shared memory, %d values, %d tokens, %d threads, way %d\n", ne0, T, n_threads, way);
+            n_fail++;
+        }
+        ++n_hc_joined;
+        ggml_gallocr_free(galloc);
+        ggml_free(ctx2);
+    }
+    ggml_free(ctx);
+}
+
 // plain rope on the last n_dims of each row when flipped, on the first ones otherwise; back = inverse rotation
 static void test_rope(int ne0, int n_dims, int n_head, int T, bool back) {
     ggml_init_params ip = { (size_t) 64 << 20, nullptr, false };
@@ -505,7 +656,15 @@ int main() {
         test_hc_tokens(64,   T);
         test_hc_tokens(320,  T);    // 1280 values: 5 times the columns taken at a time
     }
-    printf("hc_proj by tokens: %d cases\n", n_hc_tokens);
+    for (int T : { 1, 5, 33, 70 }) {
+        test_hc_joined(5120, T);
+        test_hc_joined(64,   T);
+        for (int n_threads : k_threads) {
+            test_hc_joined_memory(5120, T, n_threads);
+            test_hc_joined_memory(64,   T, n_threads);
+        }
+    }
+    printf("hc_proj by tokens: %d cases, %d with hc_post\n", n_hc_tokens, n_hc_joined);
     for (int T : { 1, 2, 3, 5, 7, 9 }) {
         test_long_rows(5120,   T);   // the experts of DeepSeek-V4.1, and their sum with the shared one
         test_long_rows(4099,   T);

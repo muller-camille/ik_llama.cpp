@@ -737,6 +737,19 @@ static bool hc_proj_enabled() {
     return enabled;
 }
 
+// ggml_hc_post() over the streams the sublayer started from, which nothing reads any more: their mean for the drafter and
+// what goes into the sublayer were computed before. 160 MB less to bring into the caches for 2048 tokens. GGML_HC_JOIN=0 in
+// the environment: in memory of their own, as before, to compare.
+static ggml_tensor * build_hc_post_over(ggml_context * ctx0, ggml_tensor * x, ggml_tensor * post, ggml_tensor * residual, ggml_tensor * comb) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_HC_JOIN");
+        return !(env && strcmp(env, "0") == 0);
+    }();
+    const ggml_tensor * base = residual->view_src ? residual->view_src : residual;
+    const bool ours = base->op != GGML_OP_NONE && !(base->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT)) && ggml_is_contiguous(residual);
+    return enabled && ours && !llama_supports_gpu_offload() ? ggml_hc_post_inplace(ctx0, x, post, residual, comb) : ggml_hc_post(ctx0, x, post, residual, comb);
+}
+
 static ggml_tensor * build_hc_pre(
         ggml_context * ctx0,
         llm_build_context & llm,
@@ -2210,7 +2223,6 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
 
     const int64_t n_embd_head = hparams.n_embd_head_k(0);
     const int64_t n_embd_head_rope = hparams.n_rot;
-    const int64_t hc = hparams.dsv4_hc_mult;
 
     // n_tail > 0: only the last n_tail tokens of the segment attend, and what is returned (with *hc_pre_out, *topk_carry
     // and *cand_carry) is about them; the masks are given for them. Every token still writes its rows to the caches,
@@ -2637,7 +2649,7 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
     cur = llm.llm_build_lora_mm(lctx, ctx0, layer.wo_b, oa);
     cb(cur, "attn_out", il);
 
-    inpL = llm.build_mhc_post(cur, post, residual, comb, llm.n_embd, hc, true);
+    inpL = build_hc_post_over(ctx0, cur, post, residual, comb);
     cb(inpL, "hc_attn_post", il);
 
     return inpL;
@@ -3187,7 +3199,7 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
         lctx.build_before_experts = nullptr;
         ggml_build_forward_expand(gf, moe_out);
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
-        inpL = build_mhc_post(cur, post, residual, comb, n_embd, hc, true);
+        inpL = build_hc_post_over(ctx0, cur, post, residual, comb);
         cb(inpL, "hc_ffn_post", il);
     }
     const int32_t n_out_rows = (int32_t) inpL->ne[2];

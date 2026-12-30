@@ -223,6 +223,9 @@ llama_test(test-share-rows)
 # the experts of a few tokens in long runs of rows, the inputs prepared by all the threads, the most likely token
 llama_build(test-expert-runs.cpp)
 llama_test(test-expert-runs)
+# with the barrier of a machine with two sockets, where the threads that wait ask for the experts in advance
+llama_test(test-expert-runs NAME test-expert-runs-ahead)
+set_tests_properties(test-expert-runs-ahead PROPERTIES ENVIRONMENT "GGML_NUMA_BARRIER=2")
 
 # what the threads that wait ask for in advance, the largest logit by all the threads, how sure the drafter is
 llama_build(test-read-ahead.cpp)

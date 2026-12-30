@@ -116,12 +116,10 @@ struct F16 {
         auto v256 = _mm256_set_m128(v128, v128);
         return _mm512_insertf32x8(_mm512_castps256_ps512(v256), v256, 1);
     }
+    // Each value from memory, which a load does by itself. Shuffles of a register that holds the four take port 5, one of the
+    // two ports that multiply 16 values.
     static inline void set4(const float * ptr, Data * vs) {
-        auto v = set4(ptr);
-        vs[0] = _mm512_shuffle_ps(v, v, 0x00);
-        vs[1] = _mm512_shuffle_ps(v, v, 0x55);
-        vs[2] = _mm512_shuffle_ps(v, v, 0xaa);
-        vs[3] = _mm512_shuffle_ps(v, v, 0xff);
+        for (int k = 0; k < 4; ++k) vs[k] = _mm512_set1_ps(ptr[k]);
     }
     static inline Data fmadd_lane0(Data prev, Data v1, Data v2) { return _mm512_fmadd_ps(v1, _mm512_shuffle_ps(v2, v2, 0x00), prev); }
     static inline Data fmadd_lane1(Data prev, Data v1, Data v2) { return _mm512_fmadd_ps(v1, _mm512_shuffle_ps(v2, v2, 0x55), prev); }
@@ -1045,6 +1043,41 @@ struct FlashQKV {
         for (int i = 0; i < D/F16::block_size; ++i) F16::store(qkv_cache + F16::block_size*i, vq[i]);
     }
 
+#ifdef __AVX512F__
+    // The sums of nq queries: the rows, 4 at a time and 64 of their values, times the weights each query gives them
+    template <typename VHelper, typename FMS>
+    IQK_ALWAYS_INLINE inline void add_rows(int nq, const VHelper& vh, const FMS& fms) {
+        F16::Data v[16];
+        F16::Data vs[4];
+        for (int i = 0; i < D/F16::block_size; i += 4) {
+            for (int l = 0; l < k_step; l += 4) {
+                for (int k = 0; k < 4; ++k) {
+                    vh.load(l+k, i+0, v[4*k+0], v[4*k+1]);
+                    vh.load(l+k, i+2, v[4*k+2], v[4*k+3]);
+                }
+                for (int j = 0; j < nq; ++j) {
+                    auto R = qkv_cache + D*j;
+                    auto s1 = F16::load(R + F16::block_size*(i+0));
+                    auto s2 = F16::load(R + F16::block_size*(i+1));
+                    auto s3 = F16::load(R + F16::block_size*(i+2));
+                    auto s4 = F16::load(R + F16::block_size*(i+3));
+                    F16::set4(fms.cache + k_step*j + l, vs);
+                    for (int k = 0; k < 4; ++k) {
+                        s1 = F16::fmadd(s1, v[4*k+0], vs[k]);
+                        s2 = F16::fmadd(s2, v[4*k+1], vs[k]);
+                        s3 = F16::fmadd(s3, v[4*k+2], vs[k]);
+                        s4 = F16::fmadd(s4, v[4*k+3], vs[k]);
+                    }
+                    F16::store(R + F16::block_size*(i+0), s1);
+                    F16::store(R + F16::block_size*(i+1), s2);
+                    F16::store(R + F16::block_size*(i+2), s3);
+                    F16::store(R + F16::block_size*(i+3), s4);
+                }
+            }
+        }
+    }
+#endif
+
     // This fails for head sizes of 80 and 112 as D/16 is odd, so we cannot do steps of 2
     // Hence, for now, we will not handle head sizes of 80 and 112
     template <typename VHelper, typename FMS>
@@ -1068,34 +1101,7 @@ struct FlashQKV {
         }
 #ifdef __AVX512F__
         if constexpr ((D/F16::block_size)%4 == 0) {
-            F16::Data v[16];
-            F16::Data vs[4];
-            for (int i = 0; i < D/F16::block_size; i += 4) {
-                for (int l = 0; l < k_step; l += 4) {
-                    for (int k = 0; k < 4; ++k) {
-                        vh.load(l+k, i+0, v[4*k+0], v[4*k+1]);
-                        vh.load(l+k, i+2, v[4*k+2], v[4*k+3]);
-                    }
-                    for (int j = 0; j < q_step; ++j) {
-                        auto R = qkv_cache + D*j;
-                        auto s1 = F16::load(R + F16::block_size*(i+0));
-                        auto s2 = F16::load(R + F16::block_size*(i+1));
-                        auto s3 = F16::load(R + F16::block_size*(i+2));
-                        auto s4 = F16::load(R + F16::block_size*(i+3));
-                        F16::set4(fms.cache + k_step*j + l, vs);
-                        for (int k = 0; k < 4; ++k) {
-                            s1 = F16::fmadd(s1, v[4*k+0], vs[k]);
-                            s2 = F16::fmadd(s2, v[4*k+1], vs[k]);
-                            s3 = F16::fmadd(s3, v[4*k+2], vs[k]);
-                            s4 = F16::fmadd(s4, v[4*k+3], vs[k]);
-                        }
-                        F16::store(R + F16::block_size*(i+0), s1);
-                        F16::store(R + F16::block_size*(i+1), s2);
-                        F16::store(R + F16::block_size*(i+2), s3);
-                        F16::store(R + F16::block_size*(i+3), s4);
-                    }
-                }
-            }
+            add_rows(q_step, vh, fms);
             return;
         }
 #endif
@@ -1144,7 +1150,6 @@ struct FlashQKV {
             accumulate_qkv_1(vh, fms);
             return;
         }
-        F16::Data v[8];
         for (int j = 0; j < nq1; ++j) {
             auto R = qkv_cache + D*j;
             if (fms.need_scaling[j] == 2) {
@@ -1157,6 +1162,13 @@ struct FlashQKV {
                 }
             }
         }
+#ifdef __AVX512F__
+        if constexpr ((D/F16::block_size)%4 == 0) {
+            add_rows(nq1, vh, fms);
+            return;
+        }
+#endif
+        F16::Data v[8];
         for (int i = 0; i < D/F16::block_size; i += 2) {
             for (int l = 0; l < k_step; l += 4) {
                 vh.load(l+0, i, v[0], v[4]);

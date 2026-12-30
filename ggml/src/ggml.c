@@ -5249,7 +5249,8 @@ inline static void ggml_critical_section_start(void) {
 // thread that waits asks for its part, a few cache lines at a time between two looks at the barrier, into its L2 cache.
 // These are hints to the processor: nothing is computed with them, and the results cannot change.
 //
-// Not beyond the experts: which ones the tokens pick is not known, and reading them pushes everything else out of the cache.
+// The experts too, once the tokens have picked them, but nothing beyond: reading them pushes everything else out of the cache.
+// GGML_AHEAD_EXPERTS=0 in the environment: not the experts, as before.
 // GGML_READ_AHEAD=<kB>: how much a thread may have asked for in all and not used yet, 1024 unless set (half of the L2 cache
 // of a Sapphire Rapids core), 0: none.
 #if GGML_USE_IQK_MULMAT && defined(__GNUC__) && !defined(_MSC_VER)
@@ -5266,6 +5267,7 @@ struct ggml_ahead {
     int    node, part;                   // the node whose data is being asked for, and which part of it
     bool   open;                         // the fields below are those of this part
     bool   idle;                         // nothing more to ask for until `from` moves
+    bool   experts;                      // the experts are read in long runs (ggml_expert_runs) and may be asked for
     size_t budget, asked;                // asked: by the nodes in log
     struct { int node; size_t bytes; } log[GGML_AHEAD_MAX_NODES];
     int    n_log;
@@ -11611,6 +11613,20 @@ struct ggml_tensor * ggml_hc_post(
     return result;
 }
 
+struct ggml_tensor * ggml_hc_post_inplace(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * post,
+            struct ggml_tensor  * res,
+            struct ggml_tensor  * comb) {
+    GGML_ASSERT(ggml_is_contiguous(res));
+    struct ggml_tensor * node   = ggml_hc_post(ctx, x, post, res, comb);
+    struct ggml_tensor * result = ggml_view_tensor(ctx, res);
+    result->op = GGML_OP_HC_POST;
+    memcpy(result->src, node->src, sizeof(result->src));
+    return result;
+}
+
 int64_t ggml_hc_proj_sum_offset(int64_t M, int64_t T) {
     return GGML_PAD(M*T, 16); // the sum starts on a cache line of its own
 }
@@ -11646,6 +11662,16 @@ struct ggml_tensor * ggml_hc_proj(
     return result;
 }
 
+// GGML_HC_JOIN=0 in the environment: the streams of a batch are all written before they are read, to compare
+static bool ggml_hc_join_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_HC_JOIN");
+        enabled = !(env && strcmp(env, "0") == 0);
+    }
+    return enabled;
+}
+
 bool ggml_hc_proj_tokens_fits(const struct ggml_tensor * fn, const struct ggml_tensor * x) {
     return fn->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && fn->nb[0] == sizeof(float) && ggml_is_contiguous(x) &&
         fn->ne[0] == x->ne[0]*x->ne[1] && iqk_hc_proj_tokens_fits(x->ne[0], x->ne[1], fn->ne[1]);
@@ -11660,12 +11686,31 @@ struct ggml_tensor * ggml_hc_proj_tokens(
     GGML_ASSERT(ggml_hc_proj_tokens_fits(fn, x));
     struct ggml_tensor * result = ggml_hc_proj(ctx, fn, x, pre, eps);
     result->op_params[1] = 1;
+    if (x->op == GGML_OP_HC_POST && ggml_hc_join_enabled()) {
+        // what x is made from has to be in memory until this node is computed: see ggml_hc_joined_proj()
+        for (int i = 0; i < 4; ++i) result->src[3 + i] = x->src[i];
+    }
     return result;
 }
 
 // true for the node of ggml_hc_proj_tokens(), whose threads leave nothing to add up
 static inline bool ggml_hc_proj_by_tokens(const struct ggml_tensor * node) {
     return node->op_params[1] != 0;
+}
+
+// The hc_proj by tokens that is the next node computed after node i, an hc_post, and reads its result: i if there is none.
+// It has the inputs of the hc_post among its own, so nothing was put in their place.
+static int ggml_hc_joined_proj(const struct ggml_cgraph * cgraph, int i) {
+    const struct ggml_tensor * node = cgraph->nodes[i];
+    int j = i + 1;
+    while (j < cgraph->n_nodes && ggml_is_noop(cgraph->nodes[j])) ++j;
+    if (node->op != GGML_OP_HC_POST || j >= cgraph->n_nodes) return i;
+    const struct ggml_tensor * proj = cgraph->nodes[j];
+    if (proj->op != GGML_OP_HC_PROJ || !ggml_hc_proj_by_tokens(proj) || proj->src[1] != node) return i;
+    for (int k = 0; k < 4; ++k) {
+        if (!proj->src[3 + k] || proj->src[3 + k] != node->src[k]) return i;
+    }
+    return j;
 }
 
 struct ggml_tensor * ggml_mask_to_index(
@@ -20252,8 +20297,15 @@ struct ggml_expert_runs {
     int16_t used[GGML_RUNS_MAX_EXPERTS];   // in rising order
 };
 
-// Every thread finds the same, from the ids alone, and opens its own stretch: before the barrier.
-static void ggml_expert_runs_init(struct ggml_expert_runs * runs, const struct ggml_compute_params * params, const struct ggml_tensor * ids,
+// The units of thread ith of nth: [first, last) of those of all the experts one after the other
+static inline void ggml_expert_runs_stretch(const struct ggml_expert_runs * runs, int ith, int nth, int64_t * first, int64_t * last) {
+    const int64_t total = (int64_t)runs->n*runs->units;
+    *first = total*ith/nth;
+    *last  = total*(ith + 1)/nth;
+}
+
+// Every thread finds the same, from the ids alone.
+static void ggml_expert_runs_plan(struct ggml_expert_runs * runs, int nth, const struct ggml_tensor * ids,
         int n_as, int64_t n_rows, size_t row_bytes, int64_t ne00, enum ggml_type type, enum ggml_type vec_dot_type) {
     static int enabled = -1;
     if (enabled < 0) {
@@ -20262,9 +20314,8 @@ static void ggml_expert_runs_init(struct ggml_expert_runs * runs, const struct g
     }
     runs->n = 0;
     const int64_t n_tokens = ids->ne[1];
-    const int nth = params->nth;
     const int forced = iqk_expert_runs_forced();   // a test compares both ways
-    if (!(forced >= 0 ? forced : enabled) || !params->shared->share || nth < 2 || n_tokens > GGML_RUNS_MAX_TOKENS || n_as > INT16_MAX ||
+    if (!(forced >= 0 ? forced : enabled) || nth < 2 || n_tokens > GGML_RUNS_MAX_TOKENS || n_as > INT16_MAX ||
         ids->ne[0]*n_tokens > GGML_RUNS_MAX_EXPERTS || n_rows % GGML_SHARE_UNIT_ROWS != 0) {
         return;
     }
@@ -20291,8 +20342,17 @@ static void ggml_expert_runs_init(struct ggml_expert_runs * runs, const struct g
         return;
     }
     runs->n = n;
-    const int64_t total = (int64_t)n*runs->units;
-    iqk_share_open(params->shared->share, params->ith, 0, 0, (uint32_t)(total*(params->ith + 1)/nth - total*params->ith/nth));
+}
+
+// The plan, and the stretch of this thread opened: before the barrier.
+static void ggml_expert_runs_init(struct ggml_expert_runs * runs, const struct ggml_compute_params * params, const struct ggml_tensor * ids,
+        int n_as, int64_t n_rows, size_t row_bytes, int64_t ne00, enum ggml_type type, enum ggml_type vec_dot_type) {
+    if (!params->shared->share) return;
+    ggml_expert_runs_plan(runs, params->nth, ids, n_as, n_rows, row_bytes, ne00, type, vec_dot_type);
+    if (runs->n < 1) return;
+    int64_t first, last;
+    ggml_expert_runs_stretch(runs, params->ith, params->nth, &first, &last);
+    iqk_share_open(params->shared->share, params->ith, 0, 0, (uint32_t)(last - first));
 }
 
 // The next rows of this thread, from its own stretch or from that of another one: rows [first, first + n) of expert `a`, in a run
@@ -27434,9 +27494,11 @@ static inline size_t ggml_hc_proj_part_size(int64_t M, int64_t T) {
 // mixes = fn * rms_norm(x) is computed as (fn * x) * scale, so that the normalized streams are never written.
 // A thread takes its elements of every stream (ggml_hc_slice): the columns of fn that go with them, and the part
 // of x it wrote itself if hc_post made x. ggml_compute_forward_hc_proj_tail() adds up what the threads found.
+// post: NULL, or the hc_post that makes x, computed here too
 static void ggml_compute_forward_hc_proj_f32(
         const struct ggml_compute_params * params,
-        struct ggml_tensor * dst) {
+        struct ggml_tensor * dst,
+        const struct ggml_tensor * post) {
     const struct ggml_tensor * fn  = dst->src[0];
     const struct ggml_tensor * x   = dst->src[1];
     const struct ggml_tensor * pre = dst->src[2];
@@ -27454,12 +27516,24 @@ static void ggml_compute_forward_hc_proj_f32(
         GGML_ASSERT(params->wsize >= nth*size + 64);
         float eps;
         memcpy(&eps, dst->op_params, sizeof(float));
-        iqk_hc_proj_tokens(ne0, S, T, (const char *)ggml_numa_local(fn->data, ith), fn->nb[1], (const float *)x->data,
+        struct iqk_hc_streams make;
+        if (post) {
+            const struct ggml_tensor * in = post->src[0], * p = post->src[1], * res = post->src[2], * comb = post->src[3];
+            GGML_ASSERT(in->type == GGML_TYPE_F32 && p->type == GGML_TYPE_F32 && res->type == GGML_TYPE_F32 && comb->type == GGML_TYPE_F32);
+            GGML_ASSERT(in->nb[0] == sizeof(float) && p->nb[0] == sizeof(float) && res->nb[0] == sizeof(float));
+            GGML_ASSERT(comb->nb[0] == sizeof(float) && comb->nb[1] == S*sizeof(float));
+            make.in   = (const char *)in->data;   make.in_nb1   = in->nb[1];
+            make.post = (const char *)p->data;    make.post_nb1 = p->nb[1];
+            make.comb = (const char *)comb->data; make.comb_nb2 = comb->nb[2];
+            make.res  = (const char *)res->data;  make.res_nb1  = res->nb[1]; make.res_nb2 = res->nb[2];
+        }
+        iqk_hc_proj_tokens(ne0, S, T, (const char *)ggml_numa_local(fn->data, ith), fn->nb[1], (float *)x->data,
                 pre ? (const char *)pre->data : NULL, pre ? pre->nb[1] : 0, eps, (float *)dst->data,
                 pre ? (float *)dst->data + ggml_hc_proj_sum_offset(M, T) : NULL,
-                (char *)GGML_PAD((uintptr_t)params->wdata, 64) + ith*size, ith, nth);
+                (char *)GGML_PAD((uintptr_t)params->wdata, 64) + ith*size, ith, nth, post ? &make : NULL);
         return;
     }
+    GGML_ASSERT(!post);
 
     const size_t part_size = ggml_hc_proj_part_size(M, T);
     GGML_ASSERT(params->wsize >= nth*part_size*sizeof(double));
@@ -27578,10 +27652,11 @@ static void ggml_compute_forward_hc_proj_tail(
 
 static void ggml_compute_forward_hc_proj(
         const struct ggml_compute_params * params,
-        struct ggml_tensor * dst) {
+        struct ggml_tensor * dst,
+        const struct ggml_tensor * post) {
     switch (dst->src[0]->type) {
         case GGML_TYPE_F32:
-            ggml_compute_forward_hc_proj_f32(params, dst);
+            ggml_compute_forward_hc_proj_f32(params, dst, post);
             break;
         default:
             GGML_ABORT("fatal error");
@@ -29970,11 +30045,17 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_HC_POST:
             {
+                // not where thread 0 computes this node alone: it goes on with the next node whatever is returned here
+                const int j = params->nth == params->shared->n_threads ? ggml_hc_joined_proj(cgraph, i) : i;
+                if (j > i) {
+                    ggml_compute_forward_hc_proj(params, cgraph->nodes[j], tensor);
+                    return j;
+                }
                 ggml_compute_forward_hc_post(params, tensor);
             } break;
         case GGML_OP_HC_PROJ:
             {
-                ggml_compute_forward_hc_proj(params, tensor);
+                ggml_compute_forward_hc_proj(params, tensor, NULL);
             } break;
         case GGML_OP_MASK_TO_IDX:
             {
@@ -32385,10 +32466,11 @@ static int64_t ggml_prof_weight_bytes(const struct ggml_tensor * node) {
 
 // The name and type of the weights, or else the name of the node, with a # for every number so that the
 // layers add up: "blk.12.attn_q.weight" of type q8_0 -> "blk.#.attn_q.weight q8_0", "ffn_out-12" -> "ffn_out-#"
-static int ggml_prof_label(const struct ggml_tensor * node) {
+// before: what comes first in the label
+static int ggml_prof_label(const struct ggml_tensor * node, const char * before) {
     const struct ggml_tensor * w = ggml_prof_weights(node);
     char label[GGML_PROF_LABEL_SIZE];
-    int n = 0;
+    int n = snprintf(label, sizeof(label), "%.20s", before);
     for (const char * c = w ? w->name : node->name; *c && n < GGML_PROF_LABEL_SIZE - 24; ++c) {
         if (*c < '0' || *c > '9') {
             label[n++] = *c;
@@ -32466,7 +32548,8 @@ static struct ggml_prof_group * ggml_prof_begin(const struct ggml_cgraph * cgrap
         if (g->op && g->label && g->n_run && g->bytes && g->start_ns && g->time) {
             for (int i = 0; i < n_nodes; ++i) {
                 g->op[i]    = (uint16_t)cgraph->nodes[i]->op;
-                g->label[i] = (uint16_t)ggml_prof_label(cgraph->nodes[i]);
+                const int j = ggml_hc_joined_proj(cgraph, i);
+                g->label[i] = (uint16_t)ggml_prof_label(cgraph->nodes[j], j > i ? "+ HC_PROJ " : "");
             }
             if (g_prof_n_groups++ == 0) {
                 atexit(ggml_prof_report);
@@ -32755,8 +32838,15 @@ static size_t ggml_ahead_budget(void) {
     return (size_t)kb*1024;
 }
 
-static void ggml_ahead_begin(const struct ggml_cgraph * cgraph, int ith, int nth) {
+// share: whether the threads of the graph can take rows from each other, as ggml_expert_runs needs
+static void ggml_ahead_begin(const struct ggml_cgraph * cgraph, int ith, int nth, bool share) {
+    static int experts = -1;
+    if (experts < 0) {
+        const char * env = getenv("GGML_AHEAD_EXPERTS");
+        experts = !(env && env[0] == '0');
+    }
     struct ggml_ahead * a = &g_ahead;
+    a->experts = share && experts;
     a->budget = ggml_ahead_budget();
     a->cgraph = nth > 1 && a->budget > 0 ? cgraph : NULL;
     a->ith = ith;
@@ -32838,6 +32928,35 @@ static bool ggml_ahead_part(struct ggml_ahead * a, const struct ggml_tensor * t)
                         len, len, (r1 - r0)*w->nb[1]);
                 return true;
             }
+        case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MOE_FUSED_UP_GATE:
+            {
+                // the stretch of the thread, one expert after the other; the ids have to be there
+                const bool up_gate = t->op == GGML_OP_MOE_FUSED_UP_GATE;
+                const struct ggml_tensor * gate = up_gate ? t->src[1] : NULL, * ids = t->src[up_gate ? 3 : 2];
+                if (!ggml_ahead_is_weight(w) || (gate && !ggml_ahead_is_weight(gate)) || ids->ne[1] > GGML_AHEAD_MAX_TOKENS ||
+                    t->type != GGML_TYPE_F32) return false;
+                const bool merged = up_gate && !gate;     // the gate rows of an expert, then its up rows
+                struct ggml_expert_runs runs = { 0 };
+                ggml_expert_runs_plan(&runs, nth, ids, (int)w->ne[2], merged ? w->ne[1]/2 : w->ne[1], up_gate ? 2*w->nb[1] : w->nb[1], w->ne[0],
+                        w->type, ggml_mul_mat_vec_dot_type(w, t->src[up_gate ? 2 : 1]->ne[2], t->op));
+                if (runs.n < 1) return false;
+                int64_t first, last;
+                ggml_expert_runs_stretch(&runs, ith, nth, &first, &last);
+                const int64_t e = first/runs.units + a->part;
+                first = MAX(first, e*runs.units);
+                last  = MIN(last, (e + 1)*runs.units);
+                if (first >= last) return false;
+                const size_t len  = GGML_SHARE_UNIT_ROWS*w->nb[1];
+                const size_t offs = runs.used[e]*w->nb[2] + (first - e*runs.units)*len, size = (last - first)*len;
+                const char * p = (const char *)ggml_numa_local(w->data, ith) + offs;
+                if (!up_gate) {
+                    ggml_ahead_runs(a, p, NULL, size, 0, size);
+                } else {
+                    ggml_ahead_runs(a, gate ? (const char *)ggml_numa_local(gate->data, ith) + offs : p, merged ? p + w->nb[2]/2 : p, len, len, size);
+                }
+                return true;
+            }
         case GGML_OP_HC_PROJ:
             {
                 // as ggml_compute_forward_hc_proj_f32: for each stream, the columns of the thread in every row
@@ -32915,7 +33034,13 @@ static void ggml_ahead_step(struct ggml_ahead * a) {
         for (int look = 0; look < 16; ++look) {
             if (a->node >= a->cgraph->n_nodes) { a->idle = true; return; }
             const struct ggml_tensor * t = a->cgraph->nodes[a->node];
-            if (t->op == GGML_OP_MUL_MAT_ID || t->op == GGML_OP_MOE_FUSED_UP_GATE || t->op == GGML_OP_INDEXER_TOPK) { a->idle = true; return; }
+            if (t->op == GGML_OP_MUL_MAT_ID || t->op == GGML_OP_MOE_FUSED_UP_GATE) {
+                // the picks of the tokens, once they are computed, and nothing after them
+                a->open = a->experts && ggml_ahead_ready(a, t->src[t->op == GGML_OP_MUL_MAT_ID ? 2 : 3]) && ggml_ahead_part(a, t);
+                a->idle = !a->open;
+                return;
+            }
+            if (t->op == GGML_OP_INDEXER_TOPK) { a->idle = true; return; }
             if (t->op == GGML_OP_FLASH_ATTN_EXT && !(ggml_ahead_ready(a, t->src[3]) && ggml_ahead_ready(a, t->src[5]))) { a->idle = true; return; }
             if (ggml_ahead_part(a, t)) {
                 a->open = true;
@@ -32948,7 +33073,7 @@ static void ggml_ahead_step(struct ggml_ahead * a) {
     if (a->asked >= a->budget) a->idle = true;
 }
 #else
-static inline void ggml_ahead_begin(const struct ggml_cgraph * cgraph, int ith, int nth) { UNUSED(cgraph); UNUSED(ith); UNUSED(nth); }
+static inline void ggml_ahead_begin(const struct ggml_cgraph * cgraph, int ith, int nth, bool share) { UNUSED(cgraph); UNUSED(ith); UNUSED(nth); UNUSED(share); }
 static inline void ggml_ahead_move(int from, int done) { UNUSED(from); UNUSED(done); }
 void ggml_read_ahead_of(const struct ggml_cgraph * cgraph, int node, int ith, int nth,
         void (*run)(void * data, const char * p, size_t size), void * data) {
@@ -32998,7 +33123,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     // serial nodes were passed since the last barrier
     bool serial_pending = false;
     int  done = 0; // the nodes before this one are computed, as far as this thread knows
-    ggml_ahead_begin(cgraph, state->ith, params.nth);
+    ggml_ahead_begin(cgraph, state->ith, params.nth, state->shared->share != NULL);
 
     for (int node_n = 0; node_n < cgraph->n_nodes; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
@@ -33070,7 +33195,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             prof_t = prof_t2;
             if (state->ith == 0) {
                 prof->n_run[prof_node]++;
-                prof->bytes[prof_node] += ggml_prof_weight_bytes(node);
+                prof->bytes[prof_node] += ggml_prof_weight_bytes(node->op == GGML_OP_HC_POST ? cgraph->nodes[node_n] : node);
             }
         }
 
@@ -33098,7 +33223,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             break;
         }
     }
-    ggml_ahead_begin(NULL, 0, 0);
+    ggml_ahead_begin(NULL, 0, 0, false);
 #if IK_PRINT_TIMING
     int64_t t_end = ggml_time_us();
     if (state->ith == 0) printf("ggml_barrier(...): %d us\n", (int)(t_end - t_start - t_eval));

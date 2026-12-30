@@ -20,7 +20,7 @@
 static std::mt19937 rng(5);
 static int rnd(int a, int b) { return std::uniform_int_distribution<int>(a, b)(rng); }
 
-static int n_cases = 0, n_fail = 0;
+static int n_cases = 0, n_fail = 0, n_experts_asked = 0;
 static void check(bool ok, const char * what, int a, int b, int c) {
     ++n_cases;
     if (!ok && n_fail++ < 20) printf("FAIL %s (%d, %d, %d)\n", what, a, b, c);
@@ -81,6 +81,68 @@ static void test_matrices() {
         for (auto & n : nodes) ggml_build_forward_expand(gf, n.first);
         for (int nth : { 2, 3, 8, 32, 64 }) {
             for (auto & n : nodes) check_matrices(gf, n.first, n.second, nth, ggml_op_name(n.first->op));
+        }
+        ggml_free(ctx);
+    }
+}
+
+// The experts that the tokens picked: the threads together ask for these, all of each and none of the others
+static void test_experts() {
+    for (int kind = 0; kind < 3; ++kind) for (int n_tok : { 1, 2, 3, 5, 8, 16, 17 }) for (int round = 0; round < 3; ++round) {
+        const int n = 256, n_rows = kind == 1 ? 640 : 288, n_experts = round == 2 ? 7 : 40, n_used = 6;
+        ggml_init_params ip = { (size_t) 128 << 20, nullptr, false };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4_R8, n, kind == 2 ? 2*n_rows : n_rows, n_experts), * gate = nullptr;
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+        std::set<int> picked;
+        for (int t = 0; t < n_tok; ++t) {
+            std::set<int> s;
+            while ((int) s.size() < n_used) s.insert(rnd(0, n_experts - 1));
+            int k = 0;
+            for (int a : s) ((int32_t *) ids->data)[t*n_used + k++] = a;
+            if (round == 1 && t == 0) { s.erase(((int32_t *) ids->data)[2]); ((int32_t *) ids->data)[2] = -1; }   // one that is left out
+            picked.insert(s.begin(), s.end());
+        }
+        ggml_tensor * node;
+        if (kind == 1) {
+            node = ggml_mul_mat_id(ctx, w, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, n_used, n_tok), ids);
+        } else {
+            // two matrices, or one with the gate and then the up rows of each expert
+            if (kind == 0) gate = ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4_R8, n, n_rows, n_experts);
+            node = ggml_moe_up_gate(ctx, w, gate, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, 1, n_tok), ids, GGML_UNARY_OP_SILU);
+        }
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, node);
+        for (int nth : { 2, 3, 8, 32 }) {
+            std::map<const char *, size_t> all;
+            size_t bytes = 0, least = SIZE_MAX, most = 0;
+            for (int ith = 0; ith < nth; ++ith) {
+                size_t mine = 0;
+                for (auto [p, size] : asked(gf, node, ith, nth)) { all[p] = size; mine += size; }
+                bytes += mine;
+                least = std::min(least, mine);
+                most  = std::max(most, mine);
+            }
+            const size_t each = w->nb[2], unit = 16*w->nb[1]*(kind == 1 ? 1 : 2);
+            const size_t want = picked.size()*each*(gate ? 2 : 1);
+            // these are computed in another way, and nothing is asked for: many tokens, little to do for each thread
+            if (n_tok > 16 || want < (size_t) nth*64*1024) {
+                check(bytes == 0, "experts that are not known in advance", kind, n_tok, nth);
+                continue;
+            }
+            bool ok = bytes == want && most - least <= unit;
+            const char * end = nullptr;
+            for (auto [p, size] : all) {
+                ok = ok && (!end || p >= end);
+                end = p + size;
+                const ggml_tensor * m = p >= (const char *) w->data && p < (const char *) w->data + ggml_nbytes(w) ? w : gate;
+                ok = ok && m && p >= (const char *) m->data && p + size <= (const char *) m->data + ggml_nbytes(m);
+                if (!ok) break;
+                const size_t off = p - (const char *) m->data;
+                ok = picked.count(off/each) && off/each == (off + size - 1)/each;
+            }
+            check(ok, "experts", kind, n_tok, nth);
+            n_experts_asked += ok;
         }
         ggml_free(ctx);
     }
@@ -188,9 +250,11 @@ int main() {
     ggml_init_params ip = { 1024, nullptr, true };
     ggml_free(ggml_init(ip));   // the tables of ggml
     test_matrices();
+    test_experts();
+    check(n_experts_asked > 0, "experts asked for", 0, 0, 0);
     test_attention();
     test_argmax();
     test_prob();
-    printf("%d cases, %d failed\n", n_cases, n_fail);
+    printf("%d cases, %d of them with experts asked for, %d failed\n", n_cases, n_experts_asked, n_fail);
     return n_fail > 0;
 }

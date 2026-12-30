@@ -2891,6 +2891,14 @@ extern "C" {
             struct ggml_tensor  * res,
             struct ggml_tensor  * comb);
 
+    // The same, written over res: for a contiguous res that no later node reads
+    GGML_API struct ggml_tensor * ggml_hc_post_inplace(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * post,
+            struct ggml_tensor  * res,
+            struct ggml_tensor  * comb);
+
     // What ggml_hc_pre() takes, without a normalized copy of the streams:
     //   mixes[:, t] = fn * rms_norm(x[:, :, t] taken as one vector of n_embd*S values, eps)
     // and, when pre is given, the streams collapsed with it:
@@ -2909,7 +2917,9 @@ extern "C" {
 
     // The same node for a batch of tokens: every thread computes whole tokens. The results are bit for bit those of
     // ggml_rms_norm() of the streams, ggml_mul_mat() with fn and ggml_mul_multi_add() with pre. Only where
-    // ggml_hc_proj_tokens_fits(); worth it with several tokens per thread.
+    // ggml_hc_proj_tokens_fits(); worth it with several tokens per thread. When x is a ggml_hc_post() and its node comes right
+    // before this one, the threads compute the two together, a few tokens at a time (GGML_HC_JOIN=0 in the environment: one
+    // node after the other).
     GGML_API bool ggml_hc_proj_tokens_fits(const struct ggml_tensor * fn, const struct ggml_tensor * x);
     GGML_API struct ggml_tensor * ggml_hc_proj_tokens(
             struct ggml_context * ctx,

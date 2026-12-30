@@ -9,6 +9,7 @@
 
 #include "ggml.h"
 #include "../../ggml/src/iqk/iqk_amx.h"
+#include "../../ggml/src/iqk/iqk_hc_proj.h"
 
 #include <algorithm>
 #include <chrono>
@@ -112,18 +113,20 @@ struct way {
     std::string name;
     std::function<void()> choose;
     bool same = true;    // the results are those of the first way, bit for bit
+    std::vector<ggml_cgraph *> graphs = {};   // its own graphs, where it computes other nodes than the first way
 };
 
 // The graphs differ in their weights only, taken in turn so that these come from the memory and not from the caches. result:
 // where they all write.
 static void compare(const std::string & what, const std::vector<ggml_cgraph *> & graphs, const std::vector<way> & ways, const ggml_tensor * result) {
     std::vector<uint8_t> work;
-    const auto run = [&] (size_t g) {
-        ggml_cplan plan = ggml_graph_plan(graphs[g], n_threads);
+    const auto run = [&] (const way & w, size_t g) {
+        ggml_cgraph * graph = (w.graphs.empty() ? graphs : w.graphs)[g];
+        ggml_cplan plan = ggml_graph_plan(graph, n_threads);
         if (work.size() < plan.work_size + 64) work.resize(plan.work_size + 64);
         plan.work_data = (uint8_t *) (((uintptr_t) work.data() + 63) & ~(uintptr_t) 63);
         const auto t0 = std::chrono::steady_clock::now();
-        ggml_graph_compute(graphs[g], &plan);
+        ggml_graph_compute(graph, &plan);
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     };
     printf("%s\n", what.c_str());
@@ -133,7 +136,7 @@ static void compare(const std::string & what, const std::vector<ggml_cgraph *> &
             if (!w.same) continue;
             w.choose();
             memset(result->data, 0x55, ggml_nbytes(result));
-            run(0);
+            run(w, 0);
             const char * p = (const char *) result->data;
             if (ref.empty()) { ref.assign(p, p + ggml_nbytes(result)); continue; }
             const bool ok = memcmp(ref.data(), p, ref.size()) == 0;
@@ -148,7 +151,7 @@ static void compare(const std::string & what, const std::vector<ggml_cgraph *> &
     for (int r = -1; r < n_rounds; ++r) {
         for (size_t i = 0; i < ways.size(); ++i) {
             ways[i].choose();
-            const double t = run(g++%graphs.size());
+            const double t = run(ways[i], g++%graphs.size());
             if (r >= 0) ms[i].push_back(t);
         }
     }
@@ -275,6 +278,59 @@ static void matrix(const char * name, int n, int n_rows, int n_groups) {
     ggml_free(ctx);
 }
 
+// The streams of the hyper-connections written after a sublayer and read for the next one, as DeepSeek-V4.1 does twice in a layer
+static void streams() {
+    const int n = check ? 320 : 5120, S = 4, M = 24, n_tok = check ? 70 : 2048, n_copies = check ? 1 : 8;
+    arena mem;
+    ggml_context * ctx = new_context();
+    ggml_tensor * in = tensor(ctx, mem, GGML_TYPE_F32, n, n_tok), * res = tensor(ctx, mem, GGML_TYPE_F32, n, S, n_tok);
+    ggml_tensor * post = tensor(ctx, mem, GGML_TYPE_F32, S, n_tok), * pre = tensor(ctx, mem, GGML_TYPE_F32, S, n_tok);
+    ggml_tensor * comb = tensor(ctx, mem, GGML_TYPE_F32, S, S, n_tok), * node = nullptr;
+    fill(in, 1);
+    fill(res, 2);
+    fill(post, 3);
+    fill(pre, 4);
+    // streams that are written over themselves again and again have to stay as large as they are
+    for (int64_t i = 0; i < ggml_nelements(comb); ++i) ((float *) comb->data)[i] = i%16%5 == 0 ? 0.5f : 0.05f;
+    void * other = mem.take(ggml_nbytes(res)), * result = mem.take((size_t) (n + M + 16)*n_tok*sizeof(float));
+    std::vector<ggml_cgraph *> together, apart;
+    for (int c = 0; c < n_copies; ++c) {
+        ggml_tensor * fn = tensor(ctx, mem, GGML_TYPE_F32, n*S, M);
+        fill(fn, 5 + c);
+        if (!ggml_hc_proj_tokens_fits(fn, res)) {
+            ggml_free(ctx);
+            return;
+        }
+        node = ggml_hc_proj_tokens(ctx, fn, ggml_hc_post_inplace(ctx, in, post, res, comb), pre, 1e-6f);
+        together.push_back(graph_of(ctx, node, result));
+        ggml_tensor * x = ggml_hc_post(ctx, in, post, res, comb);
+        x->data = other;
+        ggml_tensor * y = ggml_hc_proj_tokens(ctx, fn, x, pre, 1e-6f);
+        for (int i = 3; i < GGML_MAX_SRC; ++i) y->src[i] = nullptr;   // not known to follow the other node
+        apart.push_back(graph_of(ctx, y, result));
+    }
+    // each way starts from the same streams, where the results are compared
+    std::vector<char> start(check ? ggml_nbytes(res) : 0);
+    if (check) memcpy(start.data(), res->data, start.size());
+    const auto with = [&] (int tokens) {
+        return [&start, res, tokens] {
+            iqk_hc_batch(tokens);
+            if (!start.empty()) memcpy(res->data, start.data(), start.size());
+        };
+    };
+    compare("hyper-connections, the streams written and read", together, {
+        { "together, 32 tokens at a time (in use)",           with(0) },
+        { "together, 8 tokens",                               with(8) },
+        { "together, 16 tokens",                              with(16) },
+        { "together, 22 tokens",                              with(22) },
+        { "together, 64 tokens",                              with(64) },
+        { "one after the other, 16 tokens (b5491)",           with(0), true, apart },
+        { "one after the other, 64 tokens",                   with(64), true, apart },
+    }, node);
+    iqk_hc_batch(0);
+    ggml_free(ctx);
+}
+
 static void indexer() {
     const int d = 128, n_head = 32, n_kv = check ? 2048 : 79744, n_tok = check ? 70 : 2048, n_top = check ? 100 : 512;
     arena mem;
@@ -343,6 +399,7 @@ int main(int argc, char ** argv) {
     matrix("attn_output_a, 8 times 1024 of 4096",  4096,  1024, 8);
     matrix("attn_output_b, 5120 rows of 8192",     8192,  5120, 1);
     matrix("ffn_down_shexp, 5120 rows of 2304",    2304,  5120, 1);
+    streams();
     indexer();
     if (check) printf(n_other_results ? "%d way(s) give other results\n" : "all the ways give the same results\n", n_other_results);
     return n_other_results ? 1 : 0;
