@@ -1,8 +1,7 @@
-since: rhel8-b5486
+since: rhel8-b5487
 
-The same tokens: the results are the same bit for bit. Nothing here is measured yet.
+The same tokens: the results are the same bit for bit. All three are for the tokens being written, and none is measured yet.
 
-- **`llama-amx-bench`**: compares on the server, without a model, the ways to compute the products of a batch with AMX. Stop the server, then `numactl --interleave=all ./llama-amx-bench`, about half a minute. The fastest ones will be the defaults of a later release.
-- **Reading: a group of threads that shares tokens is on one processor.** In `rhel8-b5486` each group was on both, because the threads are placed on the two processors in turn, and half of its tokens came from the other one.
-- **Reading: the rows of the cache and the weights of the experts are written and read by all the threads**, no longer by one: about 19 ms of a batch of 3,396 (`rhel8-b5482`).
-- **Generation: the matrix that picks the experts is read in 16 bits**, which hold its values exactly; each value is checked when the model is loaded. It takes about 1.2 ms of a step of the draft in 32 bits. `LLAMA_GATE_BF16=0` goes back.
+- **The experts in long runs of rows**: each thread reads one stretch of the experts that the tokens picked, instead of a small piece of every one of them. `GGML_EXPERT_RUNS=0` goes back.
+- **The input of a matrix is prepared by all the threads**, no longer by one thread per token.
+- **At temperature 0 the most likely token is read from the logits**, without a table of the whole vocabulary, when no grammar, bias, ban or penalty changes them.

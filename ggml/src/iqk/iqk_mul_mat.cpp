@@ -1556,6 +1556,16 @@ extern "C" IQK_API int iqk_share_forced(void) {
     return g_share_forced.load(std::memory_order_relaxed);
 }
 
+static std::atomic<int> g_runs_forced{-1};
+
+extern "C" IQK_API void iqk_expert_runs_enable(int on) {
+    g_runs_forced.store(on < 0 ? -1 : on ? 1 : 0, std::memory_order_relaxed);
+}
+
+extern "C" IQK_API int iqk_expert_runs_forced(void) {
+    return g_runs_forced.load(std::memory_order_relaxed);
+}
+
 extern "C" IQK_API int iqk_share_unit_rows(long Nx, long Ny, long ne00, int typeA, int typeB) {
     const auto etypeA = ggml_type(typeA);
     if (Ny < 1 || etypeA == GGML_TYPE_F8_E4M3_KS || is_f8_q80(typeA, typeB)) return 0;
@@ -1601,6 +1611,21 @@ extern "C" IQK_API int iqk_share_steal(void * vslots, int from, int want, uint32
             return (int)n;
         }
     }
+}
+
+extern "C" IQK_API bool iqk_mul_mat_moe_rows(long first_row, long n_rows, long run_end_row, int goes_on,
+        long Ny, long ne00, int ne11, int typeA, const void * A, long strideA, int typeB, const void * B, long strideB,
+        float * C, long nb1, long nb2, const void * vrow_mapping) {
+    MulMat mm;
+    if (!MulMat::prepare(typeA, typeB, ne00, mm, Ny)) {
+        return false;
+    }
+    mm.run_end     = (const char *)A + strideA*run_end_row;
+    mm.run_goes_on = goes_on != 0;
+    DataInfo info{C + first_row, (const char *)B, nb1/sizeof(float),
+        (size_t)strideB, 0, ne11, (const mmid_row_mapping *)vrow_mapping, nb2/sizeof(float)};
+    mm.mul_mat_NxM(ne00, (const char *)A + strideA*first_row, strideA, info, n_rows, Ny);
+    return true;
 }
 
 extern "C" IQK_API bool iqk_moe_fused_up_gate_rows(long first_row, long n_rows, long run_end_row, int goes_on,
@@ -3360,6 +3385,10 @@ extern "C" IQK_API bool iqk_mul_mat_moe(long, long, long, int, int, const void *
 
 extern "C" IQK_API void iqk_share_enable(int) {}
 
+extern "C" IQK_API void iqk_expert_runs_enable(int) {}
+
+extern "C" IQK_API int iqk_expert_runs_forced(void) { return -1; }
+
 extern "C" IQK_API int iqk_share_forced(void) {
     return -1;
 }
@@ -3383,6 +3412,9 @@ extern "C" IQK_API int iqk_share_steal(void *, int, int, uint32_t *, uint32_t *)
 }
 
 extern "C" IQK_API bool iqk_moe_through_amx(long, long, long, int, int) { return false; }
+
+extern "C" IQK_API bool iqk_mul_mat_moe_rows(long, long, long, int, long, long, int, int, const void *, long, int, const void *, long,
+        float *, long, long, const void *) { return false; }
 
 extern "C" IQK_API bool iqk_moe_fused_up_gate_rows(long, long, long, int, long, long, int, int, int, const void *, const void *, long,
         int, const void *, long, const char *, const char *, float *, long, long, const void *, float, float, float) {

@@ -7,7 +7,7 @@
 // iqk_share_steal): second part. There the values are compared, bit for bit and for any number of tokens, with
 // the ones the same number of threads gives when every thread keeps to its own rows: the activation does not
 // round alike for the last rows of a range, so one thread is not the reference. The experts of a few tokens
-// are in the same graphs: their rows are not shared, and the switch must change nothing for them.
+// are in the same graphs: their rows are shared in another way (test-expert-runs), and the switch must change nothing for them.
 
 #include "ggml.h"
 #include "../ggml/src/iqk/iqk_mul_mat.h"

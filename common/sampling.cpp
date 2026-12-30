@@ -513,6 +513,45 @@ static bool grammar_should_apply(struct common_sampler * gsmpl) {
     return true;
 }
 
+int common_argmax(const float * x, int n) {
+    int i = 0;
+#if defined(__AVX512F__)
+    // std::max_element keeps the first of equal values and passes over what is not a number, but for x[0]
+    if (n < 64 || x[0] != x[0]) {
+        return (int)(std::max_element(x, x + n) - x);
+    }
+    __m512 m[4];
+    for (auto & v : m) v = _mm512_set1_ps(x[0]);
+    for (; i + 64 <= n; i += 64) {
+        for (int j = 0; j < 4; ++j) m[j] = _mm512_max_ps(_mm512_loadu_ps(x + i + 16*j), m[j]); // the second one if the first is a NaN
+    }
+    float best = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_max_ps(m[0], m[1]), _mm512_max_ps(m[2], m[3])));
+    for (; i < n; ++i) {
+        if (best < x[i]) best = x[i];
+    }
+    const __m512 b = _mm512_set1_ps(best);
+    for (i = 0; i + 16 <= n; i += 16) {
+        const __mmask16 k = _mm512_cmp_ps_mask(_mm512_loadu_ps(x + i), b, _CMP_EQ_OQ);
+        if (k) return i + __builtin_ctz(k);
+    }
+    while (i < n - 1 && x[i] != best) ++i;
+    return i;
+#else
+    return (int)(std::max_element(x, x + n) - x);
+#endif
+}
+
+// The most likely token, when nothing changes the logits before the choice: the same one as from the table of all the
+// candidates, without filling 12 bytes for each token of the vocabulary. Whoever asks for the candidates afterwards finds
+// this one alone, so not when probabilities are wanted.
+static bool llama_sampling_is_plain_greedy(const struct common_sampler * s, const struct llama_context * ctx_cfg) {
+    const common_params_sampling & p = s->params;
+    return p.temp == 0.0f && p.n_probs <= 0 && s->grammar == nullptr && ctx_cfg == nullptr &&
+        p.logit_bias.empty() && s->server_biases == nullptr && s->elb_states.size() <= (size_t) s->elb_idx &&
+        p.penalty_repeat == 1.0f && p.penalty_freq == 0.0f && p.penalty_present == 0.0f &&
+        common_reasoning_budget_get_state(s->rbudget) != REASONING_BUDGET_FORCING;
+}
+
 static llama_token llama_sampling_sample_impl(
                   struct common_sampler * ctx_sampling,
                   struct llama_context * ctx_main,
@@ -526,6 +565,17 @@ static llama_token llama_sampling_sample_impl(
     const float   mirostat_tau    = params.mirostat_tau;
     const float   mirostat_eta    = params.mirostat_eta;
     const float   adaptive_target = params.adaptive_target;
+
+    if (llama_sampling_is_plain_greedy(ctx_sampling, ctx_cfg)) {
+        const float * logits = llama_get_logits_ith(ctx_main, idx);
+        const llama_token best = common_argmax(logits, llama_n_vocab(llama_get_model(ctx_main)));
+        auto & cur = ctx_sampling->cur;
+        if (cur.empty()) cur.resize(1);
+        cur[0] = llama_token_data{best, logits[best], 0.0f};
+        ctx_sampling->cur_p   = { cur.data(), 1, false };
+        ctx_sampling->n_valid = 0;
+        return llama_sample_token_greedy(ctx_main, &ctx_sampling->cur_p); // counts the token
+    }
 
     std::vector<float> original_logits;
     llama_sampling_prepare(ctx_sampling, ctx_main, ctx_cfg, idx, /* grammar_first= */ grammar_first, &original_logits);

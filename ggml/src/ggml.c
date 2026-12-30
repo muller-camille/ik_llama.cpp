@@ -19762,11 +19762,9 @@ static void ggml_mul_mat_share_run(const struct ggml_compute_params * params, co
 // are 16 rows from the first row of a range, and when the range is not a multiple of 16 rows, its last tile is
 // one unit, computed in a call of its own.
 //
-// The experts of a few tokens are not computed this way. Their chunks are handed out one by one, so the threads
-// only wait at the end of the node (busy 91 to 93% with 32 threads on two sockets); letting the others take the
-// end of the last chunks made them busy 96 to 97% and the nodes no shorter (rhel8-b5397: 9.03 ms instead of 9.26
-// for the up and gate matrices of a token, 4.80 instead of 4.69 for the down ones, 13.83 instead of 13.95 for
-// both, within what two runs differ by). The memory sets the speed there, not the number of threads that read.
+// The experts of a few tokens are shared in another way, see ggml_expert_runs. Letting the threads take the end of the
+// last chunks of an expert made them busy 96 to 97% instead of 91 to 93% and the nodes no shorter (rhel8-b5397: 13.83 ms
+// a token instead of 13.95, within what two runs differ by): it left the many short runs of rows as they were.
 #define GGML_SHARE_UNIT_ROWS 16
 #define GGML_SHARE_TILE_ROWS 64 // k_x_step of mul_mat_NxM and mul_mat_up_gate_NxM
 
@@ -19789,6 +19787,27 @@ static inline void ggml_share_unit_range(int64_t r0, int64_t r1, uint32_t u, int
     }
 }
 #endif
+
+// The values of a few tokens as the kernels take them, by all the threads. One thread per token had the others wait: with one
+// token a single thread turned 8192 values, which 32 threads had just computed, into the input of attn_output_b. The threads
+// share the values in runs of 512, 9 cache lines of blocks of 4 x 32 (Q8_2_X4), which do not depend on each other.
+#define GGML_PREPARE_VALUES 512
+
+static void ggml_prepare_rows(ggml_from_float_t from_float, enum ggml_type to, const struct ggml_tensor * x, char * y, size_t row_size, int ith, int nth) {
+    const int64_t n = x->ne[0], ne1 = x->ne[1], ne2 = x->ne[2], n_rows = ggml_nrows(x);
+    const bool parts = to == GGML_TYPE_Q8_2_X4 && n_rows < nth && n >= 2*GGML_PREPARE_VALUES;
+    const int64_t per_row = parts ? n/GGML_PREPARE_VALUES : 1;       // the last part of a row has what is over, too
+    const int64_t n_parts = n_rows*per_row;
+    // whole rows: as many for every thread as the threads that take them up expect, see iqk_amx_token_order
+    const int64_t dr = (n_rows + nth - 1)/nth;
+    const int64_t first = parts ? n_parts*ith/nth : dr*ith, last = parts ? n_parts*(ith + 1)/nth : MIN(first + dr, n_rows);
+    for (int64_t p = first; p < last; ++p) {
+        const int64_t r = p/per_row, i = p - r*per_row, c = i*GGML_PREPARE_VALUES;
+        const int64_t i3 = r/(ne1*ne2), i2 = (r - i3*ne1*ne2)/ne1, i1 = r - i3*ne1*ne2 - i2*ne1;
+        const float * from = (const float *)((const char *)x->data + i3*x->nb[3] + i2*x->nb[2] + i1*x->nb[1]) + c;
+        from_float(from, y + r*row_size + (c > 0 ? ggml_row_size(to, c) : 0), i + 1 < per_row ? GGML_PREPARE_VALUES : n - c);
+    }
+}
 
 static int ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
@@ -19871,7 +19890,10 @@ static int ggml_compute_forward_mul_mat(
         assert(params->wsize >= ne13*nbw3);
         bool done = false;
 #if GGML_USE_IQK_MULMAT
-        if (true) {
+        if (src1->type == GGML_TYPE_F32 && vec_dot_type == GGML_TYPE_Q8_2_X4) {
+            done = true;
+            ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth);
+        } else {
             done = true;
             char * work_buffer = wdata;// + ne13*nbw3 + ith*ne10*sizeof(float);
             if (src1->type != GGML_TYPE_F32) {
@@ -20060,6 +20082,109 @@ static int ggml_compute_forward_mul_mat(
 
 // ggml_compute_forward_mul_mat_id
 
+// The experts of a few tokens in long runs of rows. Their weights come from memory, and each run of them that a thread starts on
+// costs it time: with 32 threads a thread reads 14 GB/s from output.weight, 22 MB in one run, and 11 from the experts, 200 kB
+// of each matrix (rhel8-b5482); with two runs of half that size the experts took 7% longer. So the rows of all the experts that
+// the tokens picked are put one after the other, every thread has one stretch of them, some 860 rows for 12 experts of 2304
+// instead of 72 of each, and those that are done take units from the end of the stretches of the others.
+// GGML_EXPERT_RUNS=0: one piece of every expert per thread, as before.
+#if GGML_USE_IQK_MULMAT
+#define GGML_RUNS_MAX_EXPERTS 256     // picked by the tokens of a graph
+#define GGML_RUNS_MAX_TOKENS  16
+
+struct ggml_expert_runs {
+    int     n;                             // experts that were picked, 0: not computed this way
+    int     units;                         // units of GGML_SHARE_UNIT_ROWS rows of each
+    int16_t used[GGML_RUNS_MAX_EXPERTS];   // in rising order
+};
+
+// Every thread finds the same, from the ids alone, and opens its own stretch: before the barrier.
+static void ggml_expert_runs_init(struct ggml_expert_runs * runs, const struct ggml_compute_params * params, const struct ggml_tensor * ids,
+        int n_as, int64_t n_rows, size_t row_bytes, int64_t ne00, enum ggml_type type, enum ggml_type vec_dot_type) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_EXPERT_RUNS");
+        enabled = !(env && env[0] == '0');
+    }
+    runs->n = 0;
+    const int64_t n_tokens = ids->ne[1];
+    const int nth = params->nth;
+    const int forced = iqk_expert_runs_forced();   // a test compares both ways
+    if (!(forced >= 0 ? forced : enabled) || !params->shared->share || nth < 2 || n_tokens > GGML_RUNS_MAX_TOKENS || n_as > INT16_MAX ||
+        ids->ne[0]*n_tokens > GGML_RUNS_MAX_EXPERTS || n_rows % GGML_SHARE_UNIT_ROWS != 0) {
+        return;
+    }
+    const int kernel_rows = iqk_share_unit_rows(n_rows, 1, ne00, type, vec_dot_type), kernel_rows_n = iqk_share_unit_rows(n_rows, n_tokens, ne00, type, vec_dot_type);
+    if (kernel_rows <= 0 || kernel_rows_n <= 0 || GGML_SHARE_UNIT_ROWS % kernel_rows != 0 || GGML_SHARE_UNIT_ROWS % kernel_rows_n != 0) {
+        return;
+    }
+    int n = 0;
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        for (int64_t k = 0; k < ids->ne[0]; ++k) {
+            const int32_t a = *(const int32_t *)((const char *)ids->data + t*ids->nb[1] + k*ids->nb[0]);
+            if (a < 0 || a >= n_as) continue;
+            int i = n;
+            while (i > 0 && runs->used[i-1] > a) --i;
+            if (i > 0 && runs->used[i-1] == a) continue;
+            for (int j = n; j > i; --j) runs->used[j] = runs->used[j-1];
+            runs->used[i] = (int16_t)a;
+            ++n;
+        }
+    }
+    runs->units = (int)(n_rows/GGML_SHARE_UNIT_ROWS);
+    // enough weights per thread for the bookkeeping not to count
+    if (n < 1 || (size_t)n*n_rows*row_bytes < (size_t)nth*64*1024) {
+        return;
+    }
+    runs->n = n;
+    const int64_t total = (int64_t)n*runs->units;
+    iqk_share_open(params->shared->share, params->ith, 0, 0, (uint32_t)(total*(params->ith + 1)/nth - total*params->ith/nth));
+}
+
+// The next rows of this thread, from its own stretch or from that of another one: rows [first, first + n) of expert `a`, in a run
+// that ends at row run_end of it. False when nothing is left.
+struct ggml_expert_runs_state {
+    int     k;                  // whose stretch: thread (ith + k) % nth
+    int     goes_on;
+    int64_t unit, end;          // units taken and not computed yet
+};
+
+static bool ggml_expert_runs_next(const struct ggml_expert_runs * runs, struct ggml_expert_runs_state * s, const struct ggml_compute_params * params,
+        size_t unit_bytes, int * a, int64_t * first, int64_t * n, int64_t * run_end) {
+    const int nth = params->nth;
+    const int64_t total = (int64_t)runs->n*runs->units;
+    void * const slots = params->shared->share;
+    // a tile of the kernels at a time from its own rows, where that is not too much, one unit from the rows of another thread
+    const int take_own = (int)MAX(1, MIN(GGML_SHARE_TILE_ROWS/GGML_SHARE_UNIT_ROWS, 512*1024/(int64_t)unit_bytes));
+    const int64_t before = s->unit;
+    if (s->unit >= s->end) {
+        for (; s->k < nth; ++s->k) {
+            const int from = (params->ith + s->k)%nth;
+            uint32_t u = 0, id = 0;
+            const int got = s->k == 0 ? iqk_share_take(slots, params->ith, take_own, &u) : iqk_share_steal(slots, from, 1, &id, &u);
+            if (got > 0) {
+                s->unit = total*from/nth + u;
+                s->end  = s->unit + got;
+                break;
+            }
+        }
+        if (s->k >= nth) return false;
+    }
+    const int from = (params->ith + s->k)%nth;
+    const int64_t stretch_end = s->k == 0 ? total*(from + 1)/nth : s->end;
+    const int     e     = (int)(s->unit/runs->units);
+    const int64_t u     = s->unit - (int64_t)e*runs->units;
+    const int64_t count = MIN(s->end - s->unit, runs->units - u);
+    s->goes_on = s->k == 0 && before == s->unit && s->unit > total*from/nth && u > 0;
+    *a       = runs->used[e];
+    *first   = u*GGML_SHARE_UNIT_ROWS;
+    *n       = count*GGML_SHARE_UNIT_ROWS;
+    *run_end = MIN(runs->units, u + stretch_end - s->unit)*GGML_SHARE_UNIT_ROWS;
+    s->unit += count;
+    return true;
+}
+#endif
+
 // The pieces the rows of each expert are cut into, for the threads to take: pieces[a] of them for expert a, computed by one
 // thread for all. For the few tokens of a decode and for an expert with few tokens, one per thread (most): the weights come
 // from memory, and that is as fast as it gets. In a batch, the experts whose tokens go through the tiles of AMX: a piece writes
@@ -20158,25 +20283,10 @@ static void ggml_compute_forward_mul_mat_id(
         char * wdata = params->wdata;
 
         const size_t nbw1 = ggml_row_size(vec_dot_type, ne10);
-        const size_t nbw2 = nbw1*ne11;
-        const size_t nbw3 = nbw2*ne12;
-
-        assert(params->wsize >= ne13*nbw3);
+        assert(params->wsize >= nbw1*ne11*ne12*ne13);
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
 
-        const int64_t nr1  = ne11*ne12*ne13;
-        const int64_t dr1  = (nr1 + nth - 1)/nth;
-        const int64_t ir10 = dr1*ith;
-        const int64_t ir11 = MIN(ir10 + dr1, nr1);
-
-        for (int64_t ir1 = ir10; ir1 < ir11; ++ir1) {
-            const int64_t i13 = ir1/(ne11*ne12);
-            const int64_t i12 = (ir1 - i13*ne11*ne12)/ne11;
-            const int64_t i11 = ir1 - i13*ne11*ne12 - i12*ne11;
-            from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
-                       (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1),
-                       ne10);
-        }
+        ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth);
     }
 
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id)*ne12 + (i1)]
@@ -20223,9 +20333,30 @@ static void ggml_compute_forward_mul_mat_id(
         }
     }
 
+#if GGML_USE_IQK_MULMAT
+    struct ggml_expert_runs runs = { 0 };
+    if (!shard && ne13 == 1 && dst->type == GGML_TYPE_F32) {
+        ggml_expert_runs_init(&runs, params, ids, n_as, ne01, nb01, ne00, type, vec_dot_type);
+    }
+#endif
+
     ggml_barrier(params->shared);
 
 #if GGML_USE_IQK_MULMAT
+    if (runs.n > 0) {
+        const void * wdata_mm    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+        const size_t row_size_mm = ggml_row_size(vec_dot_type, ne10);
+        const char * weights     = (const char *) ggml_numa_local(src0->data, ith);
+        struct ggml_expert_runs_state state = { 0 };
+        int a;
+        int64_t first, n, run_end;
+        while (ggml_expert_runs_next(&runs, &state, params, (size_t)GGML_SHARE_UNIT_ROWS*nb01, &a, &first, &n, &run_end)) {
+            if (!iqk_mul_mat_moe_rows(first, n, run_end, state.goes_on, matrix_row_counts[a], ne00, ne11,
+                        type, weights + a*nb02, nb01, vec_dot_type, (const char *)wdata_mm, row_size_mm,
+                        (float *)dst->data, nb1, nb2, matrix_rows + a*ne12)) GGML_ABORT("fatal error");
+        }
+        return;
+    }
 #if defined GGML_EXPERT_CHUNKING
     if (ne13 == 1 && dst->type == GGML_TYPE_F32) {
         const void * wdata_mm    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
@@ -20564,25 +20695,10 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
         char * wdata = params->wdata;
 
         const size_t nbw1 = ggml_row_size(vec_dot_type, ne10);
-        const size_t nbw2 = nbw1*ne11;
-        const size_t nbw3 = nbw2*ne12;
-
-        assert(params->wsize >= ne13*nbw3);
+        assert(params->wsize >= nbw1*ne11*ne12*ne13);
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
 
-        const int64_t nr1  = ne11*ne12*ne13;
-        const int64_t dr1  = (nr1 + nth - 1)/nth;
-        const int64_t ir10 = dr1*ith;
-        const int64_t ir11 = MIN(ir10 + dr1, nr1);
-
-        for (int64_t ir1 = ir10; ir1 < ir11; ++ir1) {
-            const int64_t i13 = ir1/(ne11*ne12);
-            const int64_t i12 = (ir1 - i13*ne11*ne12)/ne11;
-            const int64_t i11 = ir1 - i13*ne11*ne12 - i12*ne11;
-            from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
-                       (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1),
-                       ne10);
-        }
+        ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth);
     }
 
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id)*ne12 + (i1)]
@@ -20648,11 +20764,36 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
         }
     }
 
+    struct ggml_expert_runs runs = { 0 };
+    if (!shard) {
+        ggml_expert_runs_init(&runs, params, ids, n_as, src0_2 ? ne01 : ne01/2, 2*nb01, ne00, type, vec_dot_type);
+    }
+
     ggml_barrier(params->shared);
 
     const float limit = *(const float *)(dst->op_params + 1);
     const float situ_beta = *(const float *)(dst->op_params + 2);
     const float situ_beta_linear = *(const float *)(dst->op_params + 3);
+
+    if (runs.n > 0) {
+        const void * wdata_mm    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+        const size_t row_size_mm = ggml_row_size(vec_dot_type, ne10);
+        // two matrices, or one with the gate rows of an expert first and then its up rows
+        const char * up   = (const char *) ggml_numa_local(src0_1->data, ith) + (src0_2 ? 0 : nb02/2);
+        const char * gate = (const char *) ggml_numa_local(src0_2 ? src0_2->data : src0_1->data, ith);
+        if (!src0_2) GGML_ASSERT(!gate_b);
+        struct ggml_expert_runs_state state = { 0 };
+        int a;
+        int64_t first, n, run_end;
+        while (ggml_expert_runs_next(&runs, &state, params, (size_t)2*GGML_SHARE_UNIT_ROWS*nb01, &a, &first, &n, &run_end)) {
+            const char * up_b_cur   = up_b ? (const char *)up_b->data + a*nb41 + (src0_2 ? 0 : nb41/2) : NULL;
+            const char * gate_b_cur = src0_2 ? (gate_b ? (const char *)gate_b->data + a*nb51 : NULL) : up_b ? (const char *)up_b->data + a*nb41 : NULL;
+            if (!iqk_moe_fused_up_gate_rows(first, n, run_end, state.goes_on, matrix_row_counts[a], ne00, ne11, dst->op_params[0],
+                        type, up + a*nb02, gate + a*nb02, nb01, vec_dot_type, (const char *)wdata_mm, row_size_mm, up_b_cur, gate_b_cur,
+                        (float *)dst->data, nb1, nb2, matrix_rows + a*ne12, limit, situ_beta, situ_beta_linear)) GGML_ABORT("fatal error");
+        }
+        return;
+    }
 
     const void * wdata_ug    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
     const size_t row_size_ug = ggml_row_size(vec_dot_type, ne10);
@@ -20864,25 +21005,10 @@ static void ggml_compute_forward_mul_mat_up_gate(
     char * wdata = params->wdata;
 
     const size_t nbw1 = ggml_row_size(vec_dot_type, ne10);
-    const size_t nbw2 = nbw1*ne11;
-    const size_t nbw3 = nbw2*ne12;
-
-    assert(params->wsize >= ne13*nbw3);
+    assert(params->wsize >= nbw1*ne11*ne12*ne13);
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
 
-    const int64_t nr1  = ne11*ne12*ne13;
-    const int64_t dr1  = (nr1 + nth - 1)/nth;
-    const int64_t ir10 = dr1*ith;
-    const int64_t ir11 = MIN(ir10 + dr1, nr1);
-
-    for (int64_t ir1 = ir10; ir1 < ir11; ++ir1) {
-        const int64_t i13 = ir1/(ne11*ne12);
-        const int64_t i12 = (ir1 - i13*ne11*ne12)/ne11;
-        const int64_t i11 = ir1 - i13*ne11*ne12 - i12*ne11;
-        from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
-                   (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1),
-                   ne10);
-    }
+    ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth);
 
     // For a few tokens the weights come from memory, and not at the same speed for every thread at every
     // moment: the threads take rows from each other as for the other matrices (see ggml_mul_mat_share_init).

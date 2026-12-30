@@ -220,6 +220,10 @@ llama_test(test-small-ops)
 llama_build(test-share-rows.cpp)
 llama_test(test-share-rows)
 
+# the experts of a few tokens in long runs of rows, the inputs prepared by all the threads, the most likely token
+llama_build(test-expert-runs.cpp)
+llama_test(test-expert-runs)
+
 # the profile is printed when the process exits: both matrix multiplications in one row, the add in another
 llama_build(test-profile.cpp)
 llama_test(test-profile)

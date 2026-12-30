@@ -80,6 +80,9 @@
 #                lecture (HC_PROJ, ou RMS_NORM et MUL_MAT hc_*_fn)
 #              - GGML_SHARE_SLICES=0 laisse le thread 0 additionner seul les experts d'un brouillon, comme jusqu'à
 #                rhel8-b5477 : mêmes résultats au bit près (MUL_MULTI_ADD et ADD)
+#              - GGML_EXPERT_RUNS=0 coupe chaque expert en un morceau par thread pour les tokens qui s'écrivent, comme
+#                jusqu'à rhel8-b5487, au lieu d'une longue suite de lignes par thread : mêmes résultats au bit près
+#                (MOE_FUSED_UP_GATE et MUL_MAT_ID de la génération)
 #              - hors de la liste, avec GGML_AMX_ATTN=1 : GGML_AMX_ATTN_REUSE=0 fait convertir à chaque token d'un lot
 #                toutes les lignes du cache qu'il lit, même celles que le token d'avant avait déjà (FLASH_ATTN_EXT ; le
 #                chronométrage dit la part des lignes reprises)
@@ -211,7 +214,7 @@ if [ "$RAPIDE" = 1 ]; then
     ESSAIS=${ESSAIS:-2}
     LECTURES=${LECTURES:-1}
 fi
-VARS=${VARS-GGML_AMX=0 GGML_AMX_ATTN=1 UBATCH=512 UBATCH=4096 GGML_INDEXER_512=0 GGML_FA_ROW_GROUPS=-1 GGML_LAZY_CONCAT=0 GGML_FA_SKIP_MASKED=0 GGML_SHARE_ROWS=0 GGML_HC_PROJ=0 GGML_SERIAL_NODES=0 IQK_PREFETCH=0 GGML_NUMA_BARRIER=0 GGML_INDEXER_PAR=0 GGML_INDEXER_AMX=0 GGML_AMX_EXPERTS=0 GGML_EXPERT_PIECES=32 GGML_AMX_MUL=0 GGML_AMX_MUL=1 GGML_AMX_SHARED_EXPERT=0 GGML_HC_BATCH=0 GGML_SHARE_SLICES=0 LLAMA_GRAPH_SLOTS=0 LLAMA_REPLAY_BOUNDARY=0 LLAMA_REPLAY_LAST=0}
+VARS=${VARS-GGML_AMX=0 GGML_AMX_ATTN=1 UBATCH=512 UBATCH=4096 GGML_INDEXER_512=0 GGML_FA_ROW_GROUPS=-1 GGML_LAZY_CONCAT=0 GGML_FA_SKIP_MASKED=0 GGML_SHARE_ROWS=0 GGML_HC_PROJ=0 GGML_SERIAL_NODES=0 IQK_PREFETCH=0 GGML_NUMA_BARRIER=0 GGML_INDEXER_PAR=0 GGML_INDEXER_AMX=0 GGML_AMX_EXPERTS=0 GGML_EXPERT_PIECES=32 GGML_AMX_MUL=0 GGML_AMX_MUL=1 GGML_AMX_SHARED_EXPERT=0 GGML_HC_BATCH=0 GGML_SHARE_SLICES=0 GGML_EXPERT_RUNS=0 LLAMA_GRAPH_SLOTS=0 LLAMA_REPLAY_BOUNDARY=0 LLAMA_REPLAY_LAST=0}
 CONTEXTE=${CONTEXTE:-16000}
 CTX=${CTX:-131072}
 UBATCH=${UBATCH:-2048}

@@ -46,6 +46,13 @@ IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
 // Whether the Ny tokens of an expert go through the tiles of AMX, in iqk_mul_mat_moe and iqk_moe_fused_up_gate
 IQK_API bool iqk_moe_through_amx(long Nx, long Ny, long ne00, int typeA, int typeB);
 
+// iqk_mul_mat_moe for the rows [first_row, first_row + n_rows) of an expert, in units of iqk_share_unit_rows(): the caller
+// hands out the rows. run_end_row: where the run of rows the thread reads ends, for the prefetch; goes_on: the call takes up
+// where the last one of this thread stopped.
+IQK_API bool iqk_mul_mat_moe_rows(long first_row, long n_rows, long run_end_row, int goes_on,
+        long Ny, long ne00, int ne11, int typeA, const void * A, long strideA, int typeB, const void * B, long strideB,
+        float * C, long nb1, long nb2, const void * vrow_mapping);
+
 IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int ne11, int unary_op,
         int typeA, const void * Aup, const void * Agate, long strideA,
         int typeB, const void * B, long strideB,
@@ -71,6 +78,9 @@ IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int ne11, int un
 //    iqk_share_stolen(): the units that threads have taken from the slot of another one since the start.
 IQK_API void iqk_share_enable(int on);
 IQK_API int  iqk_share_forced(void);
+// the same for GGML_EXPERT_RUNS, the experts of a few tokens in long runs of rows
+IQK_API void iqk_expert_runs_enable(int on);
+IQK_API int  iqk_expert_runs_forced(void);
 IQK_API long iqk_share_stolen(void);
 IQK_API int  iqk_share_unit_rows(long Nx, long Ny, long ne00, int typeA, int typeB);
 IQK_API void iqk_share_open(void * slots, int ith, uint32_t id, uint32_t first, uint32_t end);
