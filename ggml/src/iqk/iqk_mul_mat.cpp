@@ -1169,41 +1169,53 @@ inline bool expert_through_amx(long Nx, long Ny, long ne00, int typeA, int typeB
 // MulMat::mul_mat_up_gate_NxM computes. info.s is the place of row first_x.
 void expert_amx(int n, int Ny, int first_x, int nrc_x, const char * A, const char * Agate, size_t strideA, const DataInfo & info,
         const float * up_b, const float * gate_b, ggml_unary_op op, float limit, float situ_beta, float situ_beta_linear) {
-    constexpr int k_rows = 64;     // of a matrix at a time: with their weights in the L2 cache, all the tokens
+    constexpr int k_rows = 64;     // of a product at a time
     constexpr int k_tok  = 16;
     // from the number of tokens at which the usual kernels go over to Q8_0_R16, the values have no offset
     const int offset = MulMat::is_dequant_better(GGML_TYPE_MXFP4_R8, Ny) == GGML_TYPE_MXFP4_R8;
     const int pf     = iqk_prefetch_distance();
 
+    // The rows whose converted weights are kept at hand, in the L2 cache: all those of the thread, if they fit. The tokens
+    // are written for the tiles once for all of them.
     const size_t w_size = iqk_amx_experts_weights_size(n, k_rows);
+    const int    n_part = std::min<int>((nrc_x + k_rows - 1)/k_rows, std::max<size_t>(1, (768 << 10)/(w_size*(Agate ? 2 : 1))));
+    const int    x_step = k_rows*n_part;
     auto& f = thread_local_work_buffer();
-    if (const size_t want = 2*w_size + iqk_amx_experts_tokens_size(n); f.size() < want) f.resize(want);
-    char * w_up = f.data(), * w_gate = w_up + w_size, * tokens = w_gate + w_size;
+    if (const size_t want = 2*n_part*w_size + iqk_amx_experts_tokens_size(n); f.size() < want) f.resize(want);
+    char * w_up = f.data(), * w_gate = w_up + n_part*w_size, * tokens = w_gate + n_part*w_size;
     alignas(64) float out[k_rows*k_tok], act[k_rows*k_tok];
 
-    for (int ix = 0; ix < nrc_x; ix += k_rows) {
-        const int nx = std::min(k_rows, nrc_x - ix);
-        if (Agate) iqk_amx_experts_weights(n, nx, Agate + (first_x + ix)*strideA, strideA, offset, pf, w_gate);
-        iqk_amx_experts_weights(n, nx, A + (first_x + ix)*strideA, strideA, offset, pf, w_up);
+    for (int ix0 = 0; ix0 < nrc_x; ix0 += x_step) {
+        const int last_x = std::min(nrc_x, ix0 + x_step);
+        for (int ix = ix0; ix < last_x; ix += k_rows) {
+            const int    nx = std::min(k_rows, last_x - ix);
+            const size_t at = (ix - ix0)/k_rows*w_size;
+            if (Agate) iqk_amx_experts_weights(n, nx, Agate + (first_x + ix)*strideA, strideA, offset, pf, w_gate + at);
+            iqk_amx_experts_weights(n, nx, A + (first_x + ix)*strideA, strideA, offset, pf, w_up + at);
+        }
         for (int iy = 0; iy < Ny; iy += k_tok) {
             const int ny = std::min(k_tok, Ny - iy);
             const char * rows[k_tok];
             for (int k = 0; k < ny; ++k) rows[k] = info.src1_row(iy + k);
             iqk_amx_experts_tokens(n, ny, rows, tokens);
-            if (Agate) {
-                iqk_amx_experts_product(n, nx, ny, w_gate, tokens, offset, out);
-                for (int k = 0; k < ny; ++k) {
-                    float x[k_rows];
-                    for (int g = 0; g < nx/16; ++g) memcpy(x + 16*g, out + 256*g + 16*k, 16*sizeof(float));
-                    MulMat::finish_gate(op, nx, x, act + k_rows*k, gate_b ? gate_b + first_x + ix : nullptr, limit, situ_beta);
-                }
-            }
-            iqk_amx_experts_product(n, nx, ny, w_up, tokens, offset, out);
-            for (int k = 0; k < ny; ++k) {
-                float * result = info.dst_row(iy + k) + ix;
-                for (int g = 0; g < nx/16; ++g) memcpy(result + 16*g, out + 256*g + 16*k, 16*sizeof(float));
+            for (int ix = ix0; ix < last_x; ix += k_rows) {
+                const int    nx = std::min(k_rows, last_x - ix);
+                const size_t at = (ix - ix0)/k_rows*w_size;
                 if (Agate) {
-                    MulMat::finish_up(op, nx, result, act + k_rows*k, up_b ? up_b + first_x + ix : nullptr, limit, situ_beta_linear);
+                    iqk_amx_experts_product(n, nx, ny, w_gate + at, tokens, offset, out);
+                    for (int k = 0; k < ny; ++k) {
+                        float x[k_rows];
+                        for (int g = 0; g < nx/16; ++g) memcpy(x + 16*g, out + 256*g + 16*k, 16*sizeof(float));
+                        MulMat::finish_gate(op, nx, x, act + k_rows*k, gate_b ? gate_b + first_x + ix : nullptr, limit, situ_beta);
+                    }
+                }
+                iqk_amx_experts_product(n, nx, ny, w_up + at, tokens, offset, out);
+                for (int k = 0; k < ny; ++k) {
+                    float * result = info.dst_row(iy + k) + ix;
+                    for (int g = 0; g < nx/16; ++g) memcpy(result + 16*g, out + 256*g + 16*k, 16*sizeof(float));
+                    if (Agate) {
+                        MulMat::finish_up(op, nx, result, act + k_rows*k, up_b ? up_b + first_x + ix : nullptr, limit, situ_beta_linear);
+                    }
                 }
             }
         }

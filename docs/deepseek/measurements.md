@@ -416,6 +416,29 @@ After a short prompt it generates 23.27 tokens/s (23.23, 23.31), the text of the
 - **The reading gains 9.9%** with the drafter as well, and the texts are those of `rhel8-b5472`.
 - **A draft step gains 1.2 ms**, not the 2 to 3 computed beforehand: with 3 tokens the indexer is 1.24 times as fast, against 2.2 times in a batch. The 24.78 tokens/s against 24.46 are within what two runs differ by.
 
+## `rhel8-b5477`: the experts through AMX
+
+30 Dec, 32 threads, DSpark (`n_max=4`), `GGML_AMX_ATTN=1`, `CONTEXTE=400000`, `CTX=1048576`, 5 tries, the long text read once in each pass.
+
+| After 318,961 tokens | `GGML_AMX_EXPERTS=0` | `LLAMA_GRAPH_SLOTS=0` | `rhel8-b5477` |
+|---|---|---|---|
+| Long text read, tokens/s | 502.6 | 548.2 | 547.8 |
+| Time to read it | 635 s | 582 s | 582 s |
+| Generated, tokens/s (lowest, highest try) | 24.44 (22.60, 25.49) | 24.12 (22.39, 25.15) | 24.23 (22.80, 25.50) |
+| A step of the draft (2.19 tokens, 61% accepted) | 89.7 ms | 90.9 ms | 90.4 ms |
+| of which building graphs | 0.34 ms | 1.43 ms | 0.35 ms |
+| Up and gate of the experts in a batch of 2048 tokens | 953 ms | 672 ms | 669 ms |
+| Down of the experts | 548 ms | 436 ms | 435 ms |
+| The whole batch | 3985 ms | 3643 ms | 3647 ms |
+| Fingerprint of the first text | `51a083bb7e78` | `51a083bb7e78` | `51a083bb7e78` |
+
+After a short prompt it generates 27.10 tokens/s (24.36, 30.50), a step of 75.0 ms, the text of the releases before (`37f9babf3536`).
+
+- **The reading gains 9.0%**, with the same text. The figure computed beforehand was 14 to 23%, for experts 1.5 to 2 times as fast; they are 1.36 times as fast, up and gate 1.42 and down 1.26. For the down matrices a thread has 160 rows, and wrote the same tokens for the tiles three times; the releases after this one write them once. Since `rhel8-b5459` the reading of this text went from 348.7 to 547.8 tokens/s, 57% more, in 582 s instead of 915.
+- **The graphs kept side by side** save 1.1 ms of building at each step, and the step was 0.5 ms shorter.
+- **5.2 ms of each step go through the cells of the cache.** The profile now reports what is done outside the graphs, and one line of it was large: removing the refused tokens of a draft went through all the cells of the context, used or not, 67 MB with `CTX=1048576`. It depends on `CTX` and not on the length of the conversation: 5.2 ms after a short prompt too. The runs of `rhel8-b5472` and `rhel8-b5474` above were asked for with `CTX=524288`, half as many cells, so their steps cannot be compared with these. The releases after this one only go through the blocks of cells that can hold these tokens.
+- What is left of a batch: the experts 30%, the attention 19%, the indexer 10%.
+
 ## Where the time goes
 
 ```

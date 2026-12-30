@@ -1493,6 +1493,7 @@ static bool llama_kv_cache_init(
 
     cache.cells.clear();
     cache.cells.resize(kv_size);
+    cache.pos_forget();
 
     if (cache.recurrent || llm_arch_is_hybrid(model.arch)) {
         // init state copy sources
@@ -2093,6 +2094,7 @@ static bool llama_kv_cache_find_slot(
     for (uint32_t i = 0; i < n_tokens; i++) {
         cache.cells[cache.head + i].pos = batch.pos[i];
         cache.cells[cache.head + i].tok = batch.token ? batch.token[i] : -1;
+        cache.pos_written(cache.head + i, batch.pos[i]);
 
         for (int32_t j = 0; j < batch.n_seq_id[i]; j++) {
             cache.cells[cache.head + i].seq_id.insert(batch.seq_id[i][j]);
@@ -2526,6 +2528,7 @@ bool llama_kv_cache::checkpoint_restore(ggml_backend_sched_t sched, llama_ckpt_d
     const uint32_t n_layer = (uint32_t)s_l.size();
 
     cells = ckpt.cells_snapshot;
+    pos_forget();
     head  = ckpt.head_snapshot;
     used  = ckpt.used_snapshot;
 
@@ -2914,6 +2917,7 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
 }
 
 static void llama_kv_cache_clear(struct llama_kv_cache & cache) {
+    cache.pos_forget();
     for (int32_t i = 0; i < (int32_t) cache.size; ++i) {
         cache.cells[i].pos = -1;
         cache.cells[i].tok = -1;
@@ -2937,8 +2941,6 @@ static bool llama_kv_cache_seq_rm(
                  llama_seq_id   seq_id,
                     llama_pos   p0,
                     llama_pos   p1) {
-    uint32_t new_head = cache.size;
-
     if (p0 < 0) p0 = 0;
     if (p1 < 0) p1 = std::numeric_limits<llama_pos>::max();
 
@@ -2994,29 +2996,7 @@ static bool llama_kv_cache_seq_rm(
         }
     }
 
-    const bool has_qnext_state = llama_kv_has_qnext_state_storage(cache);
-
-    for (uint32_t i = 0; i < cache.size; ++i) {
-        if (cache.cells[i].pos >= p0 && cache.cells[i].pos < p1) {
-            if (seq_id < 0) {
-                cache.cells[i].seq_id.clear();
-            } else if (cache.cells[i].has_seq_id(seq_id)) {
-                cache.cells[i].seq_id.erase(seq_id);
-            } else {
-                continue;
-            }
-            if (cache.cells[i].is_empty()) {
-                // keep count of the number of used cells
-                if (cache.cells[i].pos >= 0) cache.used--;
-
-                cache.cells[i].pos = -1;
-                if (has_qnext_state) {
-                    cache.cells[i].src = i;
-                }
-                if (new_head == cache.size) new_head = i;
-            }
-        }
-    }
+    const uint32_t new_head = cache.cells_seq_rm(seq_id, p0, p1, llama_kv_has_qnext_state_storage(cache));
 
     // If we freed up a slot, set head to it so searching can start there.
     if (new_head != cache.size && new_head < cache.head) cache.head = new_head;
@@ -3150,6 +3130,7 @@ static void llama_kv_cache_seq_add(
         return;
     }
 
+    cache.pos_forget();
     for (uint32_t i = 0; i < cache.size; ++i) {
         if (cache.cells[i].has_seq_id(seq_id) && cache.cells[i].pos >= p0 && cache.cells[i].pos < p1) {
             cache.has_shift = true;
@@ -3201,6 +3182,7 @@ static void llama_kv_cache_seq_div(
         return;
     }
 
+    cache.pos_forget();
     for (uint32_t i = 0; i < cache.size; ++i) {
         if (cache.cells[i].has_seq_id(seq_id) && cache.cells[i].pos >= p0 && cache.cells[i].pos < p1) {
             cache.has_shift = true;
@@ -9243,6 +9225,7 @@ static void llama_kv_cache_defrag_internal(struct llama_context & lctx) {
 
     const uint32_t n_kv   = llama_kv_cache_cell_max(kv_self);
     const uint32_t n_used = kv_self.used;
+    kv_self.pos_forget();   // cells are moved below
 
     assert(n_used <= n_kv);
 
@@ -13422,6 +13405,7 @@ struct llama_data_read {
                 read_to(&n_seq_id, sizeof(n_seq_id));
 
                 cell.pos = pos;
+                kv_self.pos_written(i, pos);
 
                 if (pos < prev_pos) {
                     kv_self.cells_disordered = true;

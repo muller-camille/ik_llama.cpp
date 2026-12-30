@@ -9,6 +9,8 @@
 struct llama_model;
 class llama_moe_cache;
 
+#include <algorithm>
+#include <limits>
 #include <vector>
 #include <map>
 #include <tuple>
@@ -161,6 +163,67 @@ struct llama_kv_cache {
     ggml_type type_v = GGML_TYPE_F16;
 
     std::vector<llama_kv_cell> cells;
+
+    // An upper bound of the positions in each block of pos_block cells, so that a removal only goes through the blocks
+    // that can hold what it is looking for. With a draft there is one at every step, for the refused tokens: all the
+    // cells of a context of 1,048,576 tokens are 67 MB to read, 5 ms. Empty: not known, the next removal finds them.
+    // What gives a cell a position has to call pos_written(), what moves cells or changes positions pos_forget().
+    static constexpr uint32_t pos_block = 1024;
+    std::vector<llama_pos> pos_bound;
+
+    void pos_written(uint32_t i, llama_pos pos) {
+        if (!pos_bound.empty()) {
+            pos_bound[i/pos_block] = std::max(pos_bound[i/pos_block], pos);
+        }
+    }
+    void pos_forget() { pos_bound.clear(); }
+
+    // Takes seq_id (all the sequences if it is negative) out of the cells with a position in [p0, p1), p0 >= 0. A cell
+    // left without a sequence is free. Returns the first cell that was freed, size if there is none.
+    // n_seen: how many cells were gone through, for the test
+    uint32_t cells_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1, bool reset_src, uint32_t * n_seen = nullptr) {
+        // the cells of a recurrent model are states of sequences, whose positions are written in other places
+        const bool     bounded = !recurrent && !hybrid;
+        const uint32_t n_block = (size + pos_block - 1)/pos_block;
+        if (bounded && pos_bound.size() != n_block) {
+            pos_bound.assign(n_block, std::numeric_limits<llama_pos>::max());
+        }
+        uint32_t first_freed = size, seen = 0;
+        for (uint32_t b = 0; b < n_block; ++b) {
+            if (bounded && pos_bound[b] < p0) {
+                continue;
+            }
+            const uint32_t end = std::min(size, (b + 1)*pos_block);
+            llama_pos bound = -1;
+            for (uint32_t i = b*pos_block; i < end; ++i) {
+                llama_kv_cell & cell = cells[i];
+                if (cell.pos >= p0 && cell.pos < p1 && (seq_id < 0 || cell.has_seq_id(seq_id))) {
+                    if (seq_id < 0) {
+                        cell.seq_id.clear();
+                    } else {
+                        cell.seq_id.erase(seq_id);
+                    }
+                    if (cell.is_empty()) {
+                        // keep count of the number of used cells
+                        if (cell.pos >= 0) used--;
+
+                        cell.pos = -1;
+                        if (reset_src) {
+                            cell.src = i;
+                        }
+                        if (first_freed == size) first_freed = i;
+                    }
+                }
+                bound = std::max(bound, cell.pos);
+            }
+            if (bounded) {
+                pos_bound[b] = bound;
+            }
+            seen += end - b*pos_block;
+        }
+        if (n_seen) *n_seen = seen;
+        return first_freed;
+    }
 
     std::vector<struct ggml_tensor *> k_l; // per layer
     std::vector<struct ggml_tensor *> v_l;
