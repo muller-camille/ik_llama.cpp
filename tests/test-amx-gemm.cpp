@@ -162,6 +162,7 @@ static void check_ways(int ne00, int nx, int ny, int nth) {
     // by rows, by rows and tokens, and by blocks of columns; then with the threads on 2 and 4 nodes, and other blocks
     const struct { int mode, n_nodes; long w_bytes; int depth; } ways[] = {
         { 0, 1, 0, 0 }, { 1, 1, 0, 0 }, { 2, 1, 0, 0 }, { 2, 2, 0, 0 }, { 1, 4, 1L << 19, 0 }, { 2, 2, 3L << 19, 16 }, { 2, 3, 1L << 18, 3 },
+        { 2, 1, 5L << 18, 8 }, { 2, 2, 7L << 18, 8 },
     };
     for (const auto & way : ways) {
         const int mode = way.mode;

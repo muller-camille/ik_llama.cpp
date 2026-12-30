@@ -487,6 +487,38 @@ A batch of 2048 tokens:
 - In the 18 layers, the sums take 30% of the time, the scores 21%, the rows as tiles 20%, reading and converting the rows 10%.
 - In the experts, 67% of the time is the products, 17% the tokens as tiles, 12% the weights as tiles.
 
+## `rhel8-b5489`: a prompt read 28% faster
+
+30 Dec, the settings of the runs before (32 threads, DSpark, `GGML_AMX_ATTN=1`, `CONTEXTE=400000`, `CTX=1048576`), 5 tries, the long text read once. The releases from `rhel8-b5485` to `rhel8-b5488` were not measured on their own. The last two columns are the long text with one change taken out.
+
+| | `rhel8-b5482` | `rhel8-b5489` | `GGML_READ_AHEAD=0` | `GGML_EXPERT_RUNS=0` |
+|---|---|---|---|---|
+| The text of 318,961 tokens read, tokens/s | 588.3 | 751.1 | 755.0 | 746.8 |
+| Generated after it (lowest, highest try) | 26.23 (24.72, 27.24) | 29.13 (27.63, 30.63) | 27.82 (25.96, 29.25) | 27.71 (26.41, 28.95) |
+| A step of the draft | 83.5 ms | 75.2 ms | 78.8 ms | 79.1 ms |
+| Generated after a short prompt | 29.20 (26.34, 32.34) | 33.26 (29.84, 37.17) | | |
+| A step of the draft | 69.6 ms | 61.1 ms | | |
+| Fingerprints, short and long | `37f9babf3536`, `51a083bb7e78` | the same | the same (long) | the same (long) |
+
+A batch of 2048 tokens takes 2,638 ms instead of 3,396:
+
+| Per batch, ms | `rhel8-b5482` | `rhel8-b5489` |
+|---|---|---|
+| Attention | 688 | 285 |
+| Experts, up and gate, then down | 670 + 369 | 566 + 329 |
+| Shared expert, up and gate, then down | 140 + 72 | 102 + 41 |
+| `attn_output_b`, `attn_q_a`, `attn_kv` | 148, 56, 29 | 113, 25, 23 |
+| `attn_q_b`, `attn_output_a` | 170, 146 | 173, 146 |
+| Lists of rows, `SET_ROWS`, `GET_ROWS` | 14, 10, 9 | under 7 each |
+| Indexer | 349 | 348 |
+
+- **More than half of the gain is in layers 0 and 1**, whose attention no longer goes through the rows that no token sees: 403 of the 758 ms.
+- **Two matrices gain nothing**, `attn_q_b` and `attn_output_a`, although they are shared in another way too. In `llama-amx-bench`, on their own, they take 7 and 12% less than by rows. The threads are busy 84% of `attn_q_b`, the least of the large matrices.
+- **While tokens are written**, the experts in long runs of rows and the reading ahead give 5% each. The reading ahead has a price: the norms, which one thread computes, take 1.5 ms of a graph instead of 0.9, as the memory is no longer idle meanwhile.
+- **The attention of a draft after the long text does not gain**: 195 µs a node instead of 190, with 8 rows asked for in advance instead of 3, or with the threads that wait asking for them. So the rows are not what its time goes to, unlike what the model in `iqk_flash_attn.cpp` says.
+- **The indexer is now 13% of a batch.** With the first of its three products alone, 19% of the rows would be left in question: the two others are computed for nothing for the rest.
+- **The server**: transparent huge pages `always`, governor and energy preference `performance`, two memory nodes. The clock of the uncore, which the L3 cache and the way to the memory run at, goes from 0.8 to 2.2 GHz by itself and was at 1.4 when it was read.
+
 ## Where the time goes
 
 ```

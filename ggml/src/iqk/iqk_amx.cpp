@@ -133,7 +133,9 @@ int experts_tokens() {
 }
 
 // The ways to compute the products of the experts: the same operations in the same order, so the same results, but the sums
-// of the tiles are taken up sooner or later. GGML_AMX_EXPERT_KERNEL=<n> chooses one; llama-amx-bench compares them.
+// of the tiles are taken up sooner or later. GGML_AMX_EXPERT_KERNEL=<n> chooses one; llama-amx-bench compares them. On the
+// server (2 x 16 Sapphire Rapids cores) the last one takes as long as the first for the up and gate matrices of the experts, 2%
+// less for the down ones and 14% less for the shared expert (rhel8-b5489): it is the one in use.
 struct ExpertKernel { int ahead, depth; const char * name; };   // ahead 0: 32 rows at a time
 const ExpertKernel k_expert_kernels[] = {
     { 2, 32, "sums taken up 2 blocks later" },
@@ -144,14 +146,15 @@ const ExpertKernel k_expert_kernels[] = {
     { 4, 16, "sums taken up 4 blocks later, 16 blocks deep" },
 };
 constexpr int k_n_expert_kernels = sizeof(k_expert_kernels)/sizeof(k_expert_kernels[0]);
+constexpr int k_expert_kernel    = 5;
 std::atomic<int> g_expert_kernel{-1};
-int env_kernel(const char * name, int n) {
+int env_kernel(const char * name, int n, int usual) {
     const char * env = getenv(name);
-    const int k = env && *env ? atoi(env) : 0;
-    return k < 0 || k >= n ? 0 : k;
+    const int k = env && *env ? atoi(env) : usual;
+    return k < 0 || k >= n ? usual : k;
 }
 const ExpertKernel & expert_kernel() {
-    static const int chosen = env_kernel("GGML_AMX_EXPERT_KERNEL", k_n_expert_kernels);
+    static const int chosen = env_kernel("GGML_AMX_EXPERT_KERNEL", k_n_expert_kernels, k_expert_kernel);
     const int forced = g_expert_kernel.load(std::memory_order_relaxed);
     return k_expert_kernels[forced < 0 || forced >= k_n_expert_kernels ? chosen : forced];
 }
@@ -160,7 +163,7 @@ const ExpertKernel & expert_kernel() {
 constexpr int k_indexer_ahead_max = 2;
 std::atomic<int> g_indexer_ahead{-1};
 int indexer_ahead() {
-    static const int chosen = env_kernel("GGML_AMX_INDEXER_AHEAD", k_indexer_ahead_max + 1);
+    static const int chosen = env_kernel("GGML_AMX_INDEXER_AHEAD", k_indexer_ahead_max + 1, 0);
     const int forced = g_indexer_ahead.load(std::memory_order_relaxed);
     return forced < 0 || forced > k_indexer_ahead_max ? chosen : forced;
 }
@@ -286,10 +289,19 @@ struct MulPlan {
     long n_blk;   // blocks of rows whose converted weights fit in the L2 cache, for a pass
 };
 
-constexpr long k_mul_w_bytes = 5L << 18;   // converted weights kept at hand: 1.25 MB of the 2 MB of the L2 cache
-constexpr int  k_mul_depth   = 8;          // blocks of 32 columns taken for all the rows at hand, with mode 2
+// By llama-amx-bench on the server (rhel8-b5489), for the six matrices of a layer:
+//  - 1.5 MB of weights at hand instead of 1.25: 8, 16 and 18% less time for attn_output_a, ffn_down_shexp and attn_output_b, the
+//    same for the three others; with 0.75 MB up to 68% more;
+//  - blocks of 256 columns: 22% less for attn_q_a and attn_kv, 5120 columns, but 10% more for attn_q_b, which has 1280.
+constexpr long k_mul_w_bytes   = 3L << 19;   // converted weights kept at hand: 1.5 MB of the 2 MB of the L2 cache
+constexpr int  k_mul_depth     = 8;          // blocks of 32 columns taken for all the rows at hand, with mode 2
+constexpr long k_mul_undivided = 1280;       // columns up to which they are taken all at once
 std::atomic<long> g_mul_w_bytes{k_mul_w_bytes};   // both for llama-amx-bench, before the threads start
-std::atomic<int>  g_mul_depth{k_mul_depth};
+std::atomic<int>  g_mul_depth{0};                 // 0: by the two lines above
+int mul_depth(long ne00) {
+    const int depth = g_mul_depth.load(std::memory_order_relaxed);
+    return depth > 0 ? depth : ne00 <= k_mul_undivided ? 0 : k_mul_depth;
+}
 
 MulPlan mul_plan(long nx, long ny, long ne00, int nth, int n_nodes) {
     // Nanoseconds, for a thread. Only the order of the plans depends on them, not the results.
@@ -647,7 +659,7 @@ bool iqk_amx_mul_mat(long Nx, long Ny, long ne00, int typeA, const void * A, lon
         iqk_amx_token_order(Ny, 32, nth, lots);
         configure_tiles();
         product_by_plan(32*x, x1, lots + t, nt, Ny, ne00, (const char *)A, strideA, (const char *)B, strideB, C, stride_C, plan,
-                        mode > 1 ? g_mul_depth.load(std::memory_order_relaxed) : 0);
+                        mode > 1 ? mul_depth(ne00) : 0);
         _tile_release();
         return true;
     }
@@ -1659,12 +1671,12 @@ void iqk_amx_token_order(long n_tok, int unit, int nth, int * order) {
 
 void iqk_amx_mul_blocks(long w_bytes, int depth) {
     g_mul_w_bytes.store(w_bytes > 0 ? w_bytes : k_mul_w_bytes, std::memory_order_relaxed);
-    g_mul_depth.store(depth > 0 ? depth : k_mul_depth, std::memory_order_relaxed);
+    g_mul_depth.store(depth > 0 ? depth : 0, std::memory_order_relaxed);
 }
 
 const char * iqk_amx_expert_kernel(int k) {
     g_expert_kernel.store(k, std::memory_order_relaxed);
-    return k < 0 ? "" : k < k_n_expert_kernels ? k_expert_kernels[k].name : nullptr;
+    return k < 0 ? expert_kernel().name : k < k_n_expert_kernels ? k_expert_kernels[k].name : nullptr;
 }
 
 void iqk_amx_indexer_ahead(int ahead) {

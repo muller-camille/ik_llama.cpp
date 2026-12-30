@@ -140,9 +140,9 @@ inline bool fa_env_parts_ahead() {
     static const bool on = [] { const char * e = getenv("GGML_FA_PARTS_AHEAD"); return !(e && e[0] == '0'); }();
     return on;
 }
-// GGML_FA_ROWS_AHEAD: how many rows gathered from the two parts of K are asked for before they are copied; 0: none. With 3, as
-// up to rhel8-b5488, a thread gets some 5 GB/s of rows that lie anywhere in the cache (rhel8-b5482, by the model above), where it
-// reads weights at 11 to 14: each row is on a page of its own, which has to be found first.
+// GGML_FA_ROWS_AHEAD: how many rows gathered from the two parts of K are asked for before they are copied; 0: none. It was 3 up to
+// rhel8-b5488. 8 made no difference on the server, nor did asking for the rows while the threads wait: 195 us a node instead of
+// 190 with 3 tokens (rhel8-b5489). So the model above has too much time for the rows, or too little for the rest.
 inline int fa_env_rows_ahead() {
     static const int n = [] { const char * e = getenv("GGML_FA_ROWS_AHEAD"); return e && e[0] ? std::max(0, std::min(64, atoi(e))) : k_fa_listed_ahead; }();
     return n;

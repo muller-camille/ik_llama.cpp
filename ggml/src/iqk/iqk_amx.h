@@ -152,7 +152,7 @@ IQK_API void iqk_amx_phases_report(void);
 IQK_API int iqk_amx_experts(void);
 
 // For the tests and llama-amx-bench: way k to compute the products of the experts from now on, -1 = as GGML_AMX_EXPERT_KERNEL
-// says, 0 if it says nothing. Gives its name, nullptr if there is none. The results are the same bit for bit.
+// says, the usual one if it says nothing. Gives its name, nullptr if there is none. The results are the same bit for bit.
 IQK_API const char * iqk_amx_expert_kernel(int k);
 
 // bytes that the functions below write, and floats of iqk_amx_experts_product (multiples of 64 bytes)

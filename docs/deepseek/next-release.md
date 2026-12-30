@@ -1,7 +1,6 @@
-since: rhel8-b5488
+since: rhel8-b5489
 
-The same tokens: the results are the same bit for bit. All of it is for the tokens being written, and none is measured yet.
+The same tokens: the results are the same bit for bit.
 
-- **The threads that wait read ahead**: they ask for the weights and the rows of the cache that they will need next, while the memory has little else to do. `GGML_READ_AHEAD=0` goes back.
-- **After a long text, the rows of the cache are fetched faster** for the attention of a draft: more of them asked for in advance, on large memory pages where the system gives them on request, and one list for the layers that share it.
-- **The drafter's choice of tokens** by all the threads, without a copy of its logits.
+- **Reading a prompt**: the ways to compute the products of a batch with AMX that were the fastest on the server, by `llama-amx-bench` with `rhel8-b5489`, are the ones in use: 1.5 MB of weights at hand instead of 1.25, no blocks of columns for `attn_q_b`, and the experts in blocks of 16. Not yet measured in a prompt. `GGML_AMX_EXPERT_KERNEL=0` goes back for the experts.
+- `llama-amx-bench` compares other blocks around these.

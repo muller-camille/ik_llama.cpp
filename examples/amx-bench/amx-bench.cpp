@@ -164,8 +164,10 @@ static void compare(const std::string & what, const std::vector<ggml_cgraph *> &
 
 static std::vector<way> expert_ways() {
     std::vector<way> ways;
+    const std::string usual = iqk_amx_expert_kernel(-1);
     for (int k = 0; iqk_amx_expert_kernel(k); ++k) {
-        ways.push_back({ iqk_amx_expert_kernel(k), [k] { iqk_amx_enable(1); iqk_amx_expert_kernel(k); } });
+        const std::string name = iqk_amx_expert_kernel(k);
+        ways.push_back({ name + (name == usual ? " (in use)" : ""), [k] { iqk_amx_enable(1); iqk_amx_expert_kernel(k); } });
     }
     ways.push_back({ "without AMX", [] { iqk_amx_enable(0); } });
     return ways;
@@ -257,13 +259,14 @@ static void matrix(const char * name, int n, int n_rows, int n_groups) {
         return [=] { iqk_amx_enable(1); iqk_amx_mul_mode(mode); iqk_amx_mul_blocks(w_bytes, depth); };
     };
     const std::vector<way> ways = {
-        { "by rows, as up to rhel8-b5485",                    with(0, 0, 0) },
-        { "by rows and tokens",                               with(1, 0, 0) },
-        { "and 256 columns at a time",                        with(2, 0, 8) },
-        { "128 columns",                                      with(2, 0, 4) },
-        { "512 columns",                                      with(2, 0, 16) },
-        { "256 columns, 0.75 MB of weights in the L2 cache",  with(2, 3L << 18, 8) },
-        { "256 columns, 1.5 MB",                              with(2, 3L << 19, 8) },
+        { "in use",                                                             with(2, 0, 0) },
+        { "256 columns at a time, 1.25 MB of weights in the L2 cache (b5489)",  with(2, 5L << 18, 8) },
+        { "256 columns, 1.5 MB",                                                with(2, 3L << 19, 8) },
+        { "512 columns, 1.5 MB",                                                with(2, 3L << 19, 16) },
+        { "all the columns, 1.5 MB",                                            with(1, 3L << 19, 0) },
+        { "256 columns, 1.75 MB",                                               with(2, 7L << 18, 8) },
+        { "512 columns, 1.75 MB",                                               with(2, 7L << 18, 16) },
+        { "by rows, as up to rhel8-b5485",                                      with(0, 0, 0) },
         { "without AMX",                                      [] { iqk_amx_enable(0); }, false },
     };
     compare(name, graphs, ways, node);

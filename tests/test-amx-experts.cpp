@@ -54,13 +54,13 @@ static void fill_floats(float * x, int64_t n, int64_t run) {
 
 static int n_cases = 0, n_fail = 0;
 
-// Pass 0 is without the tiles, 1 with them, 2 with another of the ways to compute the products
+// Pass 0 is without the tiles, 1 with them, 2 with one of the ways to compute the products, each in turn
 static const int k_passes = 3;
 static void start_pass(int pass) {
     static int other = 0, n_kernels = 0;
     while (n_kernels == 0 || iqk_amx_expert_kernel(n_kernels)) ++n_kernels;
     iqk_amx_enable(pass > 0);
-    iqk_amx_expert_kernel(pass < 2 ? 0 : 1 + other++%(n_kernels - 1));
+    iqk_amx_expert_kernel(pass < 2 ? -1 : other++%n_kernels);
 }
 
 static void compare(const std::vector<float> & usual, const std::vector<float> & amx, const char * what) {
