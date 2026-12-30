@@ -184,6 +184,10 @@ llama_test(test-amx-gemm)
 llama_build(test-amx-experts.cpp)
 llama_test(test-amx-experts)
 # the attention of a batch through the same tiles (GGML_AMX_ATTN=1), against the sums in double precision
+# the rotations of DeepSeek-V4 around its attention, on the way or as nodes
+llama_build(test-attn-joined.cpp)
+llama_test(test-attn-joined)
+
 llama_build(test-amx-attn.cpp)
 llama_test(test-amx-attn)
 

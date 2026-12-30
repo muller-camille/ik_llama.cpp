@@ -24,6 +24,11 @@
 #include <cmath>
 #include <unordered_set>
 
+uint64_t *& iqk_fa_kernel_ticks() {
+    static thread_local uint64_t * ticks = nullptr;
+    return ticks;
+}
+
 bool iqk_fa_skip_masked() {
     static const bool on = [] { const char * e = getenv("GGML_FA_SKIP_MASKED"); return !(e && e[0] == '0'); }();
     return on;
@@ -343,6 +348,30 @@ bool fa_grid_run(const fa_grid_args & a, const fa_piece * piece, int n_pieces, s
     const int    left_stride = Dv + 16;                       // what a thread leaves per pair: the sum, then M and S
     auto parts = a.work + size_t(a.ith)*a.size_thread;
     auto left  = (float *)(parts + offset_left);
+
+    // For the profile, the ticks of this thread by phase: the rows found or gathered, the scores and the softmax, the sums, the
+    // wait, and the parts put together. The kernels tell the second and the third apart; what is around their loops counts
+    // with the scores.
+    struct laps {
+        const bool on = iqk_amx_phases_on() != 0;
+        const int  kind;
+        uint64_t   ticks[5] = {}, last = on ? iqk_fa_clock() : 0, inside = 0;
+        explicit laps(int kind) : kind(kind) { if (on) iqk_fa_kernel_ticks() = ticks + 1; }
+        ~laps() {
+            if (!on) return;
+            iqk_fa_kernel_ticks() = nullptr;
+            iqk_amx_phases_add(kind, ticks, 5, 1);
+        }
+        void lap(int phase) {
+            if (!on) return;
+            const uint64_t t = iqk_fa_clock(), kernels = ticks[1] + ticks[2];
+            // what the kernels have added since the last call is part of the time since then
+            ticks[phase] += t - last - (kernels - inside);
+            last   = t;
+            inside = ticks[1] + ticks[2];
+        }
+    } prof(own_rows ? IQK_FA_LISTED_PHASES : IQK_FA_SEEN_PHASES);
+
     for (int c = 0; c < n_call; ++c) {
         const int h = by_token ? h_first : h_first + c;
         const int t = by_token ? c : 0;
@@ -362,10 +391,12 @@ bool fa_grid_run(const fa_grid_args & a, const fa_piece * piece, int n_pieces, s
             pc = &own;
             mask_off = 0;
         }
+        prof.lap(0);
         if (R == 1 && np == 1) {
             if (!iqk_flash_attn_impl(a.int_type_k, a.int_type_v, a.Dk, Dv, nq, pc[0].nk, sq, pc[0].stride_k, pc[0].stride_v, sm, so,
                         qc, pc[0].k, pc[0].v, pc[0].mask + mask_off, sc, ss, a.scale, a.softcap,
                         out, nullptr, nullptr)) return false;
+            prof.lap(1);
             continue;
         }
         for (int p = 0; p < np; ++p) {
@@ -374,6 +405,7 @@ bool fa_grid_run(const fa_grid_args & a, const fa_piece * piece, int n_pieces, s
                         qc, pc[p].k, pc[p].v, pc[p].mask + mask_off, nullptr, 0, a.scale, a.softcap,
                         P, P + size_t(Dv)*nq, P + size_t(Dv + 1)*nq)) return false;
         }
+        prof.lap(1);
         for (int j = 0; j < nq; ++j) {
             // the pair: head h_first + jh of the group, query row jt
             const int jh = by_token ? j : c, jt = by_token ? c : j;
@@ -389,10 +421,12 @@ bool fa_grid_run(const fa_grid_args & a, const fa_piece * piece, int n_pieces, s
                 acc[Dv] = M; acc[Dv + 1] = S;
             }
         }
+        prof.lap(4);
     }
     if (R == 1) return true;
 
     a.barrier(a.barrier_data);
+    prof.lap(3);
 
     // The pairs of the head group go to its R threads in turn; each combines what the R threads left for a pair.
     // A part lies in the cache of the core that wrote it: the next one is asked for while this one is added.
@@ -415,6 +449,7 @@ bool fa_grid_run(const fa_grid_args & a, const fa_piece * piece, int n_pieces, s
         }
         finish_qkv(Dv, M, S, a.sinks ? a.sinks + h_first + jh : nullptr, acc);
     }
+    prof.lap(4);
     return true;
 }
 
@@ -967,6 +1002,24 @@ extern "C" IQK_API const char * iqk_fa_ahead_next(struct iqk_fa_ahead * s) {
     return nullptr;
 }
 
+static bool fa_tiles(const ggml_tensor * indexer, int neq3, int nek3, int nev3, int nek2, int neq1, int nek1, int type_k, int type_v,
+        bool same_rows, int Dk, int Dv, float softcap) {
+    return indexer && indexer->type == GGML_TYPE_I32 && indexer->ne[0] < nek1 && neq3 == 1 && nek3 == 1 && nev3 == 1 &&
+        nek2 == 1 && neq1 >= k_fa_seen_max_q && iqk_amx_attn() && iqk_amx_attn_fits(type_k, type_v, same_rows, Dk, Dv, softcap);
+}
+
+extern "C" IQK_API bool iqk_fa_through_tiles(const struct ggml_tensor * node) {
+    const ggml_tensor * q = node->src[0], * k = node->src[1], * v = node->src[2], * mask = node->src[3];
+    float max_bias, softcap;
+    memcpy(&max_bias, (const float *)node->op_params + 1, sizeof(float));
+    memcpy(&softcap,  (const float *)node->op_params + 2, sizeof(float));
+    // as the start of iqk_flash_attn_noalibi
+    if (node->op_params[4] == GGML_FLASH_ATTN_EXT_IQK_DISABLED || q->type != GGML_TYPE_F32 || (mask && mask->type != GGML_TYPE_F16) || max_bias > 0 ||
+        !are_kv_types_supported(k->type, v->type) || !fa_kernel_available(k->type, v->type, k->ne[0], v->ne[0])) return false;
+    return fa_tiles(node->src[5], q->ne[3], k->ne[3], v->ne[3], k->ne[2], q->ne[1], k->ne[1], k->type, v->type,
+            k->data == v->data && k->nb[1] == v->nb[1], k->ne[0], v->ne[0], softcap);
+}
+
 // TODO: get the ggml_type enum here without pollution
 //
 extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float max_bias,
@@ -994,7 +1047,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                             float       * qkv,      // v*softmax(scale*(k*q))
                             [[maybe_unused]] void * work_buffer_in, [[maybe_unused]] barrier_t barrier, [[maybe_unused]] void * barrier_data,
                             int ith, int nth, int n_swa, [[maybe_unused]] ggml_tensor * indexer,
-                            const iqk_fa_two_parts * two_parts) {
+                            const iqk_fa_two_parts * two_parts, const struct iqk_fa_rows * rows_fn) {
 
     if (type_q != 0 || type_mask != 1 || max_bias > 0) return false;
 
@@ -1012,9 +1065,8 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
         iqk_fa_skip_masked() && are_kv_types_supported(ggml_type(int_type_k_in), ggml_type(int_type_v));
     // A batch of tokens, one K/V head in f16, K and V the same rows, a list of rows per token: through the tiles of AMX
     // when asked for (GGML_AMX_ATTN=1), also with the rows in two parts. Every thread gets the same answer here.
-    const bool tiles = indexer && indexer->type == GGML_TYPE_I32 && indexer->ne[0] < nek1 && neq3 == 1 && nek3 == 1 && nev3 == 1 &&
-        nek2 == 1 && neq1 >= k_fa_seen_max_q && iqk_amx_attn() &&
-        iqk_amx_attn_fits(int_type_k_in, int_type_v, k == v && stride_k == stride_v, Dk, Dv, softcap);
+    const bool tiles = fa_tiles(indexer, neq3, nek3, nev3, nek2, neq1, nek1, int_type_k_in, int_type_v, k == v && stride_k == stride_v, Dk, Dv, softcap);
+    if (rows_fn && !tiles) GGML_ABORT("the rows of the attention are to be changed on the way, but it does not go through the tiles");
     if (two_parts && !grid && !tiles) return false;
     struct batch_timer {
         fa_stat * stat;
@@ -1177,7 +1229,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                         nbq2, stride_q, kv.k0, kv.stride0, kv.n0, kv.k1, kv.stride1, (const int *)((const char *)indexer->data + first*indexer->nb[1]), indexer->nb[1],
                         mask ? (const uint16_t *)((const char *)mask + first*size_t(stride_m)) : nullptr, stride_m,
                         sinks ? (const float *)sinks + h_first : nullptr, scale,
-                        qkv + (size_t(first)*ne1 + h_first)*nb1/sizeof(float), Dv*sizeof(float), long(ne1)*nb1);
+                        qkv + (size_t(first)*ne1 + h_first)*nb1/sizeof(float), Dv*sizeof(float), long(ne1)*nb1, rows_fn, first);
                 return true;
             }
             for (int iq = first; iq < first + neq1_this_thread; ++iq) {
@@ -1585,7 +1637,11 @@ bool iqk_flash_attn_noalibi([[maybe_unused]] int type_q, [[maybe_unused]] int ty
                             [[maybe_unused]] float       * qkv,      // v*softmax(scale*(k*q))
                             [[maybe_unused]] void * work_buffer, [[maybe_unused]] barrier_t barrier, [[maybe_unused]] void * barrier_data,
                             [[maybe_unused]] int ith, [[maybe_unused]] int nth, [[maybe_unused]] int n_swa, [[maybe_unused]] ggml_tensor * indexer,
-                            [[maybe_unused]] const iqk_fa_two_parts * two_parts) {
+                            [[maybe_unused]] const iqk_fa_two_parts * two_parts, [[maybe_unused]] const struct iqk_fa_rows * rows) {
+    return false;
+}
+
+bool iqk_fa_through_tiles(const struct ggml_tensor *) {
     return false;
 }
 

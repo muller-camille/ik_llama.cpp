@@ -1,9 +1,10 @@
 // llama-amx-bench: the ways the products of a prompt batch can be computed with the tiles of Intel AMX, side by side on
 // this machine. They all give the same results; which one is the fastest depends on the processor and its memory. No model
 // is needed: the weights are random numbers, in the sizes of DeepSeek-V4.1 Flash, with 2048 tokens for all the threads.
+// First, how fast the threads read the memory, which sets the speed while tokens are written.
 //
 //   numactl --interleave=all ./llama-amx-bench [-t threads] [-r rounds]
-//       takes about half a minute and 2 GB. Stop the server first: it would take part of the processor and of the memory
+//       takes less than a minute and 2.5 GB. Stop the server first: it would take part of the processor and of the memory
 //   ./llama-amx-bench --check
 //       times nothing: small sizes, and whether all the ways give the same results
 
@@ -25,6 +26,11 @@
 
 #ifdef __linux__
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+#if defined(__AVX512F__)
+#include <immintrin.h>
 #endif
 
 static int  n_threads = 0;
@@ -331,6 +337,129 @@ static void streams() {
     ggml_free(ctx);
 }
 
+#if defined(__AVX512F__)
+// How fast the threads read the memory of their own processor, nothing else: each one its own bytes, once, in one piece or in
+// several places at a time, with or without asking for what comes next. While tokens are written the weights come from the
+// memory, which then sets the speed; this says how far the kernels are from what the machine can give.
+struct reading {
+    int    places;            // read side by side, 256 bytes of each in turn
+    int    ahead;             // bytes, 0: left to the processor
+    bool   into_l2;           // where to: the L2 cache, else the L1 cache
+    size_t bytes;             // of each thread
+    std::vector<const char *> * regions;
+    std::vector<uint64_t>     * sums;     // [thread*8], for the test
+};
+
+template <int hint>
+static __m512i read_places(const char * p, size_t bytes, int places, int ahead) {
+    __m512i a = _mm512_setzero_si512();
+    const size_t each = bytes/places;
+    for (size_t at = 0; at < each; at += 256) {
+        for (int k = 0; k < places; ++k) {
+            const char * q = p + k*each + at;
+            if (ahead) for (int i = 0; i < 256; i += 64) _mm_prefetch(q + ahead + i, (_mm_hint) hint);
+            const __m512i b = _mm512_xor_si512(_mm512_load_si512(q), _mm512_load_si512(q + 64)), c = _mm512_xor_si512(_mm512_load_si512(q + 128), _mm512_load_si512(q + 192));
+            a = _mm512_xor_si512(a, _mm512_xor_si512(b, c));
+        }
+    }
+    return a;
+}
+
+static void read_memory(ggml_tensor *, const ggml_tensor *, int ith, int, void * data) {
+    const auto & r = *(const reading *) data;
+    const char * p = (*r.regions)[ith];
+    const __m512i a = r.into_l2 ? read_places<_MM_HINT_T1>(p, r.bytes, r.places, r.ahead) : read_places<_MM_HINT_T0>(p, r.bytes, r.places, r.ahead);
+    _mm512_storeu_si512(r.sums->data() + 8*(size_t) ith, a);
+}
+
+static void memory() {
+    arena mem;
+    const size_t bytes = check ? (size_t) 1 << 20 : (size_t) 64 << 20;
+    int n_nodes = 1;
+#ifdef __linux__
+    while (!check && ggml_is_numa() && access(("/sys/devices/system/node/node" + std::to_string(n_nodes)).c_str(), F_OK) == 0) ++n_nodes;
+#endif
+    std::vector<const char *> regions(n_threads);
+    std::vector<uint64_t> sums(8*(size_t) n_threads), first;
+    bool placed = n_nodes > 1;
+    for (int i = 0; i < n_threads; ++i) {
+        char * p = (char *) mem.take(bytes + 65536);
+#ifdef __linux__
+        if (n_nodes > 1) {
+            // thread i runs on node i % n_nodes, and numactl spreads the memory over all of them
+            const unsigned long mask = 1ul << (i % n_nodes);
+            constexpr int k_mpol_bind = 2;
+            placed = syscall(SYS_mbind, p, bytes + 65536, k_mpol_bind, &mask, 8*sizeof(mask), 0) == 0 && placed;
+        }
+#endif
+        regions[i] = p;
+    }
+    in_parallel(n_threads, [&](size_t a, size_t b, int) {
+        for (size_t i = a; i < b; ++i) {
+            random_bits rnd(i + 1);
+            auto p = (uint64_t *) regions[i];
+            for (size_t k = 0; k < (bytes + 65536)/8; ++k) p[k] = k*0x9e3779b97f4a7c15ull ^ i;
+            p[rnd()%(bytes/8)] ^= rnd();
+        }
+    });
+    struct { const char * name; int places, ahead; bool into_l2; } ways[] = {
+        { "one place",                                    1, 0,     false },
+        { "one place, 1 kB ahead into L1",                1, 1024,  false },
+        { "one place, 2 kB ahead into L1",                1, 2048,  false },
+        { "one place, 2 kB ahead into L2",                1, 2048,  true  },
+        { "one place, 4 kB ahead into L2",                1, 4096,  true  },
+        { "one place, 8 kB ahead into L2",                1, 8192,  true  },
+        { "one place, 16 kB ahead into L2",               1, 16384, true  },
+        { "2 places at a time",                           2, 0,     false },
+        { "2 places, 2 kB ahead into L2",                 2, 2048,  true  },
+        { "2 places, 4 kB ahead into L2",                 2, 4096,  true  },
+        { "4 places at a time",                           4, 0,     false },
+        { "4 places, 2 kB ahead into L2",                 4, 2048,  true  },
+        { "8 places at a time",                           8, 0,     false },
+        { "8 places, 1 kB ahead into L2",                 8, 1024,  true  },
+    };
+    printf("reading the memory, %zu MB for each thread%s\n", bytes >> 20, placed ? ", on its own NUMA node" : n_nodes > 1 ? ", NOT on its own NUMA node" : "");
+    constexpr int n_ways = sizeof(ways)/sizeof(ways[0]);
+    std::vector<std::vector<double>> ms(n_ways);
+    ggml_context * ctx = new_context();
+    std::vector<reading> what(n_ways);
+    std::vector<ggml_cgraph *> graphs;
+    ggml_tensor * one = tensor(ctx, mem, GGML_TYPE_F32, 1, 1);
+    for (int w = 0; w < n_ways; ++w) {
+        what[w] = { ways[w].places, ways[w].ahead, ways[w].into_l2, bytes, &regions, &sums };
+        graphs.push_back(graph_of(ctx, ggml_map_custom1(ctx, one, read_memory, n_threads, &what[w]), mem.take(64)));
+    }
+    std::vector<uint8_t> work(4096);
+    for (int r = check ? 0 : -1; r < (check ? 1 : n_rounds); ++r) for (int w = 0; w < n_ways; ++w) {
+        ggml_cplan plan = ggml_graph_plan(graphs[w], n_threads);
+        if (work.size() < plan.work_size) work.resize(plan.work_size);
+        plan.work_data = work.data();
+        const auto t0 = std::chrono::steady_clock::now();
+        ggml_graph_compute(graphs[w], &plan);
+        const double t = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (r >= 0) ms[w].push_back(t);
+        if (first.empty()) first = sums;
+        if (sums != first) {   // not every byte once
+            ++n_other_results;
+            printf("    %-52s OTHER BYTES\n", ways[w].name);
+        } else if (check && w > 0) {
+            printf("    %-52s the same bytes\n", ways[w].name);
+        }
+    }
+    double base = 0;
+    for (int w = 0; w < n_ways && !check; ++w) {
+        std::sort(ms[w].begin(), ms[w].end());
+        const double gb = 1e-6*bytes*n_threads, median = gb/ms[w][ms[w].size()/2];
+        if (w == 0) base = median;
+        printf("    %8.1f GB/s (%.1f to %.1f)  %+6.1f%%  %s\n", median, gb/ms[w].back(), gb/ms[w].front(), 100*(median/base - 1), ways[w].name);
+    }
+    fflush(stdout);
+    ggml_free(ctx);
+}
+#else
+static void memory() {}
+#endif
+
 static void indexer() {
     const int d = 128, n_head = 32, n_kv = check ? 2048 : 79744, n_tok = check ? 70 : 2048, n_top = check ? 100 : 512;
     arena mem;
@@ -363,7 +492,7 @@ int main(int argc, char ** argv) {
         else if (arg == "-t" && i + 1 < argc)    n_threads = atoi(argv[++i]);
         else if (arg == "-r" && i + 1 < argc)    n_rounds  = std::max(1, atoi(argv[++i]));
         else {
-            printf("usage: numactl --interleave=all %s [-t threads] [-r rounds]   compares, in about half a minute\n"
+            printf("usage: numactl --interleave=all %s [-t threads] [-r rounds]   compares, in less than a minute\n"
                    "       %s --check                                          checks the results, times nothing\n", argv[0], argv[0]);
             return arg == "-h" || arg == "--help" ? 0 : 1;
         }
@@ -390,6 +519,7 @@ int main(int argc, char ** argv) {
         printf("%d threads%s, %d rounds: median (lowest to highest), and the difference to the first line\n", n_threads,
                 ggml_is_numa() ? " on the NUMA nodes in turn" : "", n_rounds);
     }
+    memory();
     experts(true);
     experts(false);
     shared_expert();

@@ -1366,6 +1366,10 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
 
+    // For the tests: how many nodes of an allocated graph are computed together with the one before them, the streams of the
+    // hyper-connections (GGML_HC_JOIN) and the rotations around the attention (GGML_ROPE_JOIN)
+    GGML_API int ggml_graph_n_joined(const struct ggml_cgraph * cgraph);
+
     // For the tests: what thread ith of nth would ask for in advance for a node of a graph (GGML_READ_AHEAD), run by run
     GGML_API void ggml_read_ahead_of(const struct ggml_cgraph * cgraph, int node, int ith, int nth,
             void (*run)(void * data, const char * p, size_t size), void * data);

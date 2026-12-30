@@ -6781,6 +6781,12 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
     // set input data
     //
 
+    // for the report of GGML_PROFILE: what the inputs of a batch are made of
+    int64_t t_part = batch.n_tokens > 16 ? ggml_profile_since(nullptr, 0) : 0;
+    const auto part = [&t_part] (const char * what) {
+        if (t_part) t_part = ggml_profile_since(what, t_part);
+    };
+
     const auto & hparams = lctx.model.hparams;
     const auto & cparams = lctx.cparams;
     const auto & kv_self = lctx.kv_self;
@@ -7271,6 +7277,8 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         (hparams.causal_attn || !cparams.causal_attn) &&
         "causal attention is not supported by this model"
     );
+
+    part("   of which, for more tokens: tokens, positions, rows of the n-gram tables");
 
     if (lctx.inp_KQ_mask || lctx.inp_KQ_mask_swa || lctx.inp_KQ_mask_swa_win) {
 #if IK_PRINT_TIMING == 2
@@ -7872,6 +7880,8 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
 #endif
         }
     }
+
+    part("   of which, for more tokens: masks");
 
     if (cparams.embeddings && cparams.pooling_type == LLAMA_POOLING_TYPE_MEAN) {
         const int64_t n_tokens = batch.n_tokens;
@@ -8771,9 +8781,11 @@ static int llama_decode_internal(
             return GGML_STATUS_FAILED;
         }
 
+        const int64_t t_lists = n_tokens > 16 ? ggml_profile_since(nullptr, 0) : 0;
         if (llm_arch_is_dsv4(lctx.model.arch) && !llama_prepare_dsv4_graph_inputs(lctx, u_batch, true, false)) {
             return GGML_STATUS_FAILED;
         }
+        if (t_lists) ggml_profile_since("   of which, for more tokens: lists and masks of the compressed rows", t_lists);
 
         // the output is always the last tensor in the graph
         struct ggml_tensor * res  = gf->nodes[gf->n_nodes - 1];

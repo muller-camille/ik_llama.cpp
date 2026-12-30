@@ -206,15 +206,19 @@ const char * const k_phase_names[IQK_AMX_N_PHASES] = {
     "weights as tiles", "tokens as tiles", "products", "activation and result",
     "weights as tiles", "tokens packed", "products",
     "keys as tiles", "products and sums", "rows chosen",
-    "keys as tiles", "products and sums", "rows chosen, and the wait for the other threads" };
-struct PhaseKind { int first, end; const char * what, * unit; };
+    "keys as tiles", "products and sums", "rows chosen, and the wait for the other threads",
+    "rows of the lists gathered", "scores and softmax", "sums", "wait for the other groups of rows", "parts put together",
+    "rows in view found", "scores and softmax", "sums", "wait for the other groups of rows", "parts put together" };
+struct PhaseKind { int first, end; const char * what, * unit; bool tiles = true; const char * more = ""; };
 const PhaseKind k_phase_kinds[] = {
     { IQK_AMX_ATTN_PHASES,   IQK_AMX_EXPERT_PHASES, "attention of a batch",              "us, a token in a layer" },
     { IQK_AMX_EXPERT_PHASES, IQK_AMX_SHARED_PHASES, "experts of a batch",                "us, a token of an expert, rows of one thread" },
     { IQK_AMX_SHARED_PHASES, IQK_AMX_MUL_PHASES,    "shared expert of a batch",          "us, a token, rows of one thread" },
     { IQK_AMX_MUL_PHASES,    IQK_AMX_INDEXER_PHASES, "matrix products of a batch (bf16)", "us, a token in a matrix, rows of one thread" },
     { IQK_AMX_INDEXER_PHASES, IQK_AMX_INDEXER_FEW_PHASES, "indexer of a batch",          "us, a token in a layer" },
-    { IQK_AMX_INDEXER_FEW_PHASES, IQK_AMX_N_PHASES,  "indexer of a few tokens",          "us, a token in a layer, rows of one thread" },
+    { IQK_AMX_INDEXER_FEW_PHASES, IQK_FA_LISTED_PHASES, "indexer of a few tokens",       "us, a token in a layer, rows of one thread" },
+    { IQK_FA_LISTED_PHASES,  IQK_FA_SEEN_PHASES,    "attention of a few tokens",         "us, a layer, a thread", false, ", the rows of index lists" },
+    { IQK_FA_SEEN_PHASES,    IQK_AMX_N_PHASES,      "attention of a few tokens",         "us, a layer, a thread", false, ", rows in view read in place" },
 };
 constexpr int k_n_phase_kinds = sizeof(k_phase_kinds)/sizeof(k_phase_kinds[0]);
 std::atomic<uint64_t> g_phase[IQK_AMX_N_PHASES], g_phase_tokens[k_n_phase_kinds];
@@ -949,7 +953,8 @@ long iqk_amx_attn_rows(int converted) {
 void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q, long stride_q, long token_q,
                                const void * kv, long stride_kv, int n_first, const void * kv_rest, long stride_rest,
                                const int * idx, long token_idx, const uint16_t * mask, long token_mask,
-                               const float * sinks, float scale, float * out, long stride_out, long token_out) {
+                               const float * sinks, float scale, float * out, long stride_out, long token_out,
+                               const struct iqk_fa_rows * rows_fn, int first_token) {
     const int nb   = D/32;
     const int nqb  = (nq + 15)/16, nq16 = 16*nqb;
     const int n32  = (n + 31) & ~31;
@@ -1043,15 +1048,17 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
         const int nk = now.n, nkb = (nk + 31)/32;
         n_listed    += nk;
         n_converted += now.first[nkb];
+        const char * qh = (const char *)q + (size_t)t*token_q;
+        if (rows_fn && rows_fn->before) rows_fn->before(rows_fn->ctx_before, first_token + t, (float *)const_cast<char *>(qh), stride_q, nq);
         if (nk == 0) {
             // a list without rows leaves the result as it is, one whose rows are all masked gives zeros
             if (listed) for (int j = 0; j < nq; ++j) memset((char *)out_t + (size_t)j*stride_out, 0, D*sizeof(float));
+            if (rows_fn && rows_fn->after) rows_fn->after(rows_fn->ctx_after, first_token + t, out_t, stride_out, nq);
             listed = t + 1 < n_tok && plan(t + 1, now, next);
             cur = 1 - cur;
             continue;
         }
 
-        const char * qh = (const char *)q + (size_t)t*token_q;
         for (int j = 0; j < nq; ++j) to_bf16((const float *)(qh + (size_t)j*stride_q), qb + (size_t)j*D, D);
         if (nq16 > nq) memset(qb + (size_t)nq*D, 0, (size_t)(nq16 - nq)*D*2);
         attn_query_tiles(qb, D, nqb, qt);
@@ -1102,6 +1109,7 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
         attn_factors(nq, M, S, sinks, f);
         lap(5);
         attn_values(pb, 64L*nkb, vt, nkb, 2*nb, nq, f, out_t, stride_out, next.missing, n_ahead);
+        if (rows_fn && rows_fn->after) rows_fn->after(rows_fn->ctx_after, first_token + t, out_t, stride_out, nq);
         lap(6);
         cur = 1 - cur;
     }
@@ -1113,7 +1121,7 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
 void iqk_amx_flash_attn(int D, int nq, int n, const float * q, long stride_q, const void * kv, long stride_kv,
                         const int * idx, const uint16_t * mask, const float * sinks, float scale,
                         float * out, long stride_out) {
-    iqk_amx_flash_attn_tokens(D, nq, n, 1, q, stride_q, 0, kv, stride_kv, INT32_MAX, nullptr, 0, idx, 0, mask, 0, sinks, scale, out, stride_out, 0);
+    iqk_amx_flash_attn_tokens(D, nq, n, 1, q, stride_q, 0, kv, stride_kv, INT32_MAX, nullptr, 0, idx, 0, mask, 0, sinks, scale, out, stride_out, 0, nullptr, 0);
 }
 
 // ----------------------------------------------------------------------------------------------------------
@@ -1679,7 +1687,8 @@ void iqk_amx_phases_report(void) {
         double all = 0;
         for (int i = first; i < end; ++i) all += (double)g_phase[i].load();
         if (all <= 0 || tokens <= 0) continue;
-        fprintf(stderr, "ggml_profile:\nggml_profile: %s through AMX, time of a thread, by phase:\n", k_phase_kinds[k].what);
+        fprintf(stderr, "ggml_profile:\nggml_profile: %s%s, time of a thread, by phase:\n", k_phase_kinds[k].what,
+                k_phase_kinds[k].tiles ? " through AMX" : k_phase_kinds[k].more);
         fprintf(stderr, "ggml_profile:  %s   share  phase\n", k_phase_kinds[k].unit);
         for (int i = first; i < end; ++i) {
             const double t = (double)g_phase[i].load();
@@ -1836,6 +1845,6 @@ void iqk_amx_flash_attn(int, int, int, const float *, long, const void *, long, 
                         float, float *, long) {}
 void iqk_amx_flash_attn_tokens(int, int, int, int, const float *, long, long, const void *, long, int, const void *, long,
                                const int *, long, const uint16_t *, long,
-                               const float *, float, float *, long, long) {}
+                               const float *, float, float *, long, long, const struct iqk_fa_rows *, int) {}
 
 #endif

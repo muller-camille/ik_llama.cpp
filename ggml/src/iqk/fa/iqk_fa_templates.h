@@ -1414,6 +1414,7 @@ void compute_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, in
     float16_t q_f16[Dk*q_step];
 #endif
     SeenBlocks<k_step> seen(nq1, nk1);
+    uint64_t * const ticks = iqk_fa_kernel_ticks();
 
     for (int i1 = 0; i1 < nq1/q_step; ++i1) {
         fms.init_qstep();
@@ -1426,12 +1427,18 @@ void compute_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, in
         seen.find(mr, q_step, stride_m);
         for (int k1 = 0; k1 < seen.n_blocks; ++k1) {
             if (seen[k1]) {
+                const uint64_t t0 = ticks ? iqk_fa_clock() : 0;
 #ifdef __aarch64__
                 KQHelper::multiply_mask_kq(kh, Dk, stride_m, q_f16, mr, fms);
 #else
                 KQHelper::multiply_mask_kq(kh, stride_q, stride_m, q, mr, fms);
 #endif
+                const uint64_t t1 = ticks ? iqk_fa_clock() : 0;
                 fqkv.accumulate_qkv(vh, fms);
+                if (ticks) {
+                    ticks[0] += t1 - t0;
+                    ticks[1] += iqk_fa_clock() - t1;
+                }
             }
             kh.next_block(k_step);
             vh.next_block(k_step);
@@ -1457,12 +1464,18 @@ void compute_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, in
         seen.find(mr, n_left, stride_m);
         for (int k1 = 0; k1 < seen.n_blocks; ++k1) {
             if (seen[k1]) {
+                const uint64_t t0 = ticks ? iqk_fa_clock() : 0;
 #ifdef __aarch64__
                 KQHelper::multiply_mask_kq(n_left, kh, Dk, stride_m, q_f16, mr, fms);
 #else
                 KQHelper::multiply_mask_kq(n_left, kh, stride_q, stride_m, q, mr, fms);
 #endif
+                const uint64_t t1 = ticks ? iqk_fa_clock() : 0;
                 fqkv.accumulate_qkv(n_left, vh, fms);
+                if (ticks) {
+                    ticks[0] += t1 - t0;
+                    ticks[1] += iqk_fa_clock() - t1;
+                }
             }
             kh.next_block(k_step);
             vh.next_block(k_step);

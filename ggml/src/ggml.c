@@ -23354,16 +23354,16 @@ static void ggml_rope_cache_init(
 }
 
 // The cos/sin table of a position is the same in every layer of a graph, and every thread of a rope node fills
-// its own: for the 512 dimensions of a DeepSeek-V4 head that is more work than rotating a few rows.
-// Each thread keeps the last tables it made.
+// its own: more work than rotating a few rows. Each thread keeps the last tables it made, enough of them for the 64 tokens
+// it has of a batch of 2048 with 32 threads, rotated one way before the attention and back after it.
 #if defined(_MSC_VER)
 #define GGML_THREAD_LOCAL __declspec(thread)
 #else
 #define GGML_THREAD_LOCAL _Thread_local
 #endif
 
-#define GGML_ROPE_MEMO_SLOTS 4
-#define GGML_ROPE_MEMO_SIZE  1024
+#define GGML_ROPE_MEMO_SLOTS 256
+#define GGML_ROPE_MEMO_SIZE  256
 
 struct ggml_rope_memo {
     bool    used;
@@ -23378,20 +23378,16 @@ static const float * ggml_rope_cache_memo(
      int64_t p, float freq_scale, const float * freq_factors, float corr_dims[2], int64_t ne0, float ext_factor, float mscale,
      float sin_sign, float theta_scale) {
     static GGML_THREAD_LOCAL struct ggml_rope_memo memo[GGML_ROPE_MEMO_SLOTS];
-    static GGML_THREAD_LOCAL int next = 0;
 
     if (freq_factors || ne0 > GGML_ROPE_MEMO_SIZE) {
         return NULL;
     }
     const float par[7] = { freq_scale, corr_dims[0], corr_dims[1], ext_factor, mscale, sin_sign, theta_scale };
-    for (int i = 0; i < GGML_ROPE_MEMO_SLOTS; ++i) {
-        const struct ggml_rope_memo * m = &memo[i];
-        if (m->used && m->p == p && m->ne0 == ne0 && memcmp(m->par, par, sizeof(par)) == 0) {
-            return m->cache;
-        }
+    // each position has its place, with another one for the way back
+    struct ggml_rope_memo * m = &memo[((uint64_t)p*2 + (sin_sign < 0.0f)) % GGML_ROPE_MEMO_SLOTS];
+    if (m->used && m->p == p && m->ne0 == ne0 && memcmp(m->par, par, sizeof(par)) == 0) {
+        return m->cache;
     }
-    struct ggml_rope_memo * m = &memo[next];
-    next = (next + 1) % GGML_ROPE_MEMO_SLOTS;
     m->used = true;
     m->p    = p;
     m->ne0  = ne0;
@@ -23646,6 +23642,44 @@ static void ggml_compute_forward_rope_fast_f32(
     }
 }
 
+#if defined(__AVX512F__)
+#define GGML_ROPE_ROTATE 1
+// The first nd values of x rotated by the table t of their position (cos, sin, cos, sin...), into y, which can be x: value k with
+// value k + nd/2 if neox is true, else with the one next to it. In which order the products and sums are rounded is written
+// out, for the results not to depend on what the compiler makes of a loop: they are those that GCC 14 made of the loops below,
+// where one of the two products of a sum is fused with it in the first case, and none in the second.
+static inline void ggml_rope_rotate(int nd, bool neox, const float * t, const float * x, float * y) {
+    const __m512i even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    const __m512i odd  = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    const __m512i low  = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+    const __m512i high = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+    const int np = nd/2;
+    for (int k = 0; k < np; k += 16) {
+        // the pairs [k, k + n)
+        const int n = MIN(16, np - k);
+        const uint32_t  two = n == 16 ? 0xffffffffu : (1u << 2*n) - 1;
+        const __mmask16 one = (__mmask16)((1u << n) - 1), ma = (__mmask16)two, mb = (__mmask16)(two >> 16);
+        const __m512 ta = _mm512_maskz_loadu_ps(ma, t + 2*k), tb = _mm512_maskz_loadu_ps(mb, t + 2*k + 16);
+        const __m512 c = _mm512_permutex2var_ps(ta, even, tb), s = _mm512_permutex2var_ps(ta, odd, tb);
+        if (neox) {
+            const __m512 x0 = _mm512_maskz_loadu_ps(one, x + k), x1 = _mm512_maskz_loadu_ps(one, x + k + np);
+            _mm512_mask_storeu_ps(y + k,      one, _mm512_fmsub_ps(x0, c, _mm512_mul_ps(x1, s)));
+            _mm512_mask_storeu_ps(y + k + np, one, _mm512_fmadd_ps(x0, s, _mm512_mul_ps(x1, c)));
+        } else {
+            const __m512 a = _mm512_maskz_loadu_ps(ma, x + 2*k), b = _mm512_maskz_loadu_ps(mb, x + 2*k + 16);
+            const __m512 x0 = _mm512_permutex2var_ps(a, even, b), x1 = _mm512_permutex2var_ps(a, odd, b);
+            __m512 p0 = _mm512_mul_ps(x0, c), p1 = _mm512_mul_ps(x1, s), p2 = _mm512_mul_ps(x0, s), p3 = _mm512_mul_ps(x1, c);
+            __asm__("" : "+v"(p0), "+v"(p1), "+v"(p2), "+v"(p3));   // the compiler must not fuse them with the sums
+            const __m512 y0 = _mm512_sub_ps(p0, p1), y1 = _mm512_add_ps(p2, p3);
+            _mm512_mask_storeu_ps(y + 2*k,      ma, _mm512_permutex2var_ps(y0, low,  y1));
+            _mm512_mask_storeu_ps(y + 2*k + 16, mb, _mm512_permutex2var_ps(y0, high, y1));
+        }
+    }
+}
+#else
+#define GGML_ROPE_ROTATE 0
+#endif
+
 static void ggml_compute_forward_rope_f32(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst,
@@ -23745,11 +23779,13 @@ static void ggml_compute_forward_rope_f32(
             const float * cache = cache_buf;
             if (!is_mrope) {
                 const int64_t p = pos[i2];
-                const float * memo = ggml_rope_cache_memo(p, freq_scale, freq_factors, corr_dims, ne0, ext_factor, attn_factor, sin_sign, theta_scale);
+                // for what is rotated only: 64 of the 512 values of a DeepSeek-V4 head
+                const int64_t n_table = is_vision ? ne0 : n_dims;
+                const float * memo = ggml_rope_cache_memo(p, freq_scale, freq_factors, corr_dims, n_table, ext_factor, attn_factor, sin_sign, theta_scale);
                 if (memo) {
                     cache = memo;
                 } else {
-                    ggml_rope_cache_init(p, freq_scale, freq_factors, corr_dims, ne0, ext_factor, attn_factor, cache_buf, sin_sign, theta_scale);
+                    ggml_rope_cache_init(p, freq_scale, freq_factors, corr_dims, n_table, ext_factor, attn_factor, cache_buf, sin_sign, theta_scale);
                 }
             }
             else {
@@ -23766,6 +23802,12 @@ static void ggml_compute_forward_rope_f32(
                 if (ir++ < ir0) continue;
                 if (ir   > ir1) break;
 
+#if GGML_ROPE_ROTATE
+                if (!is_mrope && !is_vision && nb0 == sizeof(float)) {
+                    ggml_rope_rotate(n_dims, is_neox, cache, (const float *)((char *) src0->data + i3*nb03 + i2*nb02 + i1*nb01) + rope_offset,
+                                                             (float *)((char *)  dst->data + i3*nb3  + i2*nb2  + i1*nb1) + rope_offset);
+                } else
+#endif
                 if (is_neox || is_mrope) {
                     if (is_vision){
                         for (int64_t i0 = 0; i0 < n_dims; i0 += 2) {
@@ -23860,6 +23902,58 @@ static void ggml_compute_forward_rope_f32(
                 }
             }
         }
+    }
+}
+
+// A rotation in place, of rows of the tokens of a rope node given one by one: what ggml_compute_forward_rope_f32 does to them,
+// bit for bit. For the attention that does it on the way, see ggml_attn_joined().
+struct ggml_rope_rows {
+    const int32_t * pos;
+    int   n_dims, offset, ne0;
+    bool  neox;
+    float freq_scale, ext_factor, attn_factor, sin_sign, theta_scale, corr_dims[2];
+};
+
+static bool ggml_rope_rows_init(struct ggml_rope_rows * r, const struct ggml_tensor * node) {
+    const int32_t * op = (const int32_t *) node->op_params;
+    const int n_dims = op[1], mode = op[2], n_ctx_orig = op[4];
+    if ((node->op != GGML_OP_ROPE && node->op != GGML_OP_ROPE_BACK) || node->type != GGML_TYPE_F32 || node->src[2] != NULL ||
+        (mode & GGML_ROPE_TYPE_MROPE) || mode == GGML_ROPE_TYPE_VISION || n_dims > GGML_ROPE_MEMO_SIZE || n_dims > node->ne[0] ||
+        n_dims % 2 != 0 || node->src[0]->data != node->data || node->nb[0] != sizeof(float) || node->ne[3] != 1 ||
+        node->src[1]->type != GGML_TYPE_I32 || node->src[1]->ne[0] < node->ne[2]) {
+        return false;
+    }
+    float freq_base, beta_fast, beta_slow;
+    memcpy(&freq_base,      op +  5, sizeof(float));
+    memcpy(&r->freq_scale,  op +  6, sizeof(float));
+    memcpy(&r->ext_factor,  op +  7, sizeof(float));
+    memcpy(&r->attn_factor, op +  8, sizeof(float));
+    memcpy(&beta_fast,      op +  9, sizeof(float));
+    memcpy(&beta_slow,      op + 10, sizeof(float));
+    r->pos         = (const int32_t *) node->src[1]->data;
+    r->n_dims      = n_dims;
+    r->ne0         = node->ne[0];
+    r->offset      = op[15] == 1 ? r->ne0 - n_dims : 0;
+    r->neox        = (mode & GGML_ROPE_TYPE_NEOX) != 0;
+    r->sin_sign    = node->op == GGML_OP_ROPE ? 1.0f : -1.0f;
+    r->theta_scale = powf(freq_base, -2.0f/n_dims);
+    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, r->corr_dims);
+    return true;
+}
+
+static void ggml_rope_rows_apply(const void * ctx, int token, float * rows, long stride, int n) {
+    const struct ggml_rope_rows * r = (const struct ggml_rope_rows *) ctx;
+    const int nd = r->n_dims;
+    float corr_dims[2] = { r->corr_dims[0], r->corr_dims[1] };
+    const float * t = ggml_rope_cache_memo(r->pos[token], r->freq_scale, NULL, corr_dims, nd, r->ext_factor, r->attn_factor, r->sin_sign, r->theta_scale);
+    for (int j = 0; j < n; ++j) {
+        float * x = (float *)((char *) rows + j*stride) + r->offset;
+#if GGML_ROPE_ROTATE
+        ggml_rope_rotate(nd, r->neox, t, x, x);
+#else
+        UNUSED(x); UNUSED(t);
+        GGML_ABORT("the attention goes through the tiles of AMX without AVX-512");
+#endif
     }
 }
 
@@ -25557,9 +25651,11 @@ static void ggml_compute_forward_grouped_topk(
 
 // ggml_compute_forward_flash_attn_ext
 
+// rows: NULL, or what is done to the query rows of a token before and to its result after (ggml_attn_joined)
 static void ggml_compute_forward_flash_attn_ext_f16(
         const struct ggml_compute_params * params,
-        struct ggml_tensor * dst) {
+        struct ggml_tensor * dst,
+        const struct iqk_fa_rows * rows) {
 
     const struct ggml_tensor * q     = dst->src[0];
     const struct ggml_tensor * k     = dst->src[1];
@@ -25667,7 +25763,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
                     q->data, k->data, v->data, mask ? mask->data : NULL, sinks ? sinks->data : NULL,
                     scale, softcap, (float *)dst->data,
                     params->wdata, (barrier_t)ggml_barrier, (void *)params->shared, ith, nth, dst->op_params[4],
-                    dst->src[5], through ? &two_parts : NULL)) return;
+                    dst->src[5], through ? &two_parts : NULL, rows)) return;
         if (through) {
             ggml_compute_forward_concat_now(params, k_cat);
             ggml_barrier(params->shared);
@@ -25877,19 +25973,101 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
 static void ggml_compute_forward_flash_attn_ext(
         const struct ggml_compute_params * params,
-        struct ggml_tensor * dst) {
+        struct ggml_tensor * dst,
+        const struct iqk_fa_rows * rows) {
     switch (dst->op_params[3]) {
         case GGML_PREC_DEFAULT:
         case GGML_PREC_F32:
             {
                 // uses F32 accumulators
-                ggml_compute_forward_flash_attn_ext_f16(params, dst);
+                ggml_compute_forward_flash_attn_ext_f16(params, dst, rows);
             } break;
         default:
             {
                 GGML_ABORT("fatal error");
             }
     }
+}
+
+// The attention of a batch of DeepSeek-V4 with the rotations around it. Its queries are 268 MB for 2048 tokens, and so are its
+// results; a rope node before it and one after it go through both, out of the memory, to change 64 values of every 512. When the
+// attention goes through the tiles of AMX, each thread computes whole tokens, one after the other: it then rotates the query
+// rows of a token right before it reads them, and their results right after it wrote them. The queries end up rotated and the
+// results rotated back, as after the three nodes, bit for bit.
+struct ggml_attn_join {
+    struct ggml_tensor * rope, * fa, * back;   // rope or back can be NULL
+    int last;                                  // the last of these nodes; the one that was asked for where there is nothing to join
+};
+
+// the node after node i that computes something, n_nodes if there is none
+static int ggml_next_computed(const struct ggml_cgraph * cgraph, int i) {
+    for (++i; i < cgraph->n_nodes; ++i) {
+        const struct ggml_tensor * t = cgraph->nodes[i];
+        if (!ggml_is_noop(t) && !(t->op == GGML_OP_CONCAT && ggml_get_op_params_i32(t, 1) == 1)) break; // the latter is left to the attention
+    }
+    return i;
+}
+
+// Whether a rope node in place changes the rows of all the tokens and heads that are at data, and does not read its positions
+// from the memory that the attention writes to
+static bool ggml_attn_rope_fits(const struct ggml_tensor * rope, const struct ggml_tensor * fa, const void * data,
+        int64_t ne0, int64_t n_head, int64_t n_tokens, size_t nb_head, size_t nb_token) {
+    struct ggml_rope_rows r;
+    const char * pos = (const char *) rope->src[1]->data, * out = (const char *) fa->data;
+    return rope->data == data && rope->ne[0] == ne0 && rope->ne[1] == n_head && rope->ne[2] == n_tokens && rope->nb[1] == nb_head &&
+        rope->nb[2] == nb_token && ggml_rope_rows_init(&r, rope) && (pos + ggml_nbytes(rope->src[1]) <= out || pos >= out + ggml_nbytes(fa));
+}
+
+// i: a rope or an attention node. The same for all the threads. GGML_ROPE_JOIN=0 in the environment: three nodes, as before.
+static struct ggml_attn_join ggml_attn_joined(const struct ggml_cgraph * cgraph, int i) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_ROPE_JOIN");
+        enabled = !(env && strcmp(env, "0") == 0);
+    }
+    const struct ggml_attn_join none = { NULL, NULL, NULL, i };
+    struct ggml_tensor * node = cgraph->nodes[i];
+    if (!enabled || (node->op != GGML_OP_ROPE && node->op != GGML_OP_FLASH_ATTN_EXT)) return none;
+    const int j = node->op == GGML_OP_ROPE ? ggml_next_computed(cgraph, i) : i;
+    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_FLASH_ATTN_EXT) return none;
+    struct ggml_attn_join a = { j > i ? node : NULL, cgraph->nodes[j], NULL, j };
+#if GGML_USE_IQK_MULMAT
+    const struct ggml_tensor * q = a.fa->src[0], * fa = a.fa;
+    if (!iqk_fa_through_tiles(fa)) return none;
+    if (a.rope && !ggml_attn_rope_fits(a.rope, fa, q->data, q->ne[0], q->ne[2], q->ne[1], q->nb[2], q->nb[1])) return none;
+    const int k = ggml_next_computed(cgraph, j);
+    if (k < cgraph->n_nodes && cgraph->nodes[k]->op == GGML_OP_ROPE_BACK &&
+        ggml_attn_rope_fits(cgraph->nodes[k], fa, fa->data, fa->ne[0], fa->ne[1], fa->ne[2], fa->nb[1], fa->nb[2])) {
+        a.back = cgraph->nodes[k];
+        a.last = k;
+    }
+    return a.last > i ? a : none;
+#else
+    UNUSED(a);
+    return none;
+#endif
+}
+
+int ggml_graph_n_joined(const struct ggml_cgraph * cgraph) {
+    int n = 0;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const struct ggml_attn_join a = ggml_attn_joined(cgraph, i);
+        const int j = a.last > i ? a.last : ggml_hc_joined_proj(cgraph, i);
+        for (; i < j; i = ggml_next_computed(cgraph, i)) ++n;
+    }
+    return n;
+}
+
+static void ggml_compute_forward_attn_joined(const struct ggml_compute_params * params, const struct ggml_attn_join * a) {
+#if GGML_USE_IQK_MULMAT
+    struct ggml_rope_rows before, after;
+    struct iqk_fa_rows rows = { NULL, NULL, &before, &after };
+    if (a->rope && ggml_rope_rows_init(&before, a->rope)) rows.before = ggml_rope_rows_apply;
+    if (a->back && ggml_rope_rows_init(&after,  a->back)) rows.after  = ggml_rope_rows_apply;
+    ggml_compute_forward_flash_attn_ext(params, a->fa, &rows);
+#else
+    UNUSED(params); UNUSED(a);
+#endif
 }
 
 // ggml_compute_forward_flash_attn_back
@@ -29912,6 +30090,11 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_ROPE:
             {
+                const struct ggml_attn_join join = ggml_attn_joined(cgraph, i);
+                if (join.last > i && params->nth == params->shared->n_threads) {
+                    ggml_compute_forward_attn_joined(params, &join);
+                    return join.last;
+                }
                 ggml_compute_forward_rope(params, tensor);
             } break;
         case GGML_OP_ROPE_BACK:
@@ -30010,7 +30193,12 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_FLASH_ATTN_EXT:
             {
-                ggml_compute_forward_flash_attn_ext(params, tensor);
+                const struct ggml_attn_join join = ggml_attn_joined(cgraph, i);
+                if (join.last > i) {
+                    ggml_compute_forward_attn_joined(params, &join);
+                    return join.last;
+                }
+                ggml_compute_forward_flash_attn_ext(params, tensor, NULL);
             } break;
         case GGML_OP_FLASH_ATTN_BACK:
             {
@@ -32478,7 +32666,7 @@ static int64_t ggml_prof_weight_bytes(const struct ggml_tensor * node) {
 static int ggml_prof_label(const struct ggml_tensor * node, const char * before) {
     const struct ggml_tensor * w = ggml_prof_weights(node);
     char label[GGML_PROF_LABEL_SIZE];
-    int n = snprintf(label, sizeof(label), "%.20s", before);
+    int n = snprintf(label, sizeof(label), "%.40s", before);
     for (const char * c = w ? w->name : node->name; *c && n < GGML_PROF_LABEL_SIZE - 24; ++c) {
         if (*c < '0' || *c > '9') {
             label[n++] = *c;
@@ -32557,7 +32745,9 @@ static struct ggml_prof_group * ggml_prof_begin(const struct ggml_cgraph * cgrap
             for (int i = 0; i < n_nodes; ++i) {
                 g->op[i]    = (uint16_t)cgraph->nodes[i]->op;
                 const int j = ggml_hc_joined_proj(cgraph, i);
-                g->label[i] = (uint16_t)ggml_prof_label(cgraph->nodes[j], j > i ? "+ HC_PROJ " : "");
+                const struct ggml_attn_join a = ggml_attn_joined(cgraph, i);
+                g->label[i] = (uint16_t)(a.last == i ? ggml_prof_label(cgraph->nodes[j], j > i ? "+ HC_PROJ " : "") :
+                    ggml_prof_label(a.fa, !a.rope ? "+ ROPE_BACK " : a.back ? "+ FLASH_ATTN_EXT + ROPE_BACK " : "+ FLASH_ATTN_EXT "));
             }
             if (g_prof_n_groups++ == 0) {
                 atexit(ggml_prof_report);
@@ -32594,7 +32784,7 @@ struct ggml_prof_row {
 };
 
 // What the thread that calls the graphs does between them, see ggml_profile_since
-#define GGML_PROF_MAX_SPANS 32
+#define GGML_PROF_MAX_SPANS 48
 static struct { const char * what; int64_t ns, n; } g_prof_spans[GGML_PROF_MAX_SPANS];
 static int g_prof_n_spans = 0;
 

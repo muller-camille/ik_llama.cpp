@@ -146,6 +146,7 @@ IQK_API const char * iqk_fa_ahead_next(struct iqk_fa_ahead * s);
 // The rows [first, first + n) of a matrix that thread ith of nth starts with in iqk_mul_mat, for a few tokens
 IQK_API void iqk_mul_mat_first_rows(long Nx, long Ny, int typeA, long strideA, int typeB, int ith, int nth, long * first, long * n);
 
+struct iqk_fa_rows;
 IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float max_bias,
                             int neq3, int neq2, long nbq3, long nbq2,
                             int nek3, int nek2, long nbk3, long nbk2,
@@ -173,7 +174,14 @@ IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float max_bias,
                             int ith, int nth, int n_swa, struct ggml_tensor * indexer,
                             // not NULL: k and v do not hold the rows, they are in these two parts. Returns false
                             // when the rows cannot be read there; the caller then puts them together at k
-                            const struct iqk_fa_two_parts * two_parts);
+                            const struct iqk_fa_two_parts * two_parts,
+                            // not NULL, only where iqk_fa_through_tiles() is true: what is done to the rows of a token before
+                            // and after (iqk_amx.h)
+                            const struct iqk_fa_rows * rows);
+
+// Whether iqk_flash_attn_noalibi() computes this attention through the tiles of AMX, each token by itself from its query rows to
+// its result. The same for all the threads.
+IQK_API bool iqk_fa_through_tiles(const struct ggml_tensor * node);
 
 IQK_API void iqk_topk_moe(int n_experts, int n_experts_used, int nrows, const float * logits,
         float * weights, int32_t * ids, int ith, int nth);

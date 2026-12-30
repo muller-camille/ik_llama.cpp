@@ -688,6 +688,13 @@ static ggml_tensor * dsv4_build_attn(
         }
         ggml_flash_attn_ext_add_sinks(cur, sinks);
         ggml_flash_attn_ext_set_prec(cur, GGML_PREC_F32);
+        if (gf != nullptr && q->ne[1] >= 32) {
+            // a batch: all that the attention reads but its queries comes first, so that their rotation is the node right before it,
+            // and the two can be computed together (ggml_attn_joined)
+            for (int i = 1; i < GGML_MAX_SRC; ++i) {
+                if (cur->src[i] != nullptr) ggml_build_forward_expand(gf, cur->src[i]);
+            }
+        }
         if (lazy_kv) {
             // The raw rows and the compressed ones are not copied next to each other for this node: it reads them
             // where they are. With a long context that copy is all the compressed rows, at every step.

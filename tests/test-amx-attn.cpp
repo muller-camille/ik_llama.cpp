@@ -20,20 +20,7 @@
 #include <string>
 #include <vector>
 
-extern "C" {
-int  iqk_amx_bf16(void);
-int  iqk_amx_attn(void);
-void iqk_amx_attn_enable(int on);
-void iqk_amx_attn_reuse(int on);
-long iqk_amx_attn_rows(int converted);
-void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q, long stride_q, long token_q,
-                               const void * kv, long stride_kv, int n_first, const void * kv_rest, long stride_rest,
-                               const int * idx, long token_idx, const uint16_t * mask, long token_mask,
-                               const float * sinks, float scale, float * out, long stride_out, long token_out);
-void iqk_amx_flash_attn(int D, int nq, int n, const float * q, long stride_q, const void * kv, long stride_kv,
-                        const int * idx, const uint16_t * mask, const float * sinks, float scale,
-                        float * out, long stride_out);
-}
+#include "../ggml/src/iqk/iqk_amx.h"
 
 static int n_fail = 0, n_cases = 0;
 
@@ -403,7 +390,7 @@ static void check_tokens(int D, int nq, int n, int n_tok, int n_cache, int chang
         for (int r = n_first; r < n_cache; ++r) memcpy(rest.data() + (size_t)(r - n_first)*(D + 5), kv.data() + (size_t)r*D, D*2);
         iqk_amx_flash_attn_tokens(D, nq, n, n_tok, q.data(), D*f, nq*D*f, kv.data(), D*2, n_first, rest.data(), (D + 5)*2,
                 idx.data(), n*(long)sizeof(int), m, n_cache*2L,
-                sinks.data(), 0.1f, all.data(), D*f, nq*D*f);
+                sinks.data(), 0.1f, all.data(), D*f, nq*D*f, nullptr, 0);
         iqk_amx_attn_reuse(-1);
         share[reuse] = 1 - (double)(iqk_amx_attn_rows(1) - converted)/std::max(1L, iqk_amx_attn_rows(0) - listed);
         ok = ok && memcmp(all.data(), each.data(), all.size()*sizeof(float)) == 0;

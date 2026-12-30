@@ -73,15 +73,26 @@ IQK_API void iqk_amx_flash_attn(int D, int nq, int n, const float * q, long stri
                                 const int * idx, const uint16_t * mask, const float * sinks, float scale,
                                 float * out, long stride_out);
 
+// What a thread does to the query rows it has of a token right before it reads them, and to their results right after it wrote
+// them: n rows, stride bytes apart, which it may change. Either can be NULL. For the rotations of DeepSeek-V4, see
+// ggml_attn_joined() in ggml.c.
+struct iqk_fa_rows {
+    void (*before)(const void * ctx, int token, float * rows, long stride, int n);
+    void (*after )(const void * ctx, int token, float * rows, long stride, int n);
+    const void * ctx_before, * ctx_after;
+};
+
 // The same for n_tok tokens, one after the other: the queries, the list, the mask and the result of a token are token_q,
 // token_idx, token_mask and token_out bytes after those of the token before it. The cache may be in two parts: row r is
 // at kv + r*stride_kv for r < n_first, else at kv_rest + (r - n_first)*stride_rest. A row that is in the lists of two
 // tokens in a row is read from the cache and converted once, and the rows that are to come are asked for while the tiles
 // compute. The results are bit for bit those of a call for each token.
+// rows: NULL, or what to do to the rows of token first_token + t before and after.
 IQK_API void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q, long stride_q, long token_q,
                                        const void * kv, long stride_kv, int n_first, const void * kv_rest, long stride_rest,
                                        const int * idx, long token_idx, const uint16_t * mask, long token_mask,
-                                       const float * sinks, float scale, float * out, long stride_out, long token_out);
+                                       const float * sinks, float scale, float * out, long stride_out, long token_out,
+                                       const struct iqk_fa_rows * rows, int first_token);
 
 // 0 (or GGML_AMX_ATTN_REUSE=0 in the environment): every token reads and converts all its rows. 1 = share them, -1 = as
 // the environment says
@@ -152,7 +163,9 @@ IQK_API void iqk_amx_tiles_end(void);
 // shared expert and in the other matrix products.
 // iqk_amx_phases_add: the ticks of the processor's clock that n phases took from phase `first` on, for n_tok tokens
 enum { IQK_AMX_ATTN_PHASES = 0, IQK_AMX_EXPERT_PHASES = 7, IQK_AMX_SHARED_PHASES = 11, IQK_AMX_MUL_PHASES = 15,
-       IQK_AMX_INDEXER_PHASES = 18, IQK_AMX_INDEXER_FEW_PHASES = 21, IQK_AMX_N_PHASES = 24 };
+       IQK_AMX_INDEXER_PHASES = 18, IQK_AMX_INDEXER_FEW_PHASES = 21,
+       // not through the tiles, but told in the same way: the attention of a few tokens (fa_grid_run in iqk_flash_attn.cpp)
+       IQK_FA_LISTED_PHASES = 24, IQK_FA_SEEN_PHASES = 29, IQK_AMX_N_PHASES = 34 };
 IQK_API int  iqk_amx_phases_on(void);
 IQK_API void iqk_amx_phases_add(int first, const uint64_t * ticks, int n, long n_tok);
 IQK_API void iqk_amx_phases_report(void);

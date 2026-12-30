@@ -84,6 +84,9 @@
 #              - GGML_HC_JOIN=0 écrit les flux des hyper-connexions de tout un lot avant de les relire, comme jusqu'à
 #                rhel8-b5491, au lieu de faire les deux ensemble, 32 tokens à la fois : mêmes résultats au bit près ; se
 #                voit à la lecture (HC_POST et HC_PROJ, ou HC_POST + HC_PROJ)
+#              - GGML_ROPE_JOIN=0, avec GGML_AMX_ATTN=1 : les rotations avant et après l'attention d'un lot sont des opérations à
+#                part, comme jusqu'à rhel8-b5493, au lieu d'être faites dans l'attention, token par token : mêmes résultats au
+#                bit près (ROPE et ROPE_BACK, ou ROPE + FLASH_ATTN_EXT + ROPE_BACK, à la lecture)
 #              - GGML_HC_PARTS=0 : les hyper-connexions des tokens qui s'écrivent ajoutent leurs dernières valeurs ligne par
 #                ligne, comme jusqu'à rhel8-b5492, au lieu de toutes les lignes à la fois ; GGML_SHARE_NORMS=0 : le thread 0
 #                calcule seul les normes d'un brouillon, au lieu d'un thread par token. Mêmes résultats au bit près
@@ -230,7 +233,7 @@ if [ "$RAPIDE" = 1 ]; then
     ESSAIS=${ESSAIS:-2}
     LECTURES=${LECTURES:-1}
 fi
-VARS=${VARS-GGML_AMX=0 GGML_AMX_ATTN=1 UBATCH=512 UBATCH=4096 GGML_INDEXER_512=0 GGML_FA_ROW_GROUPS=-1 GGML_LAZY_CONCAT=0 GGML_FA_SKIP_MASKED=0 GGML_SHARE_ROWS=0 GGML_HC_PROJ=0 GGML_SERIAL_NODES=0 IQK_PREFETCH=0 GGML_NUMA_BARRIER=0 GGML_INDEXER_PAR=0 GGML_INDEXER_AMX=0 GGML_INDEXER_ROUGH=0 GGML_AMX_EXPERTS=0 GGML_EXPERT_PIECES=32 GGML_AMX_MUL=0 GGML_AMX_MUL=1 GGML_AMX_SHARED_EXPERT=0 GGML_HC_BATCH=0 GGML_HC_JOIN=0 GGML_HC_PARTS=0 GGML_SHARE_NORMS=0 LLAMA_CKPT_THREADS=1 GGML_SHARE_SLICES=0 GGML_EXPERT_RUNS=0 GGML_READ_AHEAD=0 GGML_AHEAD_EXPERTS=0 LLAMA_GRAPH_SLOTS=0 LLAMA_REPLAY_BOUNDARY=0 LLAMA_REPLAY_LAST=0}
+VARS=${VARS-GGML_AMX=0 GGML_AMX_ATTN=1 UBATCH=512 UBATCH=4096 GGML_INDEXER_512=0 GGML_FA_ROW_GROUPS=-1 GGML_LAZY_CONCAT=0 GGML_FA_SKIP_MASKED=0 GGML_SHARE_ROWS=0 GGML_HC_PROJ=0 GGML_SERIAL_NODES=0 IQK_PREFETCH=0 GGML_NUMA_BARRIER=0 GGML_INDEXER_PAR=0 GGML_INDEXER_AMX=0 GGML_INDEXER_ROUGH=0 GGML_AMX_EXPERTS=0 GGML_EXPERT_PIECES=32 GGML_AMX_MUL=0 GGML_AMX_MUL=1 GGML_AMX_SHARED_EXPERT=0 GGML_HC_BATCH=0 GGML_HC_JOIN=0 GGML_ROPE_JOIN=0 GGML_HC_PARTS=0 GGML_SHARE_NORMS=0 LLAMA_CKPT_THREADS=1 GGML_SHARE_SLICES=0 GGML_EXPERT_RUNS=0 GGML_READ_AHEAD=0 GGML_AHEAD_EXPERTS=0 LLAMA_GRAPH_SLOTS=0 LLAMA_REPLAY_BOUNDARY=0 LLAMA_REPLAY_LAST=0}
 CONTEXTE=${CONTEXTE:-16000}
 CTX=${CTX:-131072}
 UBATCH=${UBATCH:-2048}
