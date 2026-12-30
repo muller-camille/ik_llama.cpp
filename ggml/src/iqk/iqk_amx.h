@@ -114,6 +114,13 @@ IQK_API void iqk_amx_tiles_end(void);
 //   from 128 tokens on      acc += sum(v*y) * (d_w*d_y)
 //   with fewer tokens       acc += sum((v + 12)*y) * (d_w*d_y),  acc_y += d_w * (d_y*sum(y)),  acc - 12*acc_y at the end
 
+// For the profile (GGML_PROFILE=1): where the time of the threads goes in the attention of a batch and in the experts.
+// iqk_amx_phases_add: the ticks of the processor's clock that n phases took from phase `first` on, for n_tok tokens
+enum { IQK_AMX_ATTN_PHASES = 0, IQK_AMX_EXPERT_PHASES = 7, IQK_AMX_N_PHASES = 11 };
+IQK_API int  iqk_amx_phases_on(void);
+IQK_API void iqk_amx_phases_add(int first, const uint64_t * ticks, int n, long n_tok);
+IQK_API void iqk_amx_phases_report(void);
+
 // The number of tokens from which on an expert goes through the tiles. 0 = never: iqk_amx_bf16() is 0, the processor
 // has no AMX-INT8, or GGML_AMX_EXPERTS=0 is in the environment (another number there replaces the usual one)
 IQK_API int iqk_amx_experts(void);

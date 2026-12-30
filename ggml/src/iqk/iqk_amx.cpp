@@ -24,6 +24,7 @@
 #if IQK_AMX_BUILD
 
 #include <cpuid.h>
+#include <ctime>
 #include <immintrin.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -155,6 +156,35 @@ bool attn_reuse() {
 
 // the rows that the tokens read since the start, and those among them that were converted
 std::atomic<long> g_attn_listed{0}, g_attn_converted{0};
+void count_rows(long listed, long converted) {
+    g_attn_listed.fetch_add(listed, std::memory_order_relaxed);
+    g_attn_converted.fetch_add(converted, std::memory_order_relaxed);
+}
+
+// Where the time of the threads goes in the attention and in the experts, for GGML_PROFILE=1: ticks of the clock of the
+// processor, by phase, and how many tokens they are for
+const char * const k_phase_names[IQK_AMX_N_PHASES] = {
+    "lists of rows compared", "queries as tiles", "rows read and converted", "rows as tiles", "scores", "softmax", "sums and result",
+    "weights as tiles", "tokens as tiles", "products", "activation and result" };
+std::atomic<uint64_t> g_phase[IQK_AMX_N_PHASES], g_phase_tokens[2];
+std::atomic<uint64_t> g_clock_ticks{0}, g_clock_ns{0};   // both clocks, at the first call
+
+uint64_t clock_ns() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec*1000000000 + t.tv_nsec;
+}
+
+bool phases_on() {
+    static const bool on = [] {
+        const char * env = getenv("GGML_PROFILE");
+        if (!env || atoi(env) == 0) return false;
+        g_clock_ticks = __builtin_ia32_rdtsc();
+        g_clock_ns    = clock_ns();
+        return true;
+    }();
+    return on;
+}
 
 // What the weighted sum of a query row is multiplied by: 1 over the sum of its weights, the sink of the row
 // counted as the usual kernels count it. M: the largest score of the row, S: the sum of exp(score - M).
@@ -724,11 +754,22 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
         return listed;
     };
 
+    // what the profile says about the phases: the ticks since the last call go to one of them
+    const bool prof = iqk_amx_phases_on();
+    uint64_t ticks[7] = {}, last = prof ? __rdtsc() : 0;
+    const auto lap = [&] (int phase) {
+        if (!prof) return;
+        const uint64_t t = __rdtsc();
+        ticks[phase] += t - last;
+        last = t;
+    };
+
     long n_listed = 0, n_converted = 0;
     const __m512 vscale = _mm512_set1_ps(scale);
     configure_tiles();
     int  cur    = 0;
     bool listed = n_tok > 0 && plan(0, plans[1], plans[0]);
+    lap(0);
     for (int t = 0; t < n_tok; ++t) {
         AttnRows & now = plans[cur], & next = plans[1 - cur];
         float * out_t = (float *)((char *)out + (size_t)t*token_out);
@@ -747,6 +788,7 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
         for (int j = 0; j < nq; ++j) to_bf16((const float *)(qh + (size_t)j*stride_q), qb + (size_t)j*D, D);
         if (nq16 > nq) memset(qb + (size_t)nq*D, 0, (size_t)(nq16 - nq)*D*2);
         attn_query_tiles(qb, D, nqb, qt);
+        lap(1);
 
         for (int b = 0; b < nqb; ++b) {
             _mm512_storeu_ps(M + 16*b, _mm512_set1_ps(-INFINITY));
@@ -768,7 +810,9 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
                 }
                 rows[i] = copies + at*size_row;
             }
+            lap(2);
             attn_row_tiles(rows, nb, kt, vt + (size_t)kb*2*nb*1024);
+            lap(3);
             attn_scores(kt, qt, nb, nqb, s, nq16, now.missing + im, kb + 1 < nkb ? now.first[kb + 2] - im : 0);
             // the scores of the rows that are there, and the largest one of each query row
             for (int b = 0; b < nqb; ++b) {
@@ -781,18 +825,22 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
                 }
                 _mm512_storeu_ps(M + 16*b, vm);
             }
+            lap(4);
         }
         // the copies have done their work for this token: what the next one reads, whose rows come in meanwhile
         listed = t + 1 < n_tok && plan(t + 1, now, next);
         const int n_ahead = t + 1 < n_tok ? next.first[(next.n + 31)/32] : 0;
+        lap(0);
         attn_weights(st, nq16, nk, 2*nkb, nqb, M, S, pb, 64L*nkb);
         attn_factors(nq, M, S, sinks, f);
+        lap(5);
         attn_values(pb, 64L*nkb, vt, nkb, 2*nb, nq, f, out_t, stride_out, next.missing, n_ahead);
+        lap(6);
         cur = 1 - cur;
     }
     _tile_release();
-    g_attn_listed.fetch_add(n_listed, std::memory_order_relaxed);
-    g_attn_converted.fetch_add(n_converted, std::memory_order_relaxed);
+    count_rows(n_listed, n_converted);
+    if (prof) iqk_amx_phases_add(IQK_AMX_ATTN_PHASES, ticks, 7, n_tok);
 }
 
 void iqk_amx_flash_attn(int D, int nq, int n, const float * q, long stride_q, const void * kv, long stride_kv,
@@ -1178,6 +1226,35 @@ int iqk_amx_experts(void) {
     return experts_tokens();
 }
 
+int iqk_amx_phases_on(void) {
+    return phases_on();
+}
+
+void iqk_amx_phases_add(int first, const uint64_t * ticks, int n, long n_tok) {
+    for (int i = 0; i < n; ++i) g_phase[first + i].fetch_add(ticks[i], std::memory_order_relaxed);
+    g_phase_tokens[first == IQK_AMX_ATTN_PHASES ? 0 : 1].fetch_add(n_tok, std::memory_order_relaxed);
+}
+
+void iqk_amx_phases_report(void) {
+    if (!phases_on()) return;
+    const double us = 1e-3*(clock_ns() - g_clock_ns.load())/(double)(__builtin_ia32_rdtsc() - g_clock_ticks.load());   // of a tick
+    for (int k = 0; k < 2; ++k) {
+        const int first = k ? IQK_AMX_EXPERT_PHASES : IQK_AMX_ATTN_PHASES, end = k ? IQK_AMX_N_PHASES : IQK_AMX_EXPERT_PHASES;
+        const double tokens = (double)g_phase_tokens[k].load();
+        double all = 0;
+        for (int i = first; i < end; ++i) all += (double)g_phase[i].load();
+        if (all <= 0 || tokens <= 0) continue;
+        fprintf(stderr, "ggml_profile:\nggml_profile: %s through AMX, time of a thread, by phase:\n",
+                k ? "experts of a batch" : "attention of a batch");
+        fprintf(stderr, "ggml_profile:  %s   share  phase\n", k ? "us, a token of an expert, rows of one thread" : "us, a token in a layer");
+        for (int i = first; i < end; ++i) {
+            const double t = (double)g_phase[i].load();
+            fprintf(stderr, "ggml_profile: %10.3f  %5.1f%%  %s\n", us*t/tokens, 100*t/all, k_phase_names[i]);
+        }
+        fprintf(stderr, "ggml_profile: %10.3f  100.0%%  all\n", us*all/tokens);
+    }
+}
+
 long iqk_amx_experts_weights_size(int n, int n_rows) {
     return (long)k_x_block*(n/32)*(n_rows/16);
 }
@@ -1255,6 +1332,9 @@ void iqk_amx_attn_enable(int) {}
 void iqk_amx_attn_reuse(int) {}
 long iqk_amx_attn_rows(int) { return 0; }
 int  iqk_amx_experts(void) { return 0; }
+int  iqk_amx_phases_on(void) { return 0; }
+void iqk_amx_phases_add(int, const uint64_t *, int, long) {}
+void iqk_amx_phases_report(void) {}
 long iqk_amx_experts_weights_size(int, int) { return 0; }
 long iqk_amx_experts_tokens_size(int) { return 0; }
 void iqk_amx_experts_weights(int, int, const void *, long, int, int, void *) {}

@@ -562,6 +562,7 @@ extern "C" IQK_API void iqk_fa_report(void) {
                 "ggml_profile: from the token before; %llu nodes read the cache in its two parts, which were not put together\n",
                 1e-6*listed, 100.0*(listed - converted)/listed, (unsigned long long)fa_n_two_parts_tiles.load());
     }
+    iqk_amx_phases_report();
     static const char * names[k_fa_n_ways] = {
         "rows in view read in place", "rows in view read in place, nothing asked for in advance",
         "rows of the index lists gathered", "rows of the index lists gathered, nothing asked for in advance" };

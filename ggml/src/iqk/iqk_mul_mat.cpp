@@ -1185,6 +1185,21 @@ void expert_amx(int n, int Ny, int first_x, int nrc_x, const char * A, const cha
     char * w_up = f.data(), * w_gate = w_up + n_part*w_size, * tokens = w_gate + n_part*w_size;
     alignas(64) float out[k_rows*k_tok], act[k_rows*k_tok];
 
+    // what the profile says about the phases
+#if defined(__x86_64__)
+    const auto clock = [] { return (uint64_t)__rdtsc(); };
+#else
+    const auto clock = [] { return (uint64_t)0; };
+#endif
+    const bool prof = iqk_amx_phases_on();
+    uint64_t ticks[4] = {}, last = prof ? clock() : 0;
+    const auto lap = [&] (int phase) {
+        if (!prof) return;
+        const uint64_t t = clock();
+        ticks[phase] += t - last;
+        last = t;
+    };
+
     for (int ix0 = 0; ix0 < nrc_x; ix0 += x_step) {
         const int last_x = std::min(nrc_x, ix0 + x_step);
         for (int ix = ix0; ix < last_x; ix += k_rows) {
@@ -1193,23 +1208,28 @@ void expert_amx(int n, int Ny, int first_x, int nrc_x, const char * A, const cha
             if (Agate) iqk_amx_experts_weights(n, nx, Agate + (first_x + ix)*strideA, strideA, offset, pf, w_gate + at);
             iqk_amx_experts_weights(n, nx, A + (first_x + ix)*strideA, strideA, offset, pf, w_up + at);
         }
+        lap(0);
         for (int iy = 0; iy < Ny; iy += k_tok) {
             const int ny = std::min(k_tok, Ny - iy);
             const char * rows[k_tok];
             for (int k = 0; k < ny; ++k) rows[k] = info.src1_row(iy + k);
             iqk_amx_experts_tokens(n, ny, rows, tokens);
+            lap(1);
             for (int ix = ix0; ix < last_x; ix += k_rows) {
                 const int    nx = std::min(k_rows, last_x - ix);
                 const size_t at = (ix - ix0)/k_rows*w_size;
                 if (Agate) {
                     iqk_amx_experts_product(n, nx, ny, w_gate + at, tokens, offset, out);
+                    lap(2);
                     for (int k = 0; k < ny; ++k) {
                         float x[k_rows];
                         for (int g = 0; g < nx/16; ++g) memcpy(x + 16*g, out + 256*g + 16*k, 16*sizeof(float));
                         MulMat::finish_gate(op, nx, x, act + k_rows*k, gate_b ? gate_b + first_x + ix : nullptr, limit, situ_beta);
                     }
+                    lap(3);
                 }
                 iqk_amx_experts_product(n, nx, ny, w_up + at, tokens, offset, out);
+                lap(2);
                 for (int k = 0; k < ny; ++k) {
                     float * result = info.dst_row(iy + k) + ix;
                     for (int g = 0; g < nx/16; ++g) memcpy(result + 16*g, out + 256*g + 16*k, 16*sizeof(float));
@@ -1217,9 +1237,11 @@ void expert_amx(int n, int Ny, int first_x, int nrc_x, const char * A, const cha
                         MulMat::finish_up(op, nx, result, act + k_rows*k, up_b ? up_b + first_x + ix : nullptr, limit, situ_beta_linear);
                     }
                 }
+                lap(3);
             }
         }
     }
+    if (prof) iqk_amx_phases_add(IQK_AMX_EXPERT_PHASES, ticks, 4, Ny);
 }
 
 }

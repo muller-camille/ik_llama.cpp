@@ -2,6 +2,7 @@
 // against the plain way through all the cells: the same cells, the same count of used ones, the same first free cell.
 // And the refused tokens of a draft in a large context: how many cells it looks at.
 
+#include "../src/llama-arch.h"
 #include "../src/llama-context.h"
 
 #include <algorithm>
@@ -112,8 +113,11 @@ int main() {
         }
     }
 
-    // a conversation of 300,000 tokens in 1,048,576 cells, then drafts whose last tokens are refused
+    // A conversation of 300,000 tokens in 1,048,576 cells, then drafts whose last tokens are refused, in a cache of the
+    // kind that DeepSeek-V4.1 has
     llama_kv_cache c;
+    c.recurrent = llm_arch_is_recurrent(LLM_ARCH_DEEPSEEK41);
+    c.hybrid    = llm_arch_is_hybrid(LLM_ARCH_DEEPSEEK41);
     resize(c, 1 << 20);
     append(c, 0, 300000, 0, { 0 });
     uint32_t seen = 0, most = 0;

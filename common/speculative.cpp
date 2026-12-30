@@ -2702,6 +2702,7 @@ bool common_speculative_checkpoint_restore(
     }
 
     const int step = (int) ids.size() - 1;
+    int64_t t_prof = ggml_profile_since(nullptr, 0);
     const enum llama_spec_ckpt_restore_result restore_result = llama_spec_ckpt_restore_ex(
             ctx, spec_ckpt, seq_id, ckpt.n_past, ckpt.mode == LLAMA_SPEC_CKPT_PER_STEP ? step : 0);
     if (restore_result == LLAMA_SPEC_CKPT_RESTORE_FAILED) {
@@ -2710,6 +2711,7 @@ bool common_speculative_checkpoint_restore(
         return false;
     }
 
+    t_prof = ggml_profile_since("   of which: refused tokens out of the cells, state of the compressors", t_prof);
     if (restore_result == LLAMA_SPEC_CKPT_RESTORE_DIRECT) {
         if (ckpt.sampler != nullptr && sampler_dst != nullptr) {
             common_sampler_clone(ckpt.sampler, sampler_dst);
@@ -2719,6 +2721,7 @@ bool common_speculative_checkpoint_restore(
                 common_sampler_accept(sampler_dst, ctx, id, true);
             }
         }
+        t_prof = ggml_profile_since("   of which: the sampler back, and the tokens that were kept", t_prof);
 
         if (common_speculative_has_target_features(spec) && !mtp_hidden_state_pre.empty()) {
             if (!common_speculative_commit_accepted_hidden_rows(
@@ -2735,6 +2738,7 @@ bool common_speculative_checkpoint_restore(
                         __func__, (int) seq_id);
             }
         }
+        ggml_profile_since("   of which: rows of the model for the drafter", t_prof);
 
         LOG_DBG("%s: seq_id=%d per-step restore: step=%d (rejected %d drafts)\n",
                 __func__, (int) seq_id, step, (int) (n_draft - (ids.size() - 1)));
@@ -2869,7 +2873,9 @@ bool common_speculative_commit(
         }
     }
 
+    const int64_t t_prof = ggml_profile_since(nullptr, 0);
     llama_kv_cache_seq_rm(ctx, seq_id, pos_base + (llama_pos) (ids.size() - 1), -1);
+    ggml_profile_since("   of which: nothing refused, the cells looked at all the same", t_prof);
     common_speculative_checkpoint_discard(ckpt, ctx);
     return true;
 }

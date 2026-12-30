@@ -182,8 +182,9 @@ struct llama_kv_cache {
     // left without a sequence is free. Returns the first cell that was freed, size if there is none.
     // n_seen: how many cells were gone through, for the test
     uint32_t cells_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1, bool reset_src, uint32_t * n_seen = nullptr) {
-        // the cells of a recurrent model are states of sequences, whose positions are written in other places
-        const bool     bounded = !recurrent && !hybrid;
+        // The cells of a recurrent model are states of sequences, whose positions are written in other places. In a hybrid
+        // cache, which is what DeepSeek-V4 has, a cell is a token.
+        const bool     bounded = !recurrent;
         const uint32_t n_block = (size + pos_block - 1)/pos_block;
         if (bounded && pos_bound.size() != n_block) {
             pos_bound.assign(n_block, std::numeric_limits<llama_pos>::max());

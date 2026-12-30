@@ -436,8 +436,37 @@ After a short prompt it generates 27.10 tokens/s (24.36, 30.50), a step of 75.0 
 
 - **The reading gains 9.0%**, with the same text. The figure computed beforehand was 14 to 23%, for experts 1.5 to 2 times as fast; they are 1.36 times as fast, up and gate 1.42 and down 1.26. For the down matrices a thread has 160 rows, and wrote the same tokens for the tiles three times; the releases after this one write them once. Since `rhel8-b5459` the reading of this text went from 348.7 to 547.8 tokens/s, 57% more, in 582 s instead of 915.
 - **The graphs kept side by side** save 1.1 ms of building at each step, and the step was 0.5 ms shorter.
-- **5.2 ms of each step go through the cells of the cache.** The profile now reports what is done outside the graphs, and one line of it was large: removing the refused tokens of a draft went through all the cells of the context, used or not, 67 MB with `CTX=1048576`. It depends on `CTX` and not on the length of the conversation: 5.2 ms after a short prompt too. The runs of `rhel8-b5472` and `rhel8-b5474` above were asked for with `CTX=524288`, half as many cells, so their steps cannot be compared with these. The releases after this one only go through the blocks of cells that can hold these tokens.
+- **5.2 ms of each step go through the cells of the cache.** The profile now reports what is done outside the graphs, and one line of it was large: removing the refused tokens of a draft went through all the cells of the context, used or not, 67 MB with `CTX=1048576`. It depends on `CTX` and not on the length of the conversation: 5.2 ms after a short prompt too. The runs of `rhel8-b5472` and `rhel8-b5474` above were asked for with `CTX=524288`, half as many cells, so their steps cannot be compared with these. `rhel8-b5481` was meant to end this and did not, see below.
 - What is left of a batch: the experts 30%, the attention 19%, the indexer 10%.
+
+## `rhel8-b5481`: hyper-connections, attention rows, sums of a draft
+
+30 Dec, the settings of the run before (32 threads, DSpark, `GGML_AMX_ATTN=1`, `CONTEXTE=400000`, `CTX=1048576`), 5 tries, the long text read once.
+
+| | `rhel8-b5477` | `rhel8-b5481` |
+|---|---|---|
+| Text of 318,961 tokens read, tokens/s | 547.8 | 588.6 |
+| Time to read it | 582 s | 542 s |
+| Generated after it, tokens/s (lowest, highest try) | 24.23 (22.80, 25.50) | 24.33 (22.81, 25.53) |
+| A step of the draft | 90.4 ms | 90.1 ms |
+| Generated after a short prompt | 27.10 (24.36, 30.50) | 27.19 (24.37, 29.97) |
+| A step of the draft | 75.0 ms | 74.7 ms |
+| Fingerprints, short and long | `37f9babf3536`, `51a083bb7e78` | the same |
+
+A batch of 2048 tokens:
+
+| Part of a batch | `rhel8-b5477` | `rhel8-b5481` |
+|---|---|---|
+| The norm, product and collapse of the hyper-connections | 277 ms | 130 ms |
+| Down of the experts | 435 ms | 368 ms |
+| Up and gate of the experts | 669 ms | 668 ms |
+| The gate that picks the experts | 77 ms | 50 ms |
+| The attention | 693 ms | 684 ms |
+| The whole batch | 3647 ms | 3389 ms |
+
+- **The reading gains 7.4%**, with the same texts. Since `rhel8-b5459` the reading of this text went from 348.7 to 588.6 tokens/s, 69% more, in 542 s instead of 915.
+- **The attention of a large batch did not get faster**, although a thread took over 48% of the rows from the token before and the cache is no longer copied. So neither the reading of the rows nor the copy is what takes its time. In small batches the copy was: with 10 tokens the attention of a layer takes 0.3 ms instead of 3.5. The releases after this one say in the profile where the time of this node goes, phase by phase.
+- **The draft steps did not get shorter.** The sums shared by the threads give 0.3 ms. The 5.2 ms for the refused tokens are still there: the cache of DeepSeek-V4.1 is of the kind the engine calls hybrid, and the change left these caches out. The releases after this one include them.
 
 ## Where the time goes
 
