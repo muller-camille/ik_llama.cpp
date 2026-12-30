@@ -146,7 +146,7 @@ static void compare(const std::string & what, const std::vector<ggml_cgraph *> &
             const char * p = (const char *) result->data;
             if (ref.empty()) { ref.assign(p, p + ggml_nbytes(result)); continue; }
             const bool ok = memcmp(ref.data(), p, ref.size()) == 0;
-            printf("    %-52s %s\n", w.name.c_str(), ok ? "the same results" : "OTHER RESULTS");
+            printf("    %-72s %s\n", w.name.c_str(), ok ? "the same results" : "OTHER RESULTS");
             n_other_results += !ok;
         }
         return;
@@ -171,23 +171,50 @@ static void compare(const std::string & what, const std::vector<ggml_cgraph *> &
     fflush(stdout);
 }
 
+// Where the threads keep their data, and how far ahead the tiles ask for it: the ways that every comparison has
+static void at_hand(bool large_pages, int ahead) {
+    iqk_amx_enable(1);
+    iqk_amx_large_pages(large_pages);
+    iqk_amx_tiles_ahead(ahead);
+}
+
+static void add_at_hand(std::vector<way> & ways, const std::function<void()> & usual, bool same = true, const std::string & what = "") {
+    ways.push_back({ what + "as in use", [=] { at_hand(true, 0); usual(); }, same });
+    ways.push_back({ what + "pages of 4 kB, as up to rhel8-b5495 (GGML_AMX_LARGE_PAGES=0)", [=] { at_hand(false, 0); usual(); }, same });
+    for (int ahead : { 1, 2, 4 }) {
+        ways.push_back({ what + "tiles asked for " + std::to_string(ahead) + " ahead (GGML_AMX_TILES_AHEAD=" + std::to_string(ahead) + ")",
+            [=] { at_hand(true, ahead); usual(); }, same });
+    }
+}
+
 // routed: the experts that the tokens pick, which can also take bf16 values; not the shared expert
 static std::vector<way> expert_ways(bool routed) {
     std::vector<way> ways;
-    const std::string usual = iqk_amx_expert_kernel(-1);
-    for (int k = 0; iqk_amx_expert_kernel(k); ++k) {
-        const std::string name = iqk_amx_expert_kernel(k);
-        ways.push_back({ name + (name == usual ? " (in use)" : ""), [k] { iqk_amx_enable(1); iqk_amx_experts16_enable(0); iqk_amx_expert_kernel(k); } });
+    add_at_hand(ways, [] { iqk_amx_experts16_enable(0); iqk_amx_expert_kernel(-1); });
+    // the others were no faster (rhel8-b5489): only their results are looked at
+    for (int k = 0; check && iqk_amx_expert_kernel(k); ++k) {
+        ways.push_back({ iqk_amx_expert_kernel(k), [k] { at_hand(true, 3); iqk_amx_experts16_enable(0); iqk_amx_expert_kernel(k); } });
     }
     ways.push_back({ "without AMX", [] { iqk_amx_enable(0); } });
     if (routed) {
         // other results, nearer to the exact ones
-        for (int depth : { 8, 16, 32 }) {
-            ways.push_back({ "bf16 values, " + std::to_string(32*depth) + " columns at a time" + (depth == 8 ? " (GGML_AMX_EXPERTS_BF16=1)" : ""),
-                [depth] { iqk_amx_enable(1); iqk_amx_experts16_enable(depth); }, false });
+        add_at_hand(ways, [] { iqk_amx_experts16_enable(8); }, false, "bf16 values: ");
+        for (int depth : { 16, 32 }) {
+            ways.push_back({ "bf16 values: " + std::to_string(32*depth) + " columns at a time instead of 256", [depth] { at_hand(true, 0); iqk_amx_experts16_enable(depth); }, false });
         }
     }
     return ways;
+}
+
+// as the environment says again
+static void usual_ways() {
+    iqk_amx_enable(-1);
+    iqk_amx_large_pages(-1);
+    iqk_amx_tiles_ahead(-1);
+    iqk_amx_experts16_enable(-1);
+    iqk_amx_expert_kernel(-1);
+    iqk_amx_mul_mode(-1);
+    iqk_amx_mul_blocks(0, 0);
 }
 
 static ggml_tensor * tensor(ggml_context * ctx, arena & mem, ggml_type type, int64_t n0, int64_t n1, int64_t n2 = 1) {
@@ -233,7 +260,7 @@ static void experts(bool up_gate) {
     ggml_tensor * node = up_gate ? ggml_moe_up_gate(ctx, w1, w2, x, ids, GGML_UNARY_OP_SILU) : ggml_mul_mat_id(ctx, w1, x, ids);
     ggml_cgraph * gf = graph_of(ctx, node, mem.take(ggml_nbytes(node)));
     compare(up_gate ? "experts, up and gate" : "experts, down", { gf }, expert_ways(true), node);
-    iqk_amx_experts16_enable(-1);
+    usual_ways();
     ggml_free(ctx);
 }
 
@@ -253,6 +280,7 @@ static void shared_expert() {
         graphs.push_back(graph_of(ctx, node, result));
     }
     compare("shared expert, up and gate", graphs, expert_ways(false), node);
+    usual_ways();
     ggml_free(ctx);
 }
 
@@ -274,22 +302,86 @@ static void matrix(const char * name, int n, int n_rows, int n_groups) {
         graphs.push_back(graph_of(ctx, node, result));
     }
     const auto with = [] (int mode, long w_bytes, int depth) {
-        return [=] { iqk_amx_enable(1); iqk_amx_mul_mode(mode); iqk_amx_mul_blocks(w_bytes, depth); };
+        return [=] { at_hand(true, 0); iqk_amx_mul_mode(mode); iqk_amx_mul_blocks(w_bytes, depth); };
     };
-    const std::vector<way> ways = {
-        { "in use",                                                             with(2, 0, 0) },
-        { "256 columns at a time, 1.25 MB of weights in the L2 cache (b5489)",  with(2, 5L << 18, 8) },
-        { "256 columns, 1.5 MB",                                                with(2, 3L << 19, 8) },
-        { "512 columns, 1.5 MB",                                                with(2, 3L << 19, 16) },
-        { "all the columns, 1.5 MB",                                            with(1, 3L << 19, 0) },
-        { "256 columns, 1.75 MB",                                               with(2, 7L << 18, 8) },
-        { "512 columns, 1.75 MB",                                               with(2, 7L << 18, 16) },
-        { "by rows, as up to rhel8-b5485",                                      with(0, 0, 0) },
-        { "without AMX",                                      [] { iqk_amx_enable(0); }, false },
-    };
+    std::vector<way> ways;
+    add_at_hand(ways, [] { iqk_amx_mul_mode(2); iqk_amx_mul_blocks(0, 0); });
+    ways.push_back({ "256 columns at a time, 1.5 MB of weights in the L2 cache", with(2, 3L << 19, 8) });
+    ways.push_back({ "512 columns, 1.5 MB",                                      with(2, 3L << 19, 16) });
+    ways.push_back({ "256 columns, 1.75 MB",                                     with(2, 7L << 18, 8) });
+    ways.push_back({ "512 columns, 1.75 MB",                                     with(2, 7L << 18, 16) });
+    if (check) ways.push_back({ "by rows, as up to rhel8-b5485",                 with(0, 0, 0) });
+    ways.push_back({ "without AMX", [] { iqk_amx_enable(0); }, false });
     compare(name, graphs, ways, node);
-    iqk_amx_mul_mode(-1);
-    iqk_amx_mul_blocks(0, 0);
+    usual_ways();
+    ggml_free(ctx);
+}
+
+// The attention of a batch of DeepSeek-V4.1 on the rows of its lists, with the rotations around it, and the two matrices that take what
+// it gives: 640 rows for each token, the 128 before it and 512 that are chosen, half of them those of the token before
+static void attention() {
+    const int D = 512, H = 64, G = 8, n_tok = check ? 70 : 2048, n_rows = check ? 900 : 40000, n_win = check ? 16 : 128, n_list = check ? 80 : 640, n_copies = check ? 1 : 3;
+    const int R = check ? 64 : 1024, n_out = check ? 320 : 5120;
+    iqk_amx_enable(1);
+    iqk_amx_attn_enable(1);
+    if (!iqk_amx_attn() || !iqk_amx_attn_fits(GGML_TYPE_F16, GGML_TYPE_F16, 1, D, D, 0.0f)) return;
+    arena mem;
+    ggml_context * ctx = new_context();
+    ggml_tensor * x = tensor(ctx, mem, GGML_TYPE_F32, D, H, n_tok), * k = tensor(ctx, mem, GGML_TYPE_F16, D, 1, n_rows);
+    ggml_tensor * pos = tensor(ctx, mem, GGML_TYPE_I32, n_tok, 1), * idx = tensor(ctx, mem, GGML_TYPE_I32, n_list, n_tok);
+    fill(x, 1);
+    fill(k, 2);
+    random_bits rnd(3);
+    std::vector<int32_t> chosen(n_list - n_win);
+    for (int t = 0; t < n_tok; ++t) {
+        ((int32_t *) pos->data)[t] = 1000 + t;
+        const int n_far = n_rows - n_tok - n_win;   // the rows further back than any window
+        for (auto & r : chosen) if (t == 0 || rnd()%2) r = rnd()%n_far;
+        std::vector<int32_t> l(chosen);
+        std::sort(l.begin(), l.end());
+        l.erase(std::unique(l.begin(), l.end()), l.end());
+        for (int i = 0; i < n_win; ++i) l.push_back(n_far + t + i);
+        l.resize(n_list, -1);
+        memcpy((int32_t *) idx->data + (size_t) t*n_list, l.data(), n_list*sizeof(int32_t));
+    }
+    const size_t att_bytes = (size_t) D*H*n_tok*sizeof(float), small = (size_t) R*G*n_tok*sizeof(float);
+    void * att = mem.take(att_bytes), * a_out = mem.take(small), * a_cont = mem.take(small), * result = mem.take((size_t) n_out*n_tok*sizeof(float));
+    ggml_tensor * node = nullptr;
+    std::vector<ggml_cgraph *> graphs;
+    for (int c = 0; c < n_copies; ++c) {
+        ggml_tensor * wa = tensor(ctx, mem, GGML_TYPE_Q8_0_R8, D*H/G, R, G), * wb = tensor(ctx, mem, GGML_TYPE_Q8_0_R8, R*G, n_out);
+        fill(wa, 5 + c);
+        fill(wb, 50 + c);
+        const auto view = [] (ggml_tensor * t) { t->data = (char *) t->view_src->data + t->view_offs; return t; };
+        const ggml_tensor * k0 = k;
+        ggml_tensor * kp = view(ggml_permute(ctx, const_cast<ggml_tensor *>(k0), 0, 2, 1, 3));
+        ggml_tensor * y = ggml_flash_attn_ext(ctx, view(ggml_permute(ctx, x, 0, 2, 1, 3)), kp, kp, nullptr, 0.05f, 0.0f, 0.0f);
+        y->data = att;
+        y->src[5] = idx;
+        y = view(ggml_reshape_3d(ctx, y, D, H, n_tok));
+        y = view(ggml_rope_ext_inplace(ctx, y, pos, nullptr, 64, 0, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f));
+        y->op = GGML_OP_ROPE_BACK;
+        y->op_params[15] = 1;
+        y->flags |= GGML_TENSOR_FLAG_READ_ONCE;
+        ggml_tensor * a = ggml_mul_mat(ctx, wa, view(ggml_permute(ctx, view(ggml_reshape_3d(ctx, y, D*H/G, G, n_tok)), 0, 2, 1, 3)));
+        a->data = a_out;
+        ggml_tensor * oa = ggml_cont_2d(ctx, view(ggml_permute(ctx, a, 0, 2, 1, 3)), R*G, n_tok);
+        oa->data = a_cont;
+        oa->flags |= GGML_TENSOR_FLAG_READ_ONCE;
+        node = ggml_mul_mat(ctx, wb, oa);
+        graphs.push_back(graph_of(ctx, node, result));
+    }
+    std::vector<way> ways;
+    add_at_hand(ways, [] { iqk_amx_results16_enable(1); });
+    ways.push_back({ "results as floats, as up to rhel8-b5495 (GGML_RESULTS_BF16=0)", [] { at_hand(true, 0); iqk_amx_results16_enable(0); } });
+    if (check && ggml_graph_n_results16(graphs[0]) != 2) {
+        printf("    the results are not written as bf16\n");
+        ++n_other_results;
+    }
+    compare("attention of 2048 tokens (GGML_AMX_ATTN=1), attn_output_a and attn_output_b", graphs, ways, node);
+    usual_ways();
+    iqk_amx_attn_enable(-1);
+    iqk_amx_results16_enable(-1);
     ggml_free(ctx);
 }
 
@@ -482,13 +574,14 @@ static void indexer() {
     for (int t = 0; t < n_tok; ++t) ((int32_t *) m->data)[t] = n_kv - (n_tok - t)/2;
     ggml_tensor * node = ggml_indexer_topk(ctx, k, q, w, m, nullptr, GGML_UNARY_OP_RELU, n_top, 0, false, nullptr);
     ggml_cgraph * gf = graph_of(ctx, node, mem.take(ggml_nbytes(node)));
-    const auto rough = [] (int on) { return [=] { iqk_amx_enable(1); iqk_indexer512_rough(on); }; };
     const int rounds = n_rounds;
     n_rounds = std::min(n_rounds, 5);   // a tenth of a second each
-    compare("indexer, 79744 rows", { gf }, {
-        { "one product first, in use",             rough(1) },
-        { "three products for every row (b5489)",  rough(0) },
-    }, node);
+    std::vector<way> ways;
+    add_at_hand(ways, [] { iqk_indexer512_rough(1); });
+    ways.push_back({ "three products for every row (b5489)", [] { at_hand(true, 0); iqk_indexer512_rough(0); } });
+    if (check) ways.push_back({ "the same, asked for 2 ahead", [] { at_hand(true, 2); iqk_indexer512_rough(0); } });
+    compare("indexer, 79744 rows", { gf }, ways, node);
+    usual_ways();
     n_rounds = rounds;
     iqk_indexer512_rough(-1);
     ggml_free(ctx);
@@ -538,8 +631,12 @@ int main(int argc, char ** argv) {
     matrix("attn_output_a, 8 times 1024 of 4096",  4096,  1024, 8);
     matrix("attn_output_b, 5120 rows of 8192",     8192,  5120, 1);
     matrix("ffn_down_shexp, 5120 rows of 2304",    2304,  5120, 1);
+    attention();
     streams();
     indexer();
+    long bytes = 0, large = 0;
+    iqk_amx_buffers_pages(&bytes, &large);
+    printf("working memory of the threads asked for in pages of 2 MB: %ld MB, given so: %ld MB\n", bytes >> 20, large >> 20);
     if (check) printf(n_other_results ? "%d way(s) give other results\n" : "all the ways give the same results\n", n_other_results);
     return n_other_results ? 1 : 0;
 }

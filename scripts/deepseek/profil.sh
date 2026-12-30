@@ -87,6 +87,14 @@
 #              - GGML_HC_JOIN=0 écrit les flux des hyper-connexions de tout un lot avant de les relire, comme jusqu'à
 #                rhel8-b5491, au lieu de faire les deux ensemble, 32 tokens à la fois : mêmes résultats au bit près ; se
 #                voit à la lecture (HC_POST et HC_PROJ, ou HC_POST + HC_PROJ)
+#              - hors de la liste : GGML_AMX_TILES_AHEAD=2 fait demander d'avance leurs données aux noyaux AMX d'un lot ; la
+#                distance à essayer est la plus rapide de llama-amx-bench ; même texte
+#              - GGML_AMX_LARGE_PAGES=0 : ce que les threads gardent sous la main pour AMX dans des pages de 4 ko au lieu de
+#                2 Mo, comme jusqu'à rhel8-b5495 ; même texte
+#              - GGML_RESULTS_BF16=0, avec GGML_AMX_ATTN=1 : les résultats de l'attention d'un lot écrits en 32 bits, comme
+#                jusqu'à rhel8-b5495 (FLASH_ATTN_EXT, attn_output_a, CONT et attn_output_b, à la lecture) ; même texte
+#              - LLAMA_LOGITS_IN_PLACE=0 et LLAMA_DRAFT_ROWS=0 : le travail d'un seul thread entre les graphes d'un pas du
+#                drafter, comme jusqu'à rhel8-b5495 (lignes « results taken » et « how sure the drafter is ») ; même texte
 #              - GGML_ROPE_JOIN=0, avec GGML_AMX_ATTN=1 : les rotations avant et après l'attention d'un lot sont des opérations à
 #                part, comme jusqu'à rhel8-b5493, au lieu d'être faites dans l'attention, token par token : mêmes résultats au
 #                bit près (ROPE et ROPE_BACK, ou ROPE + FLASH_ATTN_EXT + ROPE_BACK, à la lecture)

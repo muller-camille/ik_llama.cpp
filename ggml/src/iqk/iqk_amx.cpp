@@ -14,6 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 #if defined(__x86_64__) && defined(__linux__) && defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11
 #define IQK_AMX_BUILD 1
@@ -26,6 +28,7 @@
 #include <cpuid.h>
 #include <ctime>
 #include <immintrin.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -87,30 +90,116 @@ bool enabled() {
     return on && forced != 0;
 }
 
+// The working memory of the threads in pages of 2 MB. What a thread keeps at hand for the tiles is meant to stay in its L2 cache,
+// 1.5 MB of the 2. In pages of 4 kB, which lie anywhere in the memory, it need not fit: where a part of the cache gets more of
+// these pages than it has room for, they take each other's place each time they are gone through. A single large page fills
+// the cache evenly, and is found at once. The results are the same.
+// GGML_AMX_LARGE_PAGES=0 in the environment: pages of 4 kB, as before.
+constexpr size_t k_large_page = (size_t)2 << 20;
+constexpr size_t k_large_from = (size_t)64 << 10;    // smaller buffers stay as they are
+
+std::atomic<int> g_large_pages{-1};
+
+bool large_pages() {
+    static const bool on = [] { const char * env = getenv("GGML_AMX_LARGE_PAGES"); return !(env && env[0] == '0'); }();
+    const int set = g_large_pages.load(std::memory_order_relaxed);
+    return set >= 0 ? set != 0 : on;
+}
+
+// those that were asked for in large pages, for iqk_amx_buffers_pages()
+struct LargeBuffer { char * p; size_t size; };
+// never destroyed: a thread may end after everything else
+std::mutex & large_mutex() { static auto * m = new std::mutex; return *m; }
+std::vector<LargeBuffer> & large_buffers() { static auto * v = new std::vector<LargeBuffer>; return *v; }
+
+struct Buffer {
+    char * p = nullptr;
+    size_t size = 0;
+    void * mapped = nullptr;     // where p is a part of a mapping: all of it
+    size_t mapped_size = 0;
+    const bool large;            // to be asked for in large pages, whether they are given or not
+
+    explicit Buffer(bool large) : large(large) {}
+    Buffer(const Buffer &) = delete;
+
+    void release() {
+        if (mapped) {
+            {
+                std::lock_guard<std::mutex> lock(large_mutex());
+                auto & all = large_buffers();
+                for (size_t i = 0; i < all.size(); ++i) if (all[i].p == p) { all[i] = all.back(); all.pop_back(); break; }
+            }
+            munmap(mapped, mapped_size);
+        } else {
+            free(p);
+        }
+        p = nullptr; size = 0; mapped = nullptr; mapped_size = 0;
+    }
+
+    bool map(size_t want) {
+        // what surrounds the pages cannot be used, so that they are a mapping of their own in /proc/self/smaps
+        want = (want + k_large_page - 1) & ~(k_large_page - 1);
+        const size_t all = want + 2*k_large_page;
+        void * m = mmap(nullptr, all, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (m == MAP_FAILED) return false;
+        char * from = (char *)(((uintptr_t)m + k_large_page) & ~(uintptr_t)(k_large_page - 1));
+        if (mprotect(from, want, PROT_READ | PROT_WRITE) != 0) {
+            munmap(m, all);
+            return false;
+        }
+        madvise(from, want, MADV_HUGEPAGE);
+        // on the memory of the processor that this thread runs on, also under numactl --interleave: MPOL_PREFERRED without a node
+        (void)!syscall(SYS_mbind, from, want, 1, nullptr, 0, 0);
+        p = from; size = want; mapped = m; mapped_size = all;
+        std::lock_guard<std::mutex> lock(large_mutex());
+        large_buffers().push_back({ p, size });
+        return true;
+    }
+    ~Buffer() { release(); }
+};
+
 // The buffers of a thread: the converted weights, a zero-padded copy of the last tokens when they are not 32,
 // and the results of a tile product that does not go straight to its place.
 struct Buffers {
-    char * w = nullptr; size_t w_size = 0;
-    char * a = nullptr; size_t a_size = 0;
-    char * f = nullptr; size_t f_size = 0;   // all that the attention of a token needs
-    char * o = nullptr; size_t o_size = 0;   // the order of the tokens of a product
-    ~Buffers() { free(w); free(a); free(f); free(o); }
+    Buffer w;
+    Buffer a;
+    Buffer f;   // all that the attention of a token needs
+    Buffer o;   // the order of the tokens of a product
+    explicit Buffers(bool large) : w(large), a(large), f(large), o(large) {}
 };
 
+// Both kinds are kept, for llama-amx-bench, which goes from one to the other: what is not used takes no memory.
 Buffers & buffers() {
-    thread_local Buffers b;
-    return b;
+    thread_local Buffers small(false), large(true);
+    return large_pages() ? large : small;
 }
 
-char * grow(char *& p, size_t & have, size_t want) {
-    if (have < want) {
-        free(p);
-        want = (want + 4095) & ~(size_t)4095;
-        p = (char *)aligned_alloc(4096, want);
-        GGML_ASSERT(p);
-        have = want;
+char * grow(Buffer & b, size_t want) {
+    if (b.size < want) {
+        b.release();
+        if (!b.large || want < k_large_from || !b.map(want)) {
+            want = (want + 4095) & ~(size_t)4095;
+            b.p = (char *)aligned_alloc(4096, want);
+            GGML_ASSERT(b.p);
+            b.size = want;
+        }
     }
-    return p;
+    return b.p;
+}
+
+// How many blocks of 32 columns ahead the tile kernels ask for the weights and the tokens to come into the L1 cache, and for
+// the place of the results: GGML_AMX_TILES_AHEAD, 0 = not at all. The results are the same.
+constexpr int k_tiles_ahead = 0;
+std::atomic<int> g_tiles_ahead{-1};
+
+int tiles_ahead() {
+    static const int env_ahead = [] {
+        const char * env = getenv("GGML_AMX_TILES_AHEAD");
+        const int want = env && *env ? atoi(env) : k_tiles_ahead;
+        return want < 0 ? 0 : want > 16 ? 16 : want;
+    }();
+    const int set = g_tiles_ahead.load(std::memory_order_relaxed);
+    return set >= 0 ? set : env_ahead;
 }
 
 constexpr int k_expert_tokens = 16;   // tokens of an expert from which on it goes through the tiles
@@ -346,7 +435,7 @@ MulPlan mul_plan(long nx, long ny, long ne00, int nth, int n_nodes) {
 }
 
 #pragma GCC push_options
-#pragma GCC target("avx512f,avx512bw,avx512dq,avx512vl,avx512bf16,amx-tile,amx-bf16,amx-int8")
+#pragma GCC target("avx512f,avx512bw,avx512dq,avx512vl,avx512bf16,amx-tile,amx-bf16,amx-int8,prfchw")
 
 #define IQK_AMX_INLINE inline __attribute__((always_inline))
 
@@ -359,6 +448,11 @@ struct alignas(64) TileConfig {
     uint16_t colsb[16];
     uint8_t  rows[16];
 };
+
+// n cache lines into the L1 cache
+IQK_AMX_INLINE void ask_for(const char * p, int n) {
+    for (int i = 0; i < n; ++i) _mm_prefetch(p + 64*i, _MM_HINT_T0);
+}
 
 // 8 tiles of 16 rows of 64 bytes
 __attribute__((noinline))
@@ -461,8 +555,10 @@ void product_32x32(const char * a, long a_stride, const char * w0, const char * 
 
 // The same with tokens that were packed, and sums that come from one place and go to another. a: for each block of 32
 // columns the 32 tokens one after the other, 64 bytes each. from: the sums so far, or nullptr for zeros.
+// ahead: see tiles_ahead(). next: the first of the two panels of the product after this one, as far from the second as here.
 __attribute__((noinline))
-void product_packed(const char * a, const char * w0, const char * w1, int nb, const float * from, long from_stride, float * to, long to_stride) {
+void product_packed(const char * a, const char * w0, const char * w1, int nb, const float * from, long from_stride, float * to, long to_stride,
+                    int ahead, const char * next) {
     if (from) {
         const long fs = from_stride*(long)sizeof(float);
         _tile_loadd(4, from, fs);
@@ -475,7 +571,22 @@ void product_packed(const char * a, const char * w0, const char * w1, int nb, co
         _tile_zero(6);
         _tile_zero(7);
     }
+    // the rows of the result, which come from the memory where they are not in the buffer of the sums: some of them per block
+    const int  rows_step = ahead > 0 && to_stride != 32 ? (32 + nb - 1)/nb : 0;
+    const long panel     = w1 - w0;
+    int row = 0;
     for (int ib = 0; ib < nb; ++ib) {
+        if (ahead > 0) {
+            const int    at = ib + ahead;
+            const char * w  = at < nb ? w0 + 1024*(size_t)at : next + 1024*(size_t)(at - nb);
+            ask_for(w, 16);
+            ask_for(w + panel, 16);
+            if (at < nb) ask_for(a + 2048*(size_t)at, 32);
+            for (const int last = row + rows_step < 32 ? row + rows_step : 32; row < last; ++row) {
+                __builtin_prefetch(to + (size_t)row*to_stride, 1, 3);
+                __builtin_prefetch(to + (size_t)row*to_stride + 16, 1, 3);
+            }
+        }
         _tile_loadd(0, a + 2048*(size_t)ib, 64);
         _tile_loadd(1, a + 2048*(size_t)ib + 1024, 64);
         _tile_loadd(2, w0 + 1024*(size_t)ib, 64);
@@ -534,8 +645,8 @@ void product(long x0, long x1, long t0, long t1, long ne00, const char * A, long
     const long rows  = ((x1 - x0 + nblk - 1)/nblk + 31) & ~31L;
 
     auto & buf = buffers();
-    char * w   = grow(buf.w, buf.w_size, (size_t)rows*kc*2);
-    char * pad = (t1 - t0)%32 ? grow(buf.a, buf.a_size, (size_t)32*kc*2) : nullptr;
+    char * w   = grow(buf.w, (size_t)rows*kc*2);
+    char * pad = (t1 - t0)%32 ? grow(buf.a, (size_t)32*kc*2) : nullptr;
     alignas(64) float tmp[32*32];
 
     for (long xb = x0; xb < x1; xb += rows) {
@@ -590,11 +701,12 @@ void product_by_plan(long x0, long x1, const int * lots, long n_lots, long ny, l
     const int  nb_max = (int)(plan.kc/32);
 
     auto & buf = buffers();
-    char * w   = grow(buf.w, buf.w_size, (size_t)rows*plan.kc*2);
+    char * w   = grow(buf.w, (size_t)rows*plan.kc*2);
     // the tokens at hand, packed, and their sums between two blocks of columns: 32 x 32 for each unit of 32 rows
-    char * packed = grow(buf.a, buf.a_size, (size_t)2048*nb_max + (size_t)4096*(rows/32));
+    char * packed = grow(buf.a, (size_t)2048*nb_max + (size_t)4096*(rows/32));
     float * acc   = (float *)(packed + (size_t)2048*nb_max);
 
+    const int  ahead = tiles_ahead();
     const bool prof = iqk_amx_phases_on();
     uint64_t ticks[3] = {}, last = prof ? __rdtsc() : 0;
     const auto lap = [&] (int phase) {
@@ -634,7 +746,9 @@ void product_by_plan(long x0, long x1, const int * lots, long n_lots, long ny, l
                             for (int i = 0; i < nt; ++i) memcpy(ac + 32*i, c + (size_t)i*stride_C, nx*sizeof(float));
                         }
                         float * to = final && whole ? c : ac;
-                        product_packed(packed + (size_t)2048*b0, w0, w1, n1, from, from == c ? stride_C : 32, to, to == c ? stride_C : 32);
+                        // after the last rows come the next blocks of columns of the first ones, or these again for the next tokens
+                        const char * next = u + 1 < nu ? w1 + (size_t)nb*1024 : final ? w : w + (size_t)1024*(b0 + n1);
+                        product_packed(packed + (size_t)2048*b0, w0, w1, n1, from, from == c ? stride_C : 32, to, to == c ? stride_C : 32, ahead, next);
                         if (final && !whole) {
                             for (int i = 0; i < nt; ++i) memcpy(c + (size_t)i*stride_C, ac + 32*i, nx*sizeof(float));
                         }
@@ -663,7 +777,7 @@ bool iqk_amx_mul_mat(long Nx, long Ny, long ne00, int typeA, const void * A, lon
         if (nx <= 0 || nt <= 0) return true;
         const long x1 = 32*(x + nx) < Nx ? 32*(x + nx) : Nx;
         auto & buf = buffers();
-        int * lots = (int *)grow(buf.o, buf.o_size, (size_t)((Ny + 31)/32)*sizeof(int));
+        int * lots = (int *)grow(buf.o, (size_t)((Ny + 31)/32)*sizeof(int));
         iqk_amx_token_order(Ny, 32, nth, lots);
         configure_tiles();
         product_by_plan(32*x, x1, lots + t, nt, Ny, ne00, (const char *)A, strideA, (const char *)B, strideB, C, stride_C, plan,
@@ -802,7 +916,7 @@ void attn_query_tiles(const uint16_t * qb, int D, int nqb, char * qt) {
 // The products of 32 rows with all the query rows: st[row*stride + query], stride in floats. Meanwhile the n_ahead rows
 // of the cache at ahead[] are asked for, one per step.
 __attribute__((noinline))
-void attn_scores(const char * kt, const char * qt, int nb, int nqb, float * st, long stride, const uint16_t * const * ahead, int n_ahead) {
+void attn_scores(const char * kt, const char * qt, int nb, int nqb, float * st, long stride, const uint16_t * const * ahead, int n_ahead, int tiles) {
     const long sb = stride*(long)sizeof(float);
     for (int b = 0; b < nqb; b += 2) {
         const bool   two = b + 1 < nqb;
@@ -816,6 +930,14 @@ void attn_scores(const char * kt, const char * qt, int nb, int nqb, float * st, 
             if (n_ahead > 0) {
                 attn_ask_for(*ahead++, nb, false);
                 --n_ahead;
+            }
+            if (tiles > 0) {   // past the last blocks of these queries come those of the next ones
+                ask_for(q0 + (size_t)(c + tiles)*1024, 16);
+                if (two) ask_for(q1 + (size_t)(c + tiles)*1024, 16);
+                if (c + tiles < nb) {
+                    ask_for(kt + (size_t)(c + tiles)*1024, 16);
+                    ask_for(kt + (size_t)(nb + c + tiles)*1024, 16);
+                }
             }
             _tile_loadd(0, kt + (size_t)c*1024, 64);
             _tile_loadd(1, kt + (size_t)(nb + c)*1024, 64);
@@ -886,7 +1008,7 @@ void attn_weights(const float * st, long stride, int nk, int ng, int nqb, const 
 // at ahead[] are asked for meanwhile, two per step.
 __attribute__((noinline))
 void attn_values(const char * pb, long pb_stride, const char * vt, int nkb, int nb16, int nq, const float * f,
-                 float * out, long stride_out, const uint16_t * const * ahead, int n_ahead) {
+                 float * out, long stride_out, const uint16_t * const * ahead, int n_ahead, int tiles) {
     alignas(64) float tmp[16*16];
     const int nqb = (nq + 15)/16;
     auto put = [&] (int q0, int d) {
@@ -908,6 +1030,10 @@ void attn_values(const char * pb, long pb_stride, const char * vt, int nkb, int 
             _tile_zero(7);
             for (int kb = 0; kb < nkb; ++kb) {
                 const char * v = vt + ((size_t)kb*nb16 + d)*1024;
+                if (tiles > 0) {   // after the last rows come the first ones, for the next 32 values
+                    const int at = kb + tiles;
+                    ask_for(at < nkb ? vt + ((size_t)at*nb16 + d)*1024 : vt + ((size_t)(at - nkb)*nb16 + d + 2)*1024, 32);
+                }
                 _tile_loadd(0, p0 + 64*kb, pb_stride);
                 _tile_loadd(2, v, 64);
                 _tile_loadd(3, v + 1024, 64);
@@ -959,6 +1085,7 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
     const int nqb  = (nq + 15)/16, nq16 = 16*nqb;
     const int n32  = (n + 31) & ~31;
     const bool keep = attn_reuse();
+    const int  tiles = tiles_ahead();
 
     // the buffers of this thread, all in one piece
     const auto   whole     = [] (size_t bytes) { return (bytes + 63) & ~(size_t)63; };
@@ -971,8 +1098,10 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
     const size_t size_st   = (size_t)n32*nq16*sizeof(float);
     const size_t size_pb   = (size_t)nq16*n32*2;
     const size_t size_msf  = (size_t)3*nq16*sizeof(float);
+    const bool   bf16      = rows_fn && rows_fn->bf16;
+    const size_t size_res  = bf16 ? (size_t)nq*D*sizeof(float) : 0;   // the result of a token before it is rounded
     auto & buf = buffers();
-    char * mem = grow(buf.f, buf.f_size, 2*size_plan + size_ints + (n32 + 1)*size_row + 2*size_q + size_kt + size_vt + size_st + size_pb + size_msf);
+    char * mem = grow(buf.f, 2*size_plan + size_ints + (n32 + 1)*size_row + 2*size_q + size_kt + size_vt + size_st + size_pb + size_msf + size_res);
     const auto take = [&mem] (size_t bytes) { char * p = mem; mem += bytes; return p; };
     AttnRows plans[2];
     for (auto & p : plans) {
@@ -995,6 +1124,7 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
     char * pb = take(size_pb);
     auto M    = (float *)take(size_msf);
     float * S = M + nq16, * f = S + nq16;
+    float * res = (float *)take(size_res);
 
     // What token t reads, given what the token before it did: false if its list names no row
     const auto plan = [&] (int t, const AttnRows & before, AttnRows & now) {
@@ -1042,9 +1172,17 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
     int  cur    = 0;
     bool listed = n_tok > 0 && plan(0, plans[1], plans[0]);
     lap(0);
+    // what is left to do with the result of token t
+    const auto finish = [&] (int t, float * r, long stride) {
+        if (rows_fn && rows_fn->after) rows_fn->after(rows_fn->ctx_after, first_token + t, r, stride, nq);
+        if (!bf16) return;
+        char * to = (char *)out + (size_t)t*token_out;
+        for (int j = 0; j < nq; ++j) to_bf16((const float *)((const char *)r + (size_t)j*stride), (uint16_t *)(to + (size_t)j*(stride_out/2)), D);
+    };
     for (int t = 0; t < n_tok; ++t) {
         AttnRows & now = plans[cur], & next = plans[1 - cur];
-        float * out_t = (float *)((char *)out + (size_t)t*token_out);
+        float * out_t = bf16 ? res : (float *)((char *)out + (size_t)t*token_out);
+        const long stride_t = bf16 ? (long)D*(long)sizeof(float) : stride_out;
         const int nk = now.n, nkb = (nk + 31)/32;
         n_listed    += nk;
         n_converted += now.first[nkb];
@@ -1052,8 +1190,8 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
         if (rows_fn && rows_fn->before) rows_fn->before(rows_fn->ctx_before, first_token + t, (float *)const_cast<char *>(qh), stride_q, nq);
         if (nk == 0) {
             // a list without rows leaves the result as it is, one whose rows are all masked gives zeros
-            if (listed) for (int j = 0; j < nq; ++j) memset((char *)out_t + (size_t)j*stride_out, 0, D*sizeof(float));
-            if (rows_fn && rows_fn->after) rows_fn->after(rows_fn->ctx_after, first_token + t, out_t, stride_out, nq);
+            if (listed || bf16) for (int j = 0; j < nq; ++j) memset((char *)out_t + (size_t)j*stride_t, 0, D*sizeof(float));
+            finish(t, out_t, stride_t);
             listed = t + 1 < n_tok && plan(t + 1, now, next);
             cur = 1 - cur;
             continue;
@@ -1087,7 +1225,7 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
             lap(2);
             attn_row_tiles(rows, nb, kt, vt + (size_t)kb*2*nb*1024);
             lap(3);
-            attn_scores(kt, qt, nb, nqb, s, nq16, now.missing + im, kb + 1 < nkb ? now.first[kb + 2] - im : 0);
+            attn_scores(kt, qt, nb, nqb, s, nq16, now.missing + im, kb + 1 < nkb ? now.first[kb + 2] - im : 0, tiles);
             // the scores of the rows that are there, and the largest one of each query row
             for (int b = 0; b < nqb; ++b) {
                 __m512 vm = _mm512_loadu_ps(M + 16*b);
@@ -1108,8 +1246,8 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
         attn_weights(st, nq16, nk, 2*nkb, nqb, M, S, pb, 64L*nkb);
         attn_factors(nq, M, S, sinks, f);
         lap(5);
-        attn_values(pb, 64L*nkb, vt, nkb, 2*nb, nq, f, out_t, stride_out, next.missing, n_ahead);
-        if (rows_fn && rows_fn->after) rows_fn->after(rows_fn->ctx_after, first_token + t, out_t, stride_out, nq);
+        attn_values(pb, 64L*nkb, vt, nkb, 2*nb, nq, f, out_t, stride_t, next.missing, n_ahead, tiles);
+        finish(t, out_t, stride_t);
         lap(6);
         cur = 1 - cur;
     }
@@ -1160,7 +1298,7 @@ inline __m512 indexer_hsum16(const __m512 * v) {
 // 32 rows by 32 heads. k1, k2: the two parts of the keys, rows of d bf16. q1, q2: the two parts of the query, each
 // two panels of 16 heads. c: 32 x 32 results
 __attribute__((noinline))
-void indexer_dots(int d, const char * k1, const char * k2, const char * q1, const char * q2, float * c) {
+void indexer_dots(int d, const char * k1, const char * k2, const char * q1, const char * q2, float * c, int tiles) {
     const long   ks = 2L*d;                  // bytes of a row of keys
     const size_t qp = (size_t)32*d;          // bytes of a panel of 16 heads
     _tile_zero(4);
@@ -1169,6 +1307,13 @@ void indexer_dots(int d, const char * k1, const char * k2, const char * q1, cons
     _tile_zero(7);
     for (int ib = 0; ib < d/32; ++ib) {
         const size_t kb = (size_t)64*ib, qb = (size_t)1024*ib;
+        if (tiles > 0) {
+            const size_t at = qb + (size_t)1024*tiles;
+            ask_for(q1 + at, 16);
+            ask_for(q1 + qp + at, 16);
+            ask_for(q2 + at, 16);
+            ask_for(q2 + qp + at, 16);
+        }
         _tile_loadd(0, k2 + kb, ks);
         _tile_loadd(1, k2 + 16*ks + kb, ks);
         _tile_loadd(2, q1 + qb, 64);
@@ -1198,7 +1343,7 @@ void indexer_dots(int d, const char * k1, const char * k2, const char * q1, cons
 
 // the same with the first product alone
 __attribute__((noinline))
-void indexer_dots_rough(int d, const char * k1, const char * q1, float * c) {
+void indexer_dots_rough(int d, const char * k1, const char * q1, float * c, int tiles) {
     const long   ks = 2L*d;
     const size_t qp = (size_t)32*d;
     _tile_zero(4);
@@ -1207,6 +1352,10 @@ void indexer_dots_rough(int d, const char * k1, const char * q1, float * c) {
     _tile_zero(7);
     for (int ib = 0; ib < d/32; ++ib) {
         const size_t kb = (size_t)64*ib, qb = (size_t)1024*ib;
+        if (tiles > 0) {
+            ask_for(q1 + qb + (size_t)1024*tiles, 16);
+            ask_for(q1 + qp + qb + (size_t)1024*tiles, 16);
+        }
         _tile_loadd(0, k1 + kb, ks);
         _tile_loadd(1, k1 + 16*ks + kb, ks);
         _tile_loadd(2, q1 + qb, 64);
@@ -1334,7 +1483,7 @@ static inline void indexer_take_up(const float * c, const float * w, float * sco
 
 void iqk_amx_indexer_scores(int d, int n_head, const void * keys, int n_tok, const void * const * query, const float * const * w, float * const * score,
         int rough) {
-    const int    nc = (n_head + 31)/32, n = n_tok*nc, ahead = indexer_ahead();
+    const int    nc = (n_head + 31)/32, n = n_tok*nc, ahead = indexer_ahead(), tiles = tiles_ahead();
     const size_t qp = (size_t)32*d;
     const char * k1 = (const char *)keys, * k2 = k1 + (size_t)64*d;
     alignas(64) float c[k_indexer_ahead_max + 1][32*32];
@@ -1342,8 +1491,8 @@ void iqk_amx_indexer_scores(int d, int n_head, const void * keys, int n_tok, con
         if (i < n) {
             const int t = i/nc, ic = i%nc;
             const char * q1 = (const char *)query[t], * q2 = q1 + 2*nc*qp;
-            if (rough) indexer_dots_rough(d, k1, q1 + 2*ic*qp, c[i%(ahead + 1)]);
-            else       indexer_dots(d, k1, k2, q1 + 2*ic*qp, q2 + 2*ic*qp, c[i%(ahead + 1)]);
+            if (rough) indexer_dots_rough(d, k1, q1 + 2*ic*qp, c[i%(ahead + 1)], tiles);
+            else       indexer_dots(d, k1, k2, q1 + 2*ic*qp, q2 + 2*ic*qp, c[i%(ahead + 1)], tiles);
         }
         const int j = i - ahead;
         if (j >= 0) indexer_take_up(c[j%(ahead + 1)], w[j/nc] + 32*(j%nc), score[j/nc]);
@@ -1407,7 +1556,7 @@ IQK_AMX_INLINE void experts_add_block(const int32_t * sums, const char * w, cons
 
 template <int NT, bool offset, int AHEAD>
 __attribute__((noinline))
-void experts_16rows(int b0, int b1, const char * w, const char * y, const float * dy, const float * my, float * acc, float * accy) {
+void experts_16rows(int b0, int b1, const char * w, const char * y, const float * dy, const float * my, float * acc, float * accy, int tiles) {
     alignas(64) int32_t sums[2*AHEAD][256];
     __m512 a[NT];
     IQK_AMX_UNROLL
@@ -1416,6 +1565,10 @@ void experts_16rows(int b0, int b1, const char * w, const char * y, const float 
         if (i < b1) {
             const char * wi = w + (size_t)k_x_block*i + 64;
             const char * yi = y + (size_t)512*i;
+            if (tiles > 0) {
+                ask_for(wi - 64 + (size_t)k_x_block*tiles, k_x_block/64);
+                ask_for(yi + (size_t)512*tiles, 8);
+            }
             // two sets of tiles in turn, so that a block does not wait for the one before it
             if (i & 1) {
                 _tile_zero(1);
@@ -1444,7 +1597,7 @@ void experts_16rows(int b0, int b1, const char * w, const char * y, const float 
 template <int NT, bool offset>
 __attribute__((noinline))
 void experts_32rows(int b0, int b1, const char * w, const char * w1, const char * y, const float * dy, const float * my,
-                    float * acc, float * acc1, float * accy, float * accy1) {
+                    float * acc, float * acc1, float * accy, float * accy1, int tiles) {
     constexpr int RUN = 4;
     alignas(64) int32_t sums[2][2][RUN][256];
     const auto add = [&] (int r0, int r1, const int32_t (*from)[256], const char * wg, float * to) {
@@ -1461,6 +1614,12 @@ void experts_32rows(int b0, int b1, const char * w, const char * w1, const char 
         for (int i = r0; i < r1; ++i) {
             const size_t at = (size_t)k_x_block*i + 64;
             int32_t * s0 = sums[turn][0][i - r0], * s1 = sums[turn][1][i - r0];
+            if (tiles > 0) {
+                const size_t later = at - 64 + (size_t)k_x_block*tiles;
+                ask_for(w  + later, k_x_block/64);
+                ask_for(w1 + later, k_x_block/64);
+                ask_for(y + (size_t)512*(i + tiles), 8);
+            }
             if (i & 1) {
                 _tile_loadd(3, y + (size_t)512*i, 32);
                 _tile_zero(6);
@@ -1507,7 +1666,7 @@ void experts_product(int nb, int n_groups, const char * weights, const char * to
     const float * dy = (const float *)(tokens + (size_t)512*nb), * my = dy + (size_t)16*nb;
     alignas(64) float accy[k_x_groups*256];
     const ExpertKernel & kernel = expert_kernel();
-    const int depth = kernel.depth;
+    const int depth = kernel.depth, tiles = tiles_ahead();
     memset(out, 0, (size_t)256*n_groups*sizeof(float));
     if (offset) memset(accy, 0, (size_t)256*n_groups*sizeof(float));
     experts_tiles(NT);
@@ -1517,14 +1676,14 @@ void experts_product(int nb, int n_groups, const char * weights, const char * to
             const char * w = weights + (size_t)k_x_block*nb*g;
             float * o = out + 256*g, * oy = accy + 256*g;
             if (kernel.ahead == 0 && g + 1 < n_groups) {
-                experts_32rows<NT, offset>(b0, b1, w, w + (size_t)k_x_block*nb, tokens, dy, my, o, o + 256, oy, oy + 256);
+                experts_32rows<NT, offset>(b0, b1, w, w + (size_t)k_x_block*nb, tokens, dy, my, o, o + 256, oy, oy + 256, tiles);
                 ++g;
                 continue;
             }
             switch (kernel.ahead) {
-                case 2:  experts_16rows<NT, offset, 2>(b0, b1, w, tokens, dy, my, o, oy); break;
-                case 8:  experts_16rows<NT, offset, 8>(b0, b1, w, tokens, dy, my, o, oy); break;
-                default: experts_16rows<NT, offset, 4>(b0, b1, w, tokens, dy, my, o, oy); break;
+                case 2:  experts_16rows<NT, offset, 2>(b0, b1, w, tokens, dy, my, o, oy, tiles); break;
+                case 8:  experts_16rows<NT, offset, 8>(b0, b1, w, tokens, dy, my, o, oy, tiles); break;
+                default: experts_16rows<NT, offset, 4>(b0, b1, w, tokens, dy, my, o, oy, tiles); break;
             }
         }
     }
@@ -1685,7 +1844,7 @@ constexpr long k_x16_sums = 32*sizeof(float);     // from a token to the next on
 
 // more than 16 tokens by 32 rows, over nb blocks
 __attribute__((noinline))
-void experts16_two_lots(const char * a, const char * w0, const char * w1, int nb, float * c, bool add) {
+void experts16_two_lots(const char * a, const char * w0, const char * w1, int nb, float * c, bool add, int tiles, const char * next) {
     float * c1 = c + 16*32;
     if (add) {
         _tile_loadd(4, c,       k_x16_sums);
@@ -1699,6 +1858,13 @@ void experts16_two_lots(const char * a, const char * w0, const char * w1, int nb
         _tile_zero(7);
     }
     for (int ib = 0; ib < nb; ++ib) {
+        if (tiles > 0) {
+            const int    at = ib + tiles;
+            const char * w  = at < nb ? w0 + 1024*(size_t)at : next + 1024*(size_t)(at - nb);
+            ask_for(w, 16);
+            ask_for(w + (w1 - w0), 16);
+            if (at < nb) ask_for(a + 2048*(size_t)at, 32);
+        }
         _tile_loadd(0, a + 2048*(size_t)ib, 64);
         _tile_loadd(1, a + 2048*(size_t)ib + 1024, 64);
         _tile_loadd(2, w0 + 1024*(size_t)ib, 64);
@@ -1716,7 +1882,7 @@ void experts16_two_lots(const char * a, const char * w0, const char * w1, int nb
 
 // up to 16 tokens by 32 rows at c and, if there is a d, by 32 others: a sum takes longer to come out of the tiles than two products
 __attribute__((noinline))
-void experts16_one_lot(const char * a, const char * w, const char * v, size_t panel, int nb, float * c, float * d, bool add) {
+void experts16_one_lot(const char * a, const char * w, const char * v, size_t panel, int nb, float * c, float * d, bool add, int tiles) {
     if (add) {
         _tile_loadd(4, c,      k_x16_sums);
         _tile_loadd(5, c + 16, k_x16_sums);
@@ -1732,6 +1898,16 @@ void experts16_one_lot(const char * a, const char * w, const char * v, size_t pa
     }
     for (int ib = 0; ib < nb; ++ib) {
         const size_t at = 1024*(size_t)ib;
+        if (tiles > 0 && ib + tiles < nb) {
+            const size_t later = at + 1024*(size_t)tiles;
+            ask_for(a + 2*later, 16);
+            ask_for(w + later, 16);
+            ask_for(w + panel + later, 16);
+            if (d) {
+                ask_for(v + later, 16);
+                ask_for(v + panel + later, 16);
+            }
+        }
         _tile_loadd(0, a + 2*at, 64);
         _tile_loadd(1, w + at, 64);
         _tile_dpbf16ps(4, 0, 1);
@@ -1842,7 +2018,7 @@ void iqk_amx_experts16_product(int n, int n_units, const void * const * weights,
     const int    nb = n/32, step = depth > 0 && nb > depth + depth/2 ? depth : nb;
     const size_t panel = 1024*(size_t)nb;
     const char * a = (const char *)tokens;
-    const int    n0 = n_tok < 16 ? n_tok : 16, n1 = n_tok - n0;
+    const int    n0 = n_tok < 16 ? n_tok : 16, n1 = n_tok - n0, tiles = tiles_ahead();
     experts16_tiles(n0, n1);
     for (int b0 = 0; b0 < nb; b0 += step) {
         const int    n_blocks = nb - b0 < step ? nb - b0 : step;
@@ -1850,13 +2026,15 @@ void iqk_amx_experts16_product(int n, int n_units, const void * const * weights,
         if (n1 > 0) {
             for (int u = 0; u < n_units; ++u) {
                 const char * w = (const char *)weights[u] + 1024*(size_t)b0;
-                experts16_two_lots(ab, w, w + panel, n_blocks, out[u], b0 > 0);
+                const char * next = u + 1 < n_units ? (const char *)weights[u + 1] + 1024*(size_t)b0
+                    : (const char *)weights[0] + 1024*(size_t)(b0 + n_blocks < nb ? b0 + n_blocks : 0);
+                experts16_two_lots(ab, w, w + panel, n_blocks, out[u], b0 > 0, tiles, next);
             }
         } else {
             for (int u = 0; u < n_units; u += 2) {
                 const bool two = u + 1 < n_units;
                 experts16_one_lot(ab, (const char *)weights[u] + 1024*(size_t)b0, two ? (const char *)weights[u + 1] + 1024*(size_t)b0 : nullptr,
-                        panel, n_blocks, out[u], two ? out[u + 1] : nullptr, b0 > 0);
+                        panel, n_blocks, out[u], two ? out[u + 1] : nullptr, b0 > 0, tiles);
             }
         }
     }
@@ -1957,6 +2135,51 @@ void iqk_amx_token_order(long n_tok, int unit, int nth, int * order) {
             if ((u*unit/per_thread)%n == node) order[k++] = (int)u;
         }
     }
+}
+
+void iqk_amx_large_pages(int on) {
+    g_large_pages = on;
+}
+
+void iqk_amx_tiles_ahead(int blocks) {
+    g_tiles_ahead = blocks > 16 ? 16 : blocks;
+}
+
+static std::atomic<int> g_results16{-1};
+
+void iqk_amx_results16_enable(int on) {
+    g_results16 = on;
+}
+
+int iqk_amx_results16(void) {
+    static const bool env_on = [] { const char * env = getenv("GGML_RESULTS_BF16"); return !(env && env[0] == '0'); }();
+    const int set = g_results16.load(std::memory_order_relaxed);
+    return set >= 0 ? set != 0 : env_on;
+}
+
+char * iqk_amx_buffer(size_t size) {
+    return grow(buffers().w, size);
+}
+
+void iqk_amx_buffers_pages(long * bytes, long * large) {
+    *bytes = *large = 0;
+    std::lock_guard<std::mutex> lock(large_mutex());
+    FILE * f = fopen("/proc/self/smaps", "r");
+    if (!f) return;
+    char line[512];
+    bool ours = false;
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long from, to, kb;
+        if (sscanf(line, "%lx-%lx ", &from, &to) == 2) {
+            ours = false;
+            for (const auto & b : large_buffers()) ours = ours || (from == (uintptr_t)b.p && to == (uintptr_t)b.p + b.size);
+        } else if (ours && sscanf(line, "Rss: %lu kB", &kb) == 1) {
+            *bytes += (long)kb*1024;
+        } else if (ours && sscanf(line, "AnonHugePages: %lu kB", &kb) == 1) {
+            *large += (long)kb*1024;
+        }
+    }
+    fclose(f);
 }
 
 void iqk_amx_mul_blocks(long w_bytes, int depth) {
@@ -2070,6 +2293,12 @@ void   iqk_amx_indexer_scores(int, int, const void *, int, const void * const *,
 void   iqk_amx_indexer_ahead(int) {}
 const char * iqk_amx_expert_kernel(int k) { return k < 0 ? "" : nullptr; }
 void   iqk_amx_mul_blocks(long, int) {}
+void   iqk_amx_large_pages(int) {}
+void   iqk_amx_tiles_ahead(int) {}
+int    iqk_amx_results16(void) { return 0; }
+void   iqk_amx_results16_enable(int) {}
+char * iqk_amx_buffer(size_t) { return nullptr; }
+void   iqk_amx_buffers_pages(long * bytes, long * large) { *bytes = *large = 0; }
 void   iqk_amx_tiles_begin(void) {}
 void   iqk_amx_tiles_end(void) {}
 void iqk_amx_flash_attn(int, int, int, const float *, long, const void *, long, const int *, const uint16_t *, const float *,

@@ -8966,6 +8966,15 @@ static int llama_decode_internal(
             }
         }
 
+        lctx.dflash.row_values.clear();
+        if (const ggml_tensor * rows = gf->nodes[gf->n_nodes - 1]; strcmp(rows->name, "draft_rows") == 0) {
+            ggml_backend_t backend_rows = ggml_backend_sched_get_tensor_backend(lctx.sched, const_cast<ggml_tensor *>(rows));
+            if (backend_rows != nullptr) {
+                lctx.dflash.row_values.resize((size_t) ggml_nelements(rows));
+                ggml_backend_tensor_get_async(backend_rows, rows, lctx.dflash.row_values.data(), 0, lctx.dflash.row_values.size()*sizeof(float));
+            }
+        }
+
         // extract logits
         {
             const bool dflash_skip_logits = (llm_arch_is_dflash_family(lctx.model.arch)
@@ -8988,7 +8997,10 @@ static int llama_decode_internal(
                 float * logits_out = lctx.logits + n_outputs_prev*n_vocab;
                 const int32_t n_outputs_new = lctx.n_outputs;
 
-                if (n_outputs_new && llm_arch_is_dflash_family(lctx.model.arch) && n_tokens == n_tokens_all && n_outputs_prev == 0 &&
+                // LLAMA_LOGITS_IN_PLACE=0: those of the model are copied, as up to rhel8-b5495: 1.4 MB for a draft, by one thread
+                static const bool in_place = [] { const char * env = std::getenv("LLAMA_LOGITS_IN_PLACE"); return !(env && std::strcmp(env, "0") == 0); }();
+                const bool reads_once = llm_arch_is_dflash_family(lctx.model.arch) || (in_place && llm_arch_is_dsv4(lctx.model.arch) && n_tokens_all <= 16);
+                if (n_outputs_new && reads_once && n_tokens == n_tokens_all && n_outputs_prev == 0 &&
                     res->type == GGML_TYPE_F32 && res->ne[0] == n_vocab && res->ne[1] == n_outputs_new && ggml_is_contiguous(res) &&
                     res->data != nullptr && ggml_backend_buffer_is_host(res->view_src ? res->view_src->buffer : res->buffer)) {
                     lctx.logits_in_place = (float *) res->data;
@@ -15219,6 +15231,26 @@ void llama_set_dflash_want_logits(struct llama_context * ctx, bool want) {
         return;
     }
     ctx->dflash.want_dspark_logits = want;
+}
+
+void llama_set_dflash_row_fn(struct llama_context * ctx, float (*fn)(const float * logits, int32_t n_vocab, float max)) {
+    if (ctx != nullptr) {
+        ctx->dflash.row_fn = fn;
+    }
+}
+
+bool llama_get_dflash_row_ith(struct llama_context * ctx, int32_t i, float * value) {
+    llama_synchronize(ctx);
+
+    if (i < 0 || (size_t) i >= ctx->output_ids.size()) {
+        return false;
+    }
+    const int32_t j = ctx->output_ids[(size_t) i];
+    if (j < 0 || (size_t) j >= ctx->dflash.row_values.size()) {
+        return false;
+    }
+    *value = ctx->dflash.row_values[(size_t) j];
+    return true;
 }
 
 llama_token llama_get_dflash_draft_token_ith(struct llama_context * ctx, int32_t i) {

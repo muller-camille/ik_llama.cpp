@@ -1,6 +1,9 @@
-since: rhel8-b5494
+since: rhel8-b5495
 
-Nothing changes unless the option below is turned on: the same tokens.
+The same tokens. None of this is measured yet.
 
-- **Reading a prompt, on request: the experts in bf16.** `GGML_AMX_EXPERTS_BF16=1` computes the experts of a batch as the other matrices are, whose products take less time. They are a third of a batch. The results are nearer to the exact ones than those of the usual kernels, but **the text generated after the same prompt is another one**, and whether the answers are as good has not been compared. Not yet measured.
-- `llama-amx-bench` compares the experts both ways, with 256, 512 and 1024 columns at a time.
+- **Reading a prompt: what the AMX tiles read is kept in pages of 2 MB**, on the memory of the thread's own processor, so that it stays in the L2 cache (`GGML_AMX_LARGE_PAGES=0` goes back).
+- **On request, the tiles ask for their data ahead**: `GGML_AMX_TILES_AHEAD=2`. Off until `llama-amx-bench` says which distance is the fastest on the server.
+- **Reading a prompt with `GGML_AMX_ATTN=1`: the results of the attention in 16 bits** for the product that reads them, half of the bytes (`GGML_RESULTS_BF16=0` goes back).
+- **Generation with the draft: less work for one thread between two graphs**: the logits of the model are read in place (`LLAMA_LOGITS_IN_PLACE=0` goes back), the certainty of the drafter is computed by several threads (`LLAMA_DRAFT_ROWS=0`).
+- `llama-amx-bench` compares the page sizes and the distances for every product, has the attention of a batch with the two matrices after it, and says how many large pages the system gave.

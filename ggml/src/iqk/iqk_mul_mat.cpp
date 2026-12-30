@@ -1231,9 +1231,7 @@ void expert_amx(int typeA, int n, int Ny, int first_x, int nrc_x, int first_y, i
     const size_t w_size = iqk_amx_experts_weights_size(n, k_rows), t_size = iqk_amx_experts_tokens_size(n);
     const int    n_part = order.keep_tokens ? 1 : order.n_part;
     const int    n_lot  = order.keep_tokens ? order.n_tok/k_tok : 1;
-    auto& f = thread_local_work_buffer();
-    if (const size_t want = 2*n_part*w_size + n_lot*t_size; f.size() < want) f.resize(want);
-    char * w_up = f.data(), * w_gate = w_up + n_part*w_size, * tokens = w_gate + n_part*w_size;
+    char * w_up = iqk_amx_buffer(2*n_part*w_size + n_lot*t_size), * w_gate = w_up + n_part*w_size, * tokens = w_gate + n_part*w_size;
     alignas(64) float out[k_rows*k_tok], act[k_rows*k_tok];
 
     // what the profile says about the phases
@@ -1338,9 +1336,7 @@ void expert_amx16(int depth, int n, int Ny, int first_x, int nrc_x, const char *
     const int    parts_at_hand = keep_tokens ? 1 : std::min(p_fit, n_parts);
 
     constexpr size_t k_sums = k_rows*k_tok*sizeof(float);
-    auto& f = thread_local_work_buffer();
-    if (const size_t want = (parts_at_hand*n_mat + lots_at_hand)*size + parts_at_hand*n_mat*k_sums + 64; f.size() < want) f.resize(want);
-    char * w      = (char *)(((uintptr_t)f.data() + 63) & ~(uintptr_t)63);
+    char * w      = iqk_amx_buffer((parts_at_hand*n_mat + lots_at_hand)*size + parts_at_hand*n_mat*k_sums);
     char * tokens = w + parts_at_hand*n_mat*size;
     float * sums  = (float *)(tokens + lots_at_hand*size);
     alignas(64) float act[k_rows*k_tok];

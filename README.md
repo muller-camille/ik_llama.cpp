@@ -81,6 +81,9 @@ What it takes: a machine with two sockets and about 780 GiB of free memory for t
 | `GGML_INDEXER_ROUGH` | on | `0`: the three products of Intel AMX for every row of the indexer, as up to `rhel8-b5489`, instead of one first and the others for the rows it leaves undecided; the same text (not yet measured) |
 | `GGML_AMX_EXPERTS` | on | `0`: the experts of a prompt batch are computed with AVX-512, as up to `rhel8-b5475`, instead of Intel AMX: a text of 318,961 tokens read at 503 tokens/s instead of 548, the same text |
 | `GGML_AMX_EXPERTS_BF16` | off | `1`: the experts of a prompt batch take their inputs in 16 bits instead of 8, which is nearer to the exact result and should be faster (not yet measured). The answer to a request is then another text, whose quality has not been compared |
+| `GGML_AMX_LARGE_PAGES` | on | `0`: what the threads keep at hand for Intel AMX in a prompt batch is in memory pages of 4 kB, as up to `rhel8-b5495`, instead of 2 MB; the same text (not yet measured) |
+| `GGML_AMX_TILES_AHEAD` | `0` | `1` to `16`: how many blocks of 32 columns ahead Intel AMX asks for its data in a prompt batch; `llama-amx-bench` compares `1`, `2` and `4`; the same text (not yet measured) |
+| `GGML_RESULTS_BF16` | on | with `GGML_AMX_ATTN=1`. `0`: the results of the attention of a prompt batch are written in 32 bits, as up to `rhel8-b5495`, instead of the 16 that the next matrix reads; the same text (not yet measured) |
 | `GGML_EXPERT_PIECES` | by the work | a number: the rows of every expert of a prompt batch are cut into so many pieces, `32` as up to `rhel8-b5485` with 32 threads, instead of fewer, larger ones; the same text |
 | `GGML_AMX_MUL` | `2` | `0`: the threads share the matrix products of a prompt batch by rows only, as up to `rhel8-b5485`, instead of by rows and tokens; `1`: without the blocks of columns; the same text |
 | `GGML_AMX_EXPERT_KERNEL`, `GGML_AMX_INDEXER_AHEAD` | `5`, `0` | other ways to compute the experts and the indexer of a prompt batch, as `llama-amx-bench` numbers them from 0; the same text |
@@ -96,6 +99,7 @@ What it takes: a machine with two sockets and about 780 GiB of free memory for t
 | `GGML_HC_PARTS` | on | `0`: the hyper-connections of the tokens being written add up their last values row by row, as up to `rhel8-b5492`, instead of for all the rows at once; the same text (not yet measured) |
 | `GGML_SHARE_NORMS` | on | `0`: one thread computes the norms of a draft, as up to `rhel8-b5492`, instead of one per token; the same text (not yet measured) |
 | `LLAMA_CKPT_THREADS` | `8` | threads that copy a conversation into a checkpoint, after every batch of a prompt; `1` as up to `rhel8-b5492` (not yet measured) |
+| `LLAMA_LOGITS_IN_PLACE`, `LLAMA_DRAFT_ROWS` | on | `0`: at each step of a draft one thread copies the results of the model, and computes how sure the drafter is of its tokens, as up to `rhel8-b5495`; the same text (not yet measured) |
 | `GGML_AMX_ATTN_REUSE` | on | with `GGML_AMX_ATTN=1`. `0`: every token of a batch converts all the rows of the cache it reads, as up to `rhel8-b5477`, also those that the token before it had (48% of them); no difference in a batch of 2048 tokens, the same text |
 | `GGML_SHARE_SLICES` | on | `0`: thread 0 alone adds up the experts of a draft, as up to `rhel8-b5477`: 0.3 ms more for a step of the draft, the same text |
 | `LLAMA_GRAPH_SLOTS` | on | `0`: only the last graph is kept for the next batch, as up to `rhel8-b5474`, so that a draft has its graph built again at almost every step, 1.1 ms of 90; the same tokens |

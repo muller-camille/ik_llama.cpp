@@ -398,6 +398,8 @@ int common_argmax(const float * x, int n);
 
 // 1/sum(exp(x - max)), the probability of the largest of n logits; by 16 or by 8 values at a time, for the tests: the same result
 float common_prob_of_max(const float * x, int n, float max, bool by_16);
+// the same as common_sampler_sample_speculative() gives it, for the largest value of a row of logits
+float common_top_prob(const float * logits, int32_t n_vocab, float max);
 
 std::vector<llama_token> llama_sampling_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<llama_token> & draft);
 

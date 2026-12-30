@@ -385,6 +385,9 @@ struct common_speculative_state_dflash : public common_speculative_state {
         }
 
         llama_set_dflash_want_logits(ctx_dft, params.p_min > 0.0f);
+        // LLAMA_DRAFT_ROWS=0: one thread computes the probabilities after the graph, as up to rhel8-b5495
+        static const bool draft_rows = [] { const char * env = std::getenv("LLAMA_DRAFT_ROWS"); return !(env && std::strcmp(env, "0") == 0); }();
+        llama_set_dflash_row_fn(ctx_dft, draft_rows ? common_top_prob : nullptr);
 
         const int decode_status = llama_decode(ctx_dft, batch);
         if (cache_plan.rebuild_cache) {
@@ -473,8 +476,9 @@ struct common_speculative_state_dflash : public common_speculative_state {
         for (int32_t i = 0; i < n_keep; ++i) {
             llama_token id = llama_get_dflash_draft_token_ith(ctx_dft, i);
             float prob = 1.0f;
-            if (id == LLAMA_TOKEN_NULL || want_prob) {
-                const int32_t logits_idx = is_dspark ? i : i + 1;
+            const int32_t logits_idx = is_dspark ? i : i + 1;
+            const bool known = id != LLAMA_TOKEN_NULL && want_prob && llama_get_dflash_row_ith(ctx_dft, logits_idx, &prob);
+            if (id == LLAMA_TOKEN_NULL || (want_prob && !known)) {
                 const llama_token sampled = common_sampler_sample_speculative(nullptr, ctx_dft,
                         logits_idx, want_prob ? &prob : nullptr);
                 if (id == LLAMA_TOKEN_NULL) {

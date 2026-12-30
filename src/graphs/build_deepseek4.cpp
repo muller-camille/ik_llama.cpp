@@ -1,6 +1,7 @@
 #include "../llama-model.h"
 #include "../llama-context.h"
 #include "../llama-build-context.h"
+#include "../llama-draft-rows.h"
 #include "../llama-dsv4.h"
 #include "../llama-spec-features-dflash.h"
 
@@ -1641,6 +1642,7 @@ static ggml_tensor * ds4_attention(ggml_cgraph * gf, ggml_context * ctx0, llm_bu
     attn->op = GGML_OP_ROPE_BACK;
     attn->op_params[15] = 1;
     cb(attn, "attn", il);
+    attn->flags |= GGML_TENSOR_FLAG_READ_ONCE;   // by wo_a, right below
 
     const int64_t o_group_dim = layer.wo_a->ne[0];
     const int64_t n_groups = (n_head * n_embd_head) / o_group_dim;
@@ -1661,6 +1663,7 @@ static ggml_tensor * ds4_attention(ggml_cgraph * gf, ggml_context * ctx0, llm_bu
         oa = ggml_reshape_2d(ctx0, oa, o_lora_rank * n_groups, n_tokens);
     } else {
         oa = ggml_cont_2d(ctx0, oa, o_lora_rank * n_groups, n_tokens);
+        if (lctx.lora_adapters.empty()) oa->flags |= GGML_TENSOR_FLAG_READ_ONCE;   // by wo_b
     }
 
     cur = llm.llm_build_lora_mm(lctx, ctx0, layer.wo_b, oa);
@@ -2160,6 +2163,12 @@ ggml_cgraph * llm_build_context::build_dflash_dsv4() {
     ggml_build_forward_expand(gf, result);
     ggml_build_forward_expand(gf, draft_tokens);
     lctx.dflash.draft_tokens_tensor = draft_tokens;
+    if (lctx.dflash.dspark && lctx.dflash.want_dspark_logits && lctx.dflash.row_fn) {
+        // the last node: llama_decode takes its values from there
+        if (ggml_tensor * rows = llama_draft_rows(ctx0, draft_tokens, result, &lctx.dflash.row_fn)) {
+            ggml_build_forward_expand(gf, rows);
+        }
+    }
     return gf;
 }
 
@@ -2631,6 +2640,7 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
     attn->op = GGML_OP_ROPE_BACK;
     attn->op_params[15] = 1;
     cb(attn, "attn", il);
+    attn->flags |= GGML_TENSOR_FLAG_READ_ONCE;   // by wo_a, right below
 
     const int64_t o_group_dim = layer.wo_a->ne[0];
     const int64_t n_groups = (n_head * n_embd_head) / o_group_dim;
@@ -2651,6 +2661,7 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
         oa = ggml_reshape_2d(ctx0, oa, o_lora_rank * n_groups, n_tokens);
     } else {
         oa = ggml_cont_2d(ctx0, oa, o_lora_rank * n_groups, n_tokens);
+        if (lctx.lora_adapters.empty()) oa->flags |= GGML_TENSOR_FLAG_READ_ONCE;   // by wo_b
     }
 
     cur = llm.llm_build_lora_mm(lctx, ctx0, layer.wo_b, oa);

@@ -192,6 +192,14 @@ llama_test(test-amx-experts)
 llama_build(test-attn-joined.cpp)
 llama_test(test-attn-joined)
 
+# the results of the attention of a batch as bf16 for the products that read them
+llama_build(test-results16.cpp)
+llama_test(test-results16)
+
+# how sure a drafter is of its tokens, computed with its graph
+llama_build(test-draft-rows.cpp)
+llama_test(test-draft-rows)
+
 llama_build(test-amx-attn.cpp)
 llama_test(test-amx-attn)
 

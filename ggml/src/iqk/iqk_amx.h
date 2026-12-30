@@ -19,6 +19,7 @@
 
 #include "iqk_config.h"
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -45,6 +46,18 @@ IQK_API void iqk_amx_mul_mode(int mode);
 
 // for llama-amx-bench: bytes of converted weights kept in the L2 cache, and blocks of 32 columns at a time; 0 = the usual ones
 IQK_API void iqk_amx_mul_blocks(long w_bytes, int depth);
+
+// Both for the tests and llama-amx-bench, -1 = as the environment says; the results are the same bit for bit.
+//  - the working memory of the threads in pages of 2 MB, 1, or of 4 kB, 0 (GGML_AMX_LARGE_PAGES, 1 if it says nothing);
+//  - how many blocks of 32 columns ahead the tile kernels ask for their data (GGML_AMX_TILES_AHEAD, 0 = not at all)
+IQK_API void iqk_amx_large_pages(int on);
+IQK_API void iqk_amx_tiles_ahead(int blocks);
+
+// Working memory of the calling thread, on a page boundary: what was in it is lost at the next call of any function here
+IQK_API char * iqk_amx_buffer(size_t size);
+
+// The bytes of the threads' working memory that was asked for in pages of 2 MB, and of those the ones that the system gave so
+IQK_API void iqk_amx_buffers_pages(long * bytes, long * large);
 
 // The calling thread is one of nth, and thread i of them is on NUMA node i%n_nodes. A product for which these nth threads
 // form a grid gives the threads of a node the tokens which that node prepared: thread i those from i*ceil(n_tok/nth) on.
@@ -80,7 +93,16 @@ struct iqk_fa_rows {
     void (*before)(const void * ctx, int token, float * rows, long stride, int n);
     void (*after )(const void * ctx, int token, float * rows, long stride, int n);
     const void * ctx_before, * ctx_after;
+    // 1: the results are wanted as bf16, rounded after what `after` does to them. The rows of a token are then half as far apart,
+    // from the same place on. A token whose list names no row gets zeros.
+    int bf16;
 };
+
+// Whether the attention of a batch, and the copies that ask for it, write their results as bf16 where only a product through the
+// tiles reads them (GGML_TENSOR_FLAG_READ_ONCE): 1, or 0 with GGML_RESULTS_BF16=0 in the environment. The products are the same.
+IQK_API int  iqk_amx_results16(void);
+// for the tests and llama-amx-bench: 1, 0, or -1 = as the environment says
+IQK_API void iqk_amx_results16_enable(int on);
 
 // The same for n_tok tokens, one after the other: the queries, the list, the mask and the result of a token are token_q,
 // token_idx, token_mask and token_out bytes after those of the token before it. The cache may be in two parts: row r is

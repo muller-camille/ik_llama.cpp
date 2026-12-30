@@ -1229,7 +1229,9 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                         nbq2, stride_q, kv.k0, kv.stride0, kv.n0, kv.k1, kv.stride1, (const int *)((const char *)indexer->data + first*indexer->nb[1]), indexer->nb[1],
                         mask ? (const uint16_t *)((const char *)mask + first*size_t(stride_m)) : nullptr, stride_m,
                         sinks ? (const float *)sinks + h_first : nullptr, scale,
-                        qkv + (size_t(first)*ne1 + h_first)*nb1/sizeof(float), Dv*sizeof(float), long(ne1)*nb1, rows_fn, first);
+                        // as bf16 the heads of a token are half as far apart
+                        (float *)((char *)qkv + size_t(first)*ne1*nb1 + size_t(h_first)*(rows_fn && rows_fn->bf16 ? nb1/2 : nb1)),
+                        Dv*sizeof(float), long(ne1)*nb1, rows_fn, first);
                 return true;
             }
             for (int iq = first; iq < first + neq1_this_thread; ++iq) {

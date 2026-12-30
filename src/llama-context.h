@@ -667,8 +667,8 @@ struct llama_context : public llama_graph_state {
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     size_t  logits_size = 0; // capacity (of floats) for logits
-    // The logits of a DFlash/DSpark drafter are read once, right after the graph, and not copied out of its memory: they are
-    // here until the next graph of this context. NULL: in logits, as for every other model.
+    // The logits of a DFlash/DSpark drafter, and those of DeepSeek-V4 for the few tokens of a draft, are read right after the graph
+    // and not copied out of its memory: they are here until the next graph of this context. NULL: in logits, as in all other cases.
     float * logits_in_place = nullptr;
     float * logits_rows() const { return logits_in_place ? logits_in_place : logits; }
     // while a graph is built: the node to put between the choice of the experts and the experts (llm_build_moe_ffn), or NULL
@@ -810,7 +810,9 @@ struct llama_context : public llama_graph_state {
         int32_t visible_cross_ctx = 0;
         bool dspark = false;
         bool want_dspark_logits = false;
+        float (*row_fn)(const float * logits, int32_t n_vocab, float max) = nullptr;   // llama_set_dflash_row_fn(), see llama-draft-rows.h
 
+        std::vector<float> row_values;      // what it gave for the rows of the last batch
         std::vector<llama_token> draft_tokens;
         struct ggml_tensor * draft_tokens_tensor = nullptr;
         struct ggml_tensor * draft_lattice_tensor = nullptr;

@@ -1452,6 +1452,20 @@ float common_prob_of_max(const float * x, int n, float max, bool by_16) {
     return prob_scalar(n, x, max);
 }
 
+float common_top_prob(const float * logits, int32_t n_vocab, float max) {
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    static const bool has_fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    if (has_fma) {
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+        return prob_avx512(n_vocab, logits, max);
+#else
+        return prob_avx2(n_vocab, logits, max);
+#endif
+    }
+#endif
+    return prob_scalar(n_vocab, logits, max);
+}
+
 llama_token common_sampler_sample_speculative(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, float * out_prob) {
     GGML_UNUSED(gsmpl);
 
@@ -1464,16 +1478,7 @@ llama_token common_sampler_sample_speculative(struct common_sampler * gsmpl, str
     static const bool has_avx2 = __builtin_cpu_supports("avx2");
     if (has_avx2 && common_sampler_speculative_top1_avx2(logits, n_vocab, best_id, max_val)) {
         if (out_prob) {
-            static const bool has_fma = __builtin_cpu_supports("fma");
-            if (has_fma) {
-#if defined(__AVX512F__) && defined(__AVX512DQ__)
-                *out_prob = prob_avx512(n_vocab, logits, max_val);
-#else
-                *out_prob = prob_avx2(n_vocab, logits, max_val);
-#endif
-            } else {
-                *out_prob = prob_scalar(n_vocab, logits, max_val);
-            }
+            *out_prob = common_top_prob(logits, n_vocab, max_val);
         }
         return best_id;
     }
