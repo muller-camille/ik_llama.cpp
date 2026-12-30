@@ -468,6 +468,25 @@ A batch of 2048 tokens:
 - **The attention of a large batch did not get faster**, although a thread took over 48% of the rows from the token before and the cache is no longer copied. So neither the reading of the rows nor the copy is what takes its time. In small batches the copy was: with 10 tokens the attention of a layer takes 0.3 ms instead of 3.5. The releases after this one say in the profile where the time of this node goes, phase by phase.
 - **The draft steps did not get shorter.** The sums shared by the threads give 0.3 ms. The 5.2 ms for the refused tokens are still there: the cache of DeepSeek-V4.1 is of the kind the engine calls hybrid, and the change left these caches out. The releases after this one include them.
 
+## `rhel8-b5482`: the refused tokens of a draft
+
+30 Dec, the settings of the two runs before (32 threads, DSpark, `GGML_AMX_ATTN=1`, `CONTEXTE=400000`, `CTX=1048576`), 5 tries, the long text read once.
+
+| | `rhel8-b5481` | `rhel8-b5482` |
+|---|---|---|
+| Generated after a short prompt, tokens/s (lowest, highest try) | 27.19 (24.37, 29.97) | 29.20 (26.34, 32.34) |
+| A step of the draft | 74.7 ms | 69.6 ms |
+| Generated after the text of 318,961 tokens | 24.33 (22.81, 25.53) | 26.23 (24.72, 27.24) |
+| A step of the draft | 90.1 ms | 83.5 ms |
+| What was kept and refused, in the caches, per step: short, long | 5.21, 5.14 ms | 0.07, 0.08 ms |
+| The long text read, tokens/s | 588.6 | 588.3 |
+| Fingerprints, short and long | `37f9babf3536`, `51a083bb7e78` | the same |
+
+- **The 5.2 ms per step are gone**, and with them 7 to 8% of generation speed is gained. After the long text a step is 6.6 ms shorter: the graphs take 1.4 ms less as well.
+- **Two thirds of the attention of a batch are in two layers.** By the new table a token takes 177 µs of a thread in a layer that goes through AMX. For the 18 layers of a batch that read their rows from a list this makes 204 ms, while the threads work for about 647 ms in the attention. Layers 0 and 1 have no compressed rows (`compress_ratios` of the model), so they get no list and take the other way, which goes through all the 2,560 rows of the window of the batch for each token, masked or not, where a token sees 128. By difference that is about 440 ms, 13% of a batch of 3,396 ms.
+- In the 18 layers, the sums take 30% of the time, the scores 21%, the rows as tiles 20%, reading and converting the rows 10%.
+- In the experts, 67% of the time is the products, 17% the tokens as tiles, 12% the weights as tiles.
+
 ## Where the time goes
 
 ```
