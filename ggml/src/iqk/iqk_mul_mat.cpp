@@ -1438,11 +1438,21 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
     }
     if (shared_expert_through_amx(Nx, Ny, ne00, typeA, typeB, row_mapping)) {
         const int groups = shared_expert_token_groups(Nx, Ny, ne00, nth), parts_x = nth/groups;
+        // a group of threads on the same tokens is on one node, and has those that the threads of this node prepared
+        const int n_units = (Ny + 15)/16, rank = iqk_amx_thread_rank(ith, nth);
         int first, n, first_y, n_y;
-        split_units(Nx/16, ith%parts_x, parts_x, first, n);
-        split_units((Ny + 15)/16, ith/parts_x, groups, first_y, n_y);   // the threads next to each other share their tokens
-        DataInfo info{C + 16*first, (const char *)B, nb1/sizeof(float), (size_t)strideB, 0, ne11, nullptr, nb2/sizeof(float)};
-        expert_amx(typeA, ne00, Ny, 16*first, 16*n, 16*first_y, std::min<long>(Ny, 16*(first_y + n_y)), (const char *)Aup, (const char *)Agate, strideA, info,
+        split_units(Nx/16, rank%parts_x, parts_x, first, n);
+        split_units(n_units, rank/parts_x, groups, first_y, n_y);
+        thread_local std::vector<int> order;
+        thread_local std::vector<mmid_row_mapping> tokens;
+        order.resize(n_units);
+        iqk_amx_token_order(Ny, 16, nth, order.data());
+        tokens.clear();
+        for (int u = first_y; u < first_y + n_y; ++u) {
+            for (int t = 16*order[u]; t < std::min<long>(Ny, 16*order[u] + 16); ++t) tokens.push_back({ t, 0 });
+        }
+        DataInfo info{C + 16*first, (const char *)B, nb1/sizeof(float), (size_t)strideB, 0, (int)Ny, tokens.data(), 0};
+        expert_amx(typeA, ne00, Ny, 16*first, 16*n, 0, (int)tokens.size(), (const char *)Aup, (const char *)Agate, strideA, info,
                 (const float *)up_b_c, (const float *)gate_b_c, ggml_unary_op(unary_op), limit, situ_beta, situ_beta_linear);
         return true;
     }

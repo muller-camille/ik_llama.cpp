@@ -804,6 +804,8 @@ extern "C" {
         GGML_TENSOR_FLAG_PARAM  = 4,
         GGML_TENSOR_FLAG_LOSS   = 8, // ...defines loss for numerical optimization (multiple loss tensors add up)
         GGML_TENSOR_FLAG_CROSS_SPLIT = 16, // ...has a reader outside the graph that the backend receives
+        GGML_TENSOR_FLAG_F32_VALUES  = 32, // ...is a BF16 matrix that stands for an F32 one with the same values: ggml_mul_mat()
+                                           // multiplies it with F32 activations in F32, for the same result bit for bit
     };
 
     enum ggml_tri_type {
@@ -1765,6 +1767,9 @@ extern "C" {
 
     // change the precision of a matrix multiplication
     // set to GGML_PREC_F32 for higher precision (useful for phi-2)
+    // whether this build computes the products of GGML_TENSOR_FLAG_F32_VALUES matrices
+    GGML_API bool ggml_mul_mat_f32_values_supported(void);
+
     GGML_API void ggml_mul_mat_set_prec(
             struct ggml_tensor * a,
             enum ggml_prec       prec);

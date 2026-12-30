@@ -1787,6 +1787,13 @@ llm_expert_gating_func_type   gating_op,
     int64_t n_tokens = cur->ne[1];
     bool weight_before_ffn = lctx.model.arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
 
+    if (il >= 0 && il < (int) lctx.model.layers.size() && n_tokens <= 16 && lctx.lora_adapters.empty()) {
+        // the same values in half the memory, where the model has them (llm_gates_as_bf16)
+        const auto & layer = lctx.model.layers[il];
+        if (gate_inp && gate_inp == layer.ffn_gate_inp && layer.ffn_gate_inp_bf16 && !lctx.model.hadamard_rotation(gate_inp)) {
+            gate_inp = layer.ffn_gate_inp_bf16;
+        }
+    }
     ggml_tensor * logits = gate_inp ? llm_build_lora_mm(lctx, ctx, gate_inp, cur) : input_logits; // [n_expert, n_tokens]
     cb(logits, "ffn_moe_logits", il);
 

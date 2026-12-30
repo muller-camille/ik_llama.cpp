@@ -1,0 +1,347 @@
+// llama-amx-bench: the ways the products of a prompt batch can be computed with the tiles of Intel AMX, side by side on
+// this machine. They all give the same results; which one is the fastest depends on the processor and its memory. No model
+// is needed: the weights are random numbers, in the sizes of DeepSeek-V4.1 Flash, with 2048 tokens for all the threads.
+//
+//   numactl --interleave=all ./llama-amx-bench [-t threads] [-r rounds]
+//       takes about half a minute and 2 GB. Stop the server first: it would take part of the processor and of the memory
+//   ./llama-amx-bench --check
+//       times nothing: small sizes, and whether all the ways give the same results
+
+#include "ggml.h"
+#include "../../ggml/src/iqk/iqk_amx.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
+
+static int  n_threads = 0;
+static int  n_rounds  = 9;
+static bool check     = false;
+static int  n_other_results = 0;
+
+struct random_bits {
+    uint64_t s;
+    explicit random_bits(uint64_t seed) : s(seed*0x9e3779b97f4a7c15ull + 1) {}
+    uint64_t operator()() { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; }
+};
+
+// Memory in large pages where the system has them, given back at the end of a comparison
+struct arena {
+    std::vector<std::pair<void *, size_t>> pieces;
+    void * take(size_t size) {
+        size = (size + (2u << 20)) & ~(size_t) ((2u << 20) - 1);
+#ifdef __linux__
+        void * p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) p = nullptr; else madvise(p, size, MADV_HUGEPAGE);
+#else
+        void * p = malloc(size);
+#endif
+        if (!p) { fprintf(stderr, "no memory for %zu MB\n", size >> 20); exit(1); }
+        pieces.emplace_back(p, size);
+        return p;
+    }
+    ~arena() {
+#ifdef __linux__
+        for (auto & p : pieces) munmap(p.first, p.second);
+#else
+        for (auto & p : pieces) free(p.first);
+#endif
+    }
+};
+
+static void in_parallel(size_t n, const std::function<void(size_t, size_t, int)> & work) {
+    const int nt = std::max(1, std::min<int>(n_threads, 64));
+    std::vector<std::thread> threads;
+    for (int i = 0; i < nt; ++i) threads.emplace_back([&, i] { work(n*i/nt, n*(i + 1)/nt, i); });
+    for (auto & t : threads) t.join();
+}
+
+static void fill(ggml_tensor * t, uint64_t seed) {
+    char * data = (char *) t->data;
+    const size_t bytes = ggml_nbytes(t);
+    if (t->type == GGML_TYPE_MXFP4_R8 || t->type == GGML_TYPE_Q8_0_R8) {
+        // 8 exponents, or 8 scales in f16, then the values of 32 columns of 8 rows
+        const bool mx = t->type == GGML_TYPE_MXFP4_R8;
+        const size_t block = mx ? 136 : 272;
+        in_parallel(bytes/block, [&](size_t first, size_t last, int) {
+            random_bits rnd(seed + 1000*first);
+            for (size_t b = first; b < last; ++b) {
+                uint8_t * p = (uint8_t *) data + b*block;
+                for (size_t i = mx ? 8 : 16; i < block; i += 8) { const uint64_t v = rnd(); memcpy(p + i, &v, 8); }
+                if (mx) {
+                    for (int i = 0; i < 8; ++i) p[i] = 118 + rnd()%6;
+                } else {
+                    for (int i = 0; i < 8; ++i) ((ggml_fp16_t *) p)[i] = ggml_fp32_to_fp16(1e-4f*(1 + rnd()%20));
+                    for (size_t i = 16; i < block; ++i) if (p[i] == 0x80) p[i] = 0x81;
+                }
+            }
+        });
+        return;
+    }
+    static const std::vector<float> values = [] {
+        std::vector<float> v(65536);
+        random_bits rnd(5);
+        for (auto & x : v) {
+            const double u1 = ((rnd() >> 12) + 1)/4503599627370497.0, u2 = (rnd() >> 12)/4503599627370496.0;
+            x = (float) (std::sqrt(-2*std::log(u1))*std::cos(6.283185307179586*u2));
+        }
+        return v;
+    }();
+    in_parallel(ggml_nelements(t), [&](size_t first, size_t last, int) {
+        random_bits rnd(seed + 77*first);
+        for (size_t i = first; i < last; ++i) {
+            const float x = values[rnd()%65536];
+            if (t->type == GGML_TYPE_F16) ((ggml_fp16_t *) data)[i] = ggml_fp32_to_fp16(x); else ((float *) data)[i] = x;
+        }
+    });
+}
+
+struct way {
+    std::string name;
+    std::function<void()> choose;
+    bool same = true;    // the results are those of the first way, bit for bit
+};
+
+// The graphs differ in their weights only, taken in turn so that these come from the memory and not from the caches. result:
+// where they all write.
+static void compare(const std::string & what, const std::vector<ggml_cgraph *> & graphs, const std::vector<way> & ways, const ggml_tensor * result) {
+    std::vector<uint8_t> work;
+    const auto run = [&] (size_t g) {
+        ggml_cplan plan = ggml_graph_plan(graphs[g], n_threads);
+        if (work.size() < plan.work_size + 64) work.resize(plan.work_size + 64);
+        plan.work_data = (uint8_t *) (((uintptr_t) work.data() + 63) & ~(uintptr_t) 63);
+        const auto t0 = std::chrono::steady_clock::now();
+        ggml_graph_compute(graphs[g], &plan);
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+    printf("%s\n", what.c_str());
+    if (check) {
+        std::vector<char> ref;
+        for (const auto & w : ways) {
+            if (!w.same) continue;
+            w.choose();
+            memset(result->data, 0x55, ggml_nbytes(result));
+            run(0);
+            const char * p = (const char *) result->data;
+            if (ref.empty()) { ref.assign(p, p + ggml_nbytes(result)); continue; }
+            const bool ok = memcmp(ref.data(), p, ref.size()) == 0;
+            printf("    %-52s %s\n", w.name.c_str(), ok ? "the same results" : "OTHER RESULTS");
+            n_other_results += !ok;
+        }
+        return;
+    }
+    // the ways one after the other, round after round: what changes on the machine meanwhile changes for all of them
+    std::vector<std::vector<double>> ms(ways.size());
+    size_t g = 0;
+    for (int r = -1; r < n_rounds; ++r) {
+        for (size_t i = 0; i < ways.size(); ++i) {
+            ways[i].choose();
+            const double t = run(g++%graphs.size());
+            if (r >= 0) ms[i].push_back(t);
+        }
+    }
+    double first = 0;
+    for (size_t i = 0; i < ways.size(); ++i) {
+        std::sort(ms[i].begin(), ms[i].end());
+        const double median = ms[i][ms[i].size()/2];
+        if (i == 0) first = median;
+        printf("    %8.2f ms  (%.2f to %.2f)  %+6.1f%%  %s\n", median, ms[i].front(), ms[i].back(), 100*(median/first - 1), ways[i].name.c_str());
+    }
+    fflush(stdout);
+}
+
+static std::vector<way> expert_ways() {
+    std::vector<way> ways;
+    for (int k = 0; iqk_amx_expert_kernel(k); ++k) {
+        ways.push_back({ iqk_amx_expert_kernel(k), [k] { iqk_amx_enable(1); iqk_amx_expert_kernel(k); } });
+    }
+    ways.push_back({ "without AMX", [] { iqk_amx_enable(0); } });
+    return ways;
+}
+
+static ggml_tensor * tensor(ggml_context * ctx, arena & mem, ggml_type type, int64_t n0, int64_t n1, int64_t n2 = 1) {
+    ggml_tensor * t = ggml_new_tensor_3d(ctx, type, n0, n1, n2);
+    t->data = mem.take(ggml_nbytes(t));
+    return t;
+}
+
+static ggml_cgraph * graph_of(ggml_context * ctx, ggml_tensor * node, void * result) {
+    node->data = result;
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, node);
+    return gf;
+}
+
+static ggml_context * new_context() {
+    ggml_init_params ip = { (size_t) 32 << 20, nullptr, true };
+    return ggml_init(ip);
+}
+
+// Some experts are picked much more often than others, about 82 tokens each as in a batch of a text
+static void experts(bool up_gate) {
+    const int n_experts = check ? 5 : 40, n_tok = check ? 60 : 547, n_used = check ? 3 : 6;
+    const int n = check ? 160 : up_gate ? 5120 : 2304, n_rows = check ? 96 : up_gate ? 2304 : 5120;
+    arena mem;
+    ggml_context * ctx = new_context();
+    ggml_tensor * w1 = tensor(ctx, mem, GGML_TYPE_MXFP4_R8, n, n_rows, n_experts), * w2 = up_gate ? tensor(ctx, mem, GGML_TYPE_MXFP4_R8, n, n_rows, n_experts) : nullptr;
+    ggml_tensor * x = up_gate ? tensor(ctx, mem, GGML_TYPE_F32, n, 1, n_tok) : tensor(ctx, mem, GGML_TYPE_F32, n, n_used, n_tok);
+    ggml_tensor * ids = tensor(ctx, mem, GGML_TYPE_I32, n_used, n_tok);
+    fill(w1, 1);
+    if (w2) fill(w2, 2);
+    fill(x, 3);
+    random_bits rnd(4);
+    for (int t = 0; t < n_tok; ++t) {
+        int32_t * p = (int32_t *) ids->data + (size_t) t*n_used;
+        for (int k = 0; k < n_used; ++k) {
+            do {
+                const double u = (rnd() >> 12)/4503599627370496.0;
+                p[k] = std::min(n_experts - 1, (int) (n_experts*u*u));
+            } while (std::find(p, p + k, p[k]) != p + k);
+        }
+    }
+    ggml_tensor * node = up_gate ? ggml_moe_up_gate(ctx, w1, w2, x, ids, GGML_UNARY_OP_SILU) : ggml_mul_mat_id(ctx, w1, x, ids);
+    ggml_cgraph * gf = graph_of(ctx, node, mem.take(ggml_nbytes(node)));
+    compare(up_gate ? "experts, up and gate" : "experts, down", { gf }, expert_ways(), node);
+    ggml_free(ctx);
+}
+
+static void shared_expert() {
+    const int n = check ? 256 : 5120, n_rows = check ? 160 : 2304, n_tok = check ? 100 : 2048, n_copies = check ? 1 : 8;
+    arena mem;
+    ggml_context * ctx = new_context();
+    ggml_tensor * x = tensor(ctx, mem, GGML_TYPE_F32, n, n_tok), * node = nullptr;
+    fill(x, 1);
+    void * result = mem.take((size_t) n_rows*n_tok*sizeof(float));
+    std::vector<ggml_cgraph *> graphs;
+    for (int c = 0; c < n_copies; ++c) {
+        ggml_tensor * up = tensor(ctx, mem, GGML_TYPE_Q8_0_R8, n, n_rows), * gate = tensor(ctx, mem, GGML_TYPE_Q8_0_R8, n, n_rows);
+        fill(up, 2 + c);
+        fill(gate, 50 + c);
+        node = ggml_fused_up_gate(ctx, up, gate, x, GGML_UNARY_OP_SILU);
+        graphs.push_back(graph_of(ctx, node, result));
+    }
+    compare("shared expert, up and gate", graphs, expert_ways(), node);
+    ggml_free(ctx);
+}
+
+static void matrix(const char * name, int n, int n_rows, int n_groups) {
+    const int n_tok = check ? 160 : 2048;
+    if (check) { n = std::max(64, n/16/32*32); n_rows = std::max(64, n_rows/16/8*8); }
+    const size_t w_bytes = ggml_row_size(GGML_TYPE_Q8_0_R8, n)*n_rows*n_groups;
+    const int n_copies = check ? 1 : (int) std::max<size_t>(2, std::min<size_t>(16, ((size_t) 200 << 20)/w_bytes));
+    arena mem;
+    ggml_context * ctx = new_context();
+    ggml_tensor * x = tensor(ctx, mem, GGML_TYPE_F32, n, n_tok, n_groups), * node = nullptr;
+    fill(x, 1);
+    void * result = mem.take((size_t) n_rows*n_tok*n_groups*sizeof(float));
+    std::vector<ggml_cgraph *> graphs;
+    for (int c = 0; c < n_copies; ++c) {
+        ggml_tensor * w = tensor(ctx, mem, GGML_TYPE_Q8_0_R8, n, n_rows, n_groups);
+        fill(w, 2 + c);
+        node = ggml_mul_mat(ctx, w, x);
+        graphs.push_back(graph_of(ctx, node, result));
+    }
+    const auto with = [] (int mode, long w_bytes, int depth) {
+        return [=] { iqk_amx_enable(1); iqk_amx_mul_mode(mode); iqk_amx_mul_blocks(w_bytes, depth); };
+    };
+    const std::vector<way> ways = {
+        { "by rows, as up to rhel8-b5485",                    with(0, 0, 0) },
+        { "by rows and tokens",                               with(1, 0, 0) },
+        { "and 256 columns at a time",                        with(2, 0, 8) },
+        { "128 columns",                                      with(2, 0, 4) },
+        { "512 columns",                                      with(2, 0, 16) },
+        { "256 columns, 0.75 MB of weights in the L2 cache",  with(2, 3L << 18, 8) },
+        { "256 columns, 1.5 MB",                              with(2, 3L << 19, 8) },
+        { "without AMX",                                      [] { iqk_amx_enable(0); }, false },
+    };
+    compare(name, graphs, ways, node);
+    iqk_amx_mul_mode(-1);
+    iqk_amx_mul_blocks(0, 0);
+    ggml_free(ctx);
+}
+
+static void indexer() {
+    const int d = 128, n_head = 32, n_kv = check ? 2048 : 79744, n_tok = check ? 70 : 2048, n_top = check ? 100 : 512;
+    arena mem;
+    ggml_context * ctx = new_context();
+    ggml_tensor * k = tensor(ctx, mem, GGML_TYPE_F16, d, n_kv), * q = tensor(ctx, mem, GGML_TYPE_F32, d, n_head, n_tok);
+    ggml_tensor * w = tensor(ctx, mem, GGML_TYPE_F32, n_head, n_tok), * m = tensor(ctx, mem, GGML_TYPE_I32, 1, n_tok);
+    fill(k, 1);
+    fill(q, 2);
+    fill(w, 3);
+    for (int64_t i = 0; i < ggml_nelements(w); ++i) ((float *) w->data)[i] /= 64;
+    for (int t = 0; t < n_tok; ++t) ((int32_t *) m->data)[t] = n_kv - (n_tok - t)/2;
+    ggml_tensor * node = ggml_indexer_topk(ctx, k, q, w, m, nullptr, GGML_UNARY_OP_RELU, n_top, 0, false, nullptr);
+    ggml_cgraph * gf = graph_of(ctx, node, mem.take(ggml_nbytes(node)));
+    const auto ahead = [] (int n) { return [=] { iqk_amx_enable(1); iqk_amx_indexer_ahead(n); }; };
+    const int rounds = n_rounds;
+    n_rounds = std::min(n_rounds, 5);   // a tenth of a second each
+    compare("indexer, 79744 rows", { gf }, {
+        { "the products of a token taken up at once", ahead(0) },
+        { "one token later",                          ahead(1) },
+        { "two tokens later",                         ahead(2) },
+    }, node);
+    n_rounds = rounds;
+    iqk_amx_indexer_ahead(-1);
+    ggml_free(ctx);
+}
+
+int main(int argc, char ** argv) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if      (arg == "--check")               check     = true;
+        else if (arg == "-t" && i + 1 < argc)    n_threads = atoi(argv[++i]);
+        else if (arg == "-r" && i + 1 < argc)    n_rounds  = std::max(1, atoi(argv[++i]));
+        else {
+            printf("usage: numactl --interleave=all %s [-t threads] [-r rounds]   compares, in about half a minute\n"
+                   "       %s --check                                          checks the results, times nothing\n", argv[0], argv[0]);
+            return arg == "-h" || arg == "--help" ? 0 : 1;
+        }
+    }
+    if (n_threads <= 0) {
+        // one per physical core, as deepseek.sh
+        n_threads = std::max(1u, std::thread::hardware_concurrency());
+#ifdef __linux__
+        if (FILE * f = fopen("/sys/devices/system/cpu/smt/active", "r")) {
+            if (fgetc(f) == '1') n_threads = std::max(1, n_threads/2);
+            fclose(f);
+        }
+#endif
+        if (check) n_threads = std::min(n_threads, 4);
+    }
+    if (!check) ggml_numa_init(GGML_NUMA_STRATEGY_DISTRIBUTE);   // as the server with --numa-mirror
+    ggml_context * ctx = new_context();   // the tables of ggml
+    ggml_free(ctx);
+    if (!iqk_amx_experts()) {
+        printf("no AMX-INT8 on this machine, or not for this process: nothing to compare\n");
+        return check ? 0 : 1;
+    }
+    if (!check) {
+        printf("%d threads%s, %d rounds: median (lowest to highest), and the difference to the first line\n", n_threads,
+                ggml_is_numa() ? " on the NUMA nodes in turn" : "", n_rounds);
+    }
+    experts(true);
+    experts(false);
+    shared_expert();
+    matrix("attn_q_a, 1280 rows of 5120",          5120,  1280, 1);
+    matrix("attn_kv, 512 rows of 5120",            5120,   512, 1);
+    matrix("attn_q_b, 32768 rows of 1280",         1280, 32768, 1);
+    matrix("attn_output_a, 8 times 1024 of 4096",  4096,  1024, 8);
+    matrix("attn_output_b, 5120 rows of 8192",     8192,  5120, 1);
+    matrix("ffn_down_shexp, 5120 rows of 2304",    2304,  5120, 1);
+    indexer();
+    if (check) printf(n_other_results ? "%d way(s) give other results\n" : "all the ways give the same results\n", n_other_results);
+    return n_other_results ? 1 : 0;
+}

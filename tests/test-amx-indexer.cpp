@@ -33,7 +33,8 @@ long   iqk_amx_indexer_query_size(int d, int n_head);
 long   iqk_amx_indexer_keys_size(int d);
 void   iqk_amx_indexer_query(int d, int n_head, const float * q, long stride, void * out);
 void   iqk_amx_indexer_keys(int d, const uint16_t * k, long stride, void * out, float * norm);
-void   iqk_amx_indexer_scores(int d, int n_head, const void * keys, const void * query, const float * w, float * score);
+void   iqk_amx_indexer_scores(int d, int n_head, const void * keys, int n_tok, const void * const * query, const float * const * w, float * const * score);
+void   iqk_amx_indexer_ahead(int ahead);
 void   iqk_amx_tiles_begin(void);
 void   iqk_amx_tiles_end(void);
 }
@@ -83,7 +84,31 @@ static int test_bound() {
                     iqk_amx_tiles_begin();
                     iqk_amx_indexer_query(d, n_head, q.data(), d*sizeof(float), bq.data());
                     iqk_amx_indexer_keys(d, k.data(), d*sizeof(uint16_t), bk.data(), norm);
-                    iqk_amx_indexer_scores(d, n_head, bk.data(), bq.data(), w.data(), score);
+                    const void  * pq = bq.data();
+                    const float * pw = w.data();
+                    float       * ps = score;
+                    iqk_amx_indexer_scores(d, n_head, bk.data(), 1, &pq, &pw, &ps);
+                    // several tokens at once, whose products are taken up later: the same scores, for each of them
+                    for (int n_tok : { 1, 2, 3, 7 }) for (int ahead = 0; ahead < 3; ++ahead) {
+                        std::vector<float> many((size_t) 32*n_tok, 0.5f), w2(w.size(), 0.0f), one(32, 0.5f), other(32, 0.5f);
+                        for (int h = 0; h < n_head; ++h) w2[h] = 2*w[h] - 1;
+                        const float * pw2 = w2.data();
+                        ps = one.data();
+                        iqk_amx_indexer_ahead(0);
+                        iqk_amx_indexer_scores(d, n_head, bk.data(), 1, &pq, &pw, &ps);
+                        ps = other.data();
+                        iqk_amx_indexer_scores(d, n_head, bk.data(), 1, &pq, &pw2, &ps);
+                        const void * qs[7]; const float * ws[7]; float * ss[7];
+                        for (int t = 0; t < n_tok; ++t) { qs[t] = pq; ws[t] = t%3 == 1 ? pw2 : pw; ss[t] = many.data() + 32*t; }
+                        iqk_amx_indexer_ahead(ahead);
+                        iqk_amx_indexer_scores(d, n_head, bk.data(), n_tok, qs, ws, ss);
+                        iqk_amx_indexer_ahead(-1);
+                        for (int t = 0; t < n_tok; ++t) {
+                            if (memcmp(ss[t], t%3 == 1 ? other.data() : one.data(), 32*sizeof(float)) != 0 && n_fail++ < 5) {
+                                fprintf(stderr, "FAILED: %d values, %d heads: token %d of %d has other scores, %d taken up later\n", d, n_head, t, n_tok, ahead);
+                            }
+                        }
+                    }
                     iqk_amx_tiles_end();
                     double sum = 0, sum_w = 0;
                     for (int h = 0; h < n_head; ++h) {

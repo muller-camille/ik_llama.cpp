@@ -5350,6 +5350,12 @@ static int ggml_barrier_groups_wanted(void) {
         ? (int) g_state.numa.n_nodes : 0;
 }
 
+// The nodes the threads of a graph are on, thread i on node i % n: 1 if they are not pinned that way
+static int ggml_thread_n_nodes(const struct ggml_cplan * cplan) {
+    const bool own_affinity = cplan->cpu_affinity != NULL && cplan->n_cpu_affinity > 0;
+    return !own_affinity && g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_DISTRIBUTE && g_state.numa.n_nodes >= 2 ? (int) g_state.numa.n_nodes : 1;
+}
+
 // once the number of threads is known, before any of them computes
 static void ggml_barrier_setup(struct ggml_compute_state_shared * shared, bool own_affinity) {
     shared->bar_n_groups  = 0;
@@ -6603,8 +6609,17 @@ float ggml_get_input_scale(const struct ggml_tensor * tensor) {
     return scale;
 }
 
+bool ggml_mul_mat_f32_values_supported(void) {
+#if GGML_USE_IQK_MULMAT && defined(__x86_64__)
+    return true;
+#else
+    return false;
+#endif
+}
+
 static inline enum ggml_type ggml_mul_mat_vec_dot_type(const struct ggml_tensor * a, int64_t n_col, enum ggml_op op) {
 #if GGML_USE_IQK_MULMAT
+    if (op == GGML_OP_MUL_MAT && a->type == GGML_TYPE_BF16 && (a->flags & GGML_TENSOR_FLAG_F32_VALUES)) return GGML_TYPE_F32;
 #if defined(__aarch64__) && !defined(__ARM_FEATURE_BF16)
     const int min_col = 4;
     GGML_UNUSED(op);
@@ -22307,13 +22322,8 @@ static void ggml_compute_forward_set_rows_f32(
     const int ith = params->ith;
     const int nth = params->nth;
 
-    // rows per thread
-    const int64_t dr = (nr + nth - 1)/nth;
-
-    // row range for this thread
-    const int64_t ir0 = dr*ith;
-    const int64_t ir1 = MIN(ir0 + dr, nr);
-
+    // A thread writes the rows of dst that are its own, i1 % nth == ith, in the order of the list: a row that is named
+    // twice ends as the last one says, as with one thread.
     ggml_from_float_t const from_float = type_traits[dst->type].from_float;
     // F32 has no from_float entry in type_traits (it is NULL), so set_rows into an F32
     // destination would call a NULL function pointer and crash. Handle F32 dst with a
@@ -22324,7 +22334,7 @@ static void ggml_compute_forward_set_rows_f32(
     if (src1->type == GGML_TYPE_I64) {
         for (int64_t i03 = 0; i03 < ne03; ++i03) {
             for (int64_t i02 = 0; i02 < ne02; ++i02) {
-                for (int64_t i = ir0; i < ir1; ++i) {
+                for (int64_t i = 0; i < nr; ++i) {
                     const int64_t i12 = i03%ne12;
                     const int64_t i11 = i02%ne11;
                     const int64_t i10 = i;
@@ -22332,6 +22342,7 @@ static void ggml_compute_forward_set_rows_f32(
                     const int64_t i1 = *(int64_t*) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
 
                     GGML_ASSERT(i1 >= 0 && i1 < ne1);
+                    if (nth > 1 && (uint32_t) i1 % (uint32_t) nth != (uint32_t) ith) continue;
 
                     const float * src_row = (const float *) ((char *) src0->data + i*nb01 + i02*nb02 + i03*nb03);
                     char *        dst_row = (char *) dst->data + i1*nb1 + i02*nb2 + i03*nb3;
@@ -22344,7 +22355,7 @@ static void ggml_compute_forward_set_rows_f32(
     else if (src1->type == GGML_TYPE_I32) {
         for (int64_t i03 = 0; i03 < ne03; ++i03) {
             for (int64_t i02 = 0; i02 < ne02; ++i02) {
-                for (int64_t i = ir0; i < ir1; ++i) {
+                for (int64_t i = 0; i < nr; ++i) {
                     const int64_t i12 = i03%ne12;
                     const int64_t i11 = i02%ne11;
                     const int64_t i10 = i;
@@ -22352,6 +22363,7 @@ static void ggml_compute_forward_set_rows_f32(
                     const int64_t i1 = *(int32_t*) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
 
                     GGML_ASSERT(i1 >= 0 && i1 < ne1);
+                    if (nth > 1 && (uint32_t) i1 % (uint32_t) nth != (uint32_t) ith) continue;
 
                     const float * src_row = (const float *) ((char *) src0->data + i*nb01 + i02*nb02 + i03*nb03);
                     char *        dst_row = (char *) dst->data + i1*nb1 + i02*nb2 + i03*nb3;
@@ -31456,6 +31468,8 @@ static void clear_numa_thread_affinity(void) {}
 static void set_cpu_thread_affinity(const struct ggml_cplan * cplan, int thread_n) { UNUSED(cplan); UNUSED(thread_n); }
 #endif
 
+static inline bool ggml_node_is_serial(const struct ggml_tensor * node, int nth);
+
 static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
     int n_tasks = 0;
 
@@ -31587,10 +31601,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_GET_ROWS:
         case GGML_OP_SET_ROWS:
             {
-                // FIXME: get_rows can use additional threads, but the cost of launching additional threads
-                // decreases performance with GPU offloading
-                //n_tasks = n_threads;
-                n_tasks = 1;
+                // a few rows are not worth launching threads for, when nothing else in the graph has work for them
+                n_tasks = ggml_node_is_serial(node, n_threads) ? 1 : n_threads;
             } break;
         case GGML_OP_SET:
         case GGML_OP_RESHAPE:
@@ -32337,6 +32349,7 @@ static void ggml_prof_report(void) {
             if (row->elapsed_ns < elapsed_ns/500) { // below 0.2%
                 rest.n_run      += row->n_run;
                 rest.elapsed_ns += row->elapsed_ns;
+                rest.work_ns    += row->work_ns;
                 continue;
             }
             const double e = (double)MAX(1, row->elapsed_ns);
@@ -32352,8 +32365,9 @@ static void ggml_prof_report(void) {
                     ggml_op_name((enum ggml_op)row->op), g_prof_labels[row->label]);
         }
         if (rest.n_run > 0) {
-            fprintf(stderr, "ggml_profile: %8.3f %5.1f%% %7.1f %39s other\n",
-                    rest.elapsed_ns*ms, 100.*rest.elapsed_ns/MAX(1, elapsed_ns), rest.n_run/n_graphs, "");
+            fprintf(stderr, "ggml_profile: %8.3f %5.1f%% %7.1f %4.0f%% %33s other\n",
+                    rest.elapsed_ns*ms, 100.*rest.elapsed_ns/MAX(1, elapsed_ns), rest.n_run/n_graphs,
+                    100.*rest.work_ns/n_threads/MAX(1, rest.elapsed_ns), "");
         }
         fprintf(stderr, "ggml_profile: busy, thread by thread, in %% of the time in the nodes:");
         for (int t = 0; t < n_threads; ++t) {
@@ -32417,11 +32431,15 @@ static inline bool ggml_node_is_serial(const struct ggml_tensor * node, int nth)
             return ggml_nelements(node) <= 16384;
         case GGML_OP_REPEAT:
         case GGML_OP_CONCAT:
-        case GGML_OP_GET_ROWS:
             return ggml_nelements(node) <= 16384;
+        case GGML_OP_GET_ROWS:
+            // a row has to be found for each index: the 6 weights of the experts of 2048 tokens, one value each, took one
+            // thread 0.46 ms (rhel8-b5482)
+            return ggml_nelements(node) <= 16384 && ggml_nelements(node->src[1]) <= 1024;
         case GGML_OP_SET_ROWS:
-            // the result is the whole destination, the work is the rows that are written
-            return ggml_nelements(node->src[1]) <= 16384;
+            // The result is the whole destination, the work is the rows that are written: 2048 rows of 512 values to be
+            // turned into f16 took one thread 0.48 ms.
+            return ggml_nelements(node->src[0]) <= 32768;
         case GGML_OP_ROPE:
         case GGML_OP_ROPE_BACK:
             return ggml_nelements(node) <= 4096;
@@ -32443,6 +32461,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     set_numa_thread_affinity(state->ith);
     set_cpu_thread_affinity(cplan, state->ith); // explicit affinity takes precedence over NUMA
     g_barrier_group = state->shared->bar_n_groups > 1 ? state->ith % state->shared->bar_n_groups : 0;
+#if GGML_USE_IQK_MULMAT
+    iqk_amx_thread_nodes(state->shared->n_threads, ggml_thread_n_nodes(cplan));
+#endif
 
     struct ggml_compute_params params = {
         /*.ith   =*/ state->ith,

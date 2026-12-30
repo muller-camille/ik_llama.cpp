@@ -450,6 +450,11 @@ llama_model::~llama_model() {
 #endif
         ggml_backend_buffer_free(buf);
     }
+#ifdef __linux__
+    for (const auto & piece : extra_memory) {
+        munmap(piece.first, piece.second);
+    }
+#endif
     while (!lora_adapters.empty()) {
         llama_lora_adapter_free(*lora_adapters.begin());
     }
@@ -6186,6 +6191,107 @@ static void llm_numa_shard_file(llama_model_loader & ml, llama_model & model, si
 }
 #endif
 
+// The gate that picks the experts of a layer is in F32 in the files of DeepSeek-V4.1, 8 MB of each layer that every token
+// reads, but its values are those of the BF16 weights the model was published with. Where that holds for every value of the
+// gate, it is kept in BF16 as well, on each NUMA node, and the graphs of a few tokens read half as much for the same result
+// (GGML_TENSOR_FLAG_F32_VALUES). Large batches keep to F32: there the values come from the caches, and widening them takes
+// longer than reading them. LLAMA_GATE_BF16=0 in the environment turns this off.
+static void llm_gates_as_bf16(llama_model & model) {
+#ifdef __linux__
+    const char * env = getenv("LLAMA_GATE_BF16");
+    if ((env && env[0] == '0') || !ggml_mul_mat_f32_values_supported() || llama_supports_gpu_offload()) {
+        return;
+    }
+    const auto gate_of = [&model] (size_t il) -> const ggml_tensor * {
+        const ggml_tensor * t = model.layers[il].ffn_gate_inp;
+        const bool ok = t && t->type == GGML_TYPE_F32 && t->data && !t->extra && ggml_is_contiguous(t) && ggml_n_dims(t) == 2 &&
+            t->ne[0] % 16 == 0 && t->buffer && ggml_backend_buffer_is_host(t->buffer);
+        return ok ? t : nullptr;
+    };
+    std::vector<size_t> which;
+    size_t size = 0;
+    for (size_t il = 0; il < model.layers.size(); ++il) {
+        const ggml_tensor * t = gate_of(il);
+        if (!t) {
+            continue;
+        }
+        const uint32_t * x = (const uint32_t *) t->data;
+        const int64_t n = ggml_nelements(t);
+        uint32_t low = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            low |= x[i] & 0xffff;
+        }
+        if (low == 0) {
+            which.push_back(il);
+            size += GGML_PAD(n*sizeof(ggml_bf16_t), 4096);
+        }
+    }
+    if (which.empty()) {
+        return;
+    }
+    int n_nodes = 1;
+    if (ggml_is_numa()) {
+        while (access(format("/sys/devices/system/node/node%d", n_nodes).c_str(), F_OK) == 0) {
+            ++n_nodes;
+        }
+    }
+    std::vector<char *> copies;
+    for (int k = 0; k < n_nodes; ++k) {
+        void * p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) {
+            LLAMA_LOG_WARN("%s: no memory for the gates of the experts in 16 bits: they are read in 32\n", __func__);
+            return;
+        }
+        model.extra_memory.emplace_back(p, size);
+        madvise(p, size, MADV_HUGEPAGE);
+        if (n_nodes > 1) {
+            // copy k is for the threads of node k; where this fails it is only read more slowly
+            const unsigned long mask = 1ul << k;
+            constexpr int k_mpol_bind = 2;
+            if (syscall(SYS_mbind, p, size, k_mpol_bind, &mask, 8*sizeof(mask), 0) != 0) {
+                LLAMA_LOG_WARN("%s: cannot place the copy of node %d on it\n", __func__, k);
+            }
+        }
+        copies.push_back((char *) p);
+    }
+    ggml_init_params ip = { ggml_tensor_overhead()*(which.size() + 1), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(copies[0], size);
+    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    model.ctxs.push_back(ctx);
+    model.bufs.push_back(buf);
+    size_t offs = 0;
+    for (size_t il : which) {
+        const ggml_tensor * t = gate_of(il);
+        const int64_t n = ggml_nelements(t);
+        for (char * copy : copies) {
+            ggml_bf16_t * y = (ggml_bf16_t *) (copy + offs);
+            const uint32_t * x = (const uint32_t *) t->data;
+            for (int64_t i = 0; i < n; ++i) {
+                y[i].bits = (uint16_t) (x[i] >> 16);
+            }
+        }
+        ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, t->ne[0], t->ne[1]);
+        g->data   = copies[0] + offs;
+        g->buffer = buf;
+        g->flags |= GGML_TENSOR_FLAG_F32_VALUES;
+        ggml_set_name(g, t->name);
+        model.layers[il].ffn_gate_inp_bf16 = g;
+        offs += GGML_PAD(n*sizeof(ggml_bf16_t), 4096);
+    }
+    if (n_nodes > 1) {
+        model.numa_mirror_addrs.push_back(copies[0]);
+        for (int k = 1; k < n_nodes; ++k) {
+            ggml_numa_mirror_add(copies[0], size, copies[k]);
+        }
+    }
+    LLAMA_LOG_INFO("%s: the gates of the experts of %zu layers have 16-bit values: %.0f MiB on each of %d NUMA node(s), for the graphs of a few tokens\n",
+            __func__, which.size(), size/1024.0/1024.0, n_nodes);
+#else
+    (void) model;
+#endif
+}
+
 // --numa-mirror: map the copies of the model files found in the given directories, one directory per extra NUMA node.
 // The matrix multiplications then read the copy that belongs to the calling thread (see ggml_numa_mirror_add).
 static void llm_numa_mirror_init(llama_model_loader & ml, llama_model & model, const std::string & dirs, bool shard) {
@@ -6466,6 +6572,9 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
         }
         if (params.numa_mirror && params.numa_mirror[0] && !params.dry_run) {
             llm_numa_mirror_init(ml, model, params.numa_mirror, params.numa_shard);
+        }
+        if (!params.dry_run && !params.vocab_only) {
+            llm_gates_as_bf16(model);
         }
 
         const enum llama_mtp_package mtp_package = llama_model_mtp_package(&model);

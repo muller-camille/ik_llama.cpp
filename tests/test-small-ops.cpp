@@ -270,6 +270,67 @@ static void test_float_batch(ggml_type type, int n, int n_rows, int T) {
 }
 
 // hc_proj by tokens against rms_norm, mul_mat and mul_multi_add on each token alone
+// A BF16 matrix that stands for an F32 one: the products of the F32 one, bit for bit
+static void test_f32_values(int n, int n_rows, int T) {
+    ggml_init_params ip = { (size_t) 16*n*(n_rows + 2*T) + (size_t) 64*n_rows*T + ((size_t) 16 << 20), nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * w = rnd(ctx, n, n_rows), * x = rnd(ctx, n, T), * w16 = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, n, n_rows);
+    for (int64_t i = 0; i < ggml_nelements(w); ++i) {
+        uint32_t u;
+        memcpy(&u, (float *) w->data + i, 4);
+        u &= 0xffff0000u;
+        memcpy((float *) w->data + i, &u, 4);
+        ((ggml_bf16_t *) w16->data)[i].bits = (uint16_t) (u >> 16);
+    }
+    w16->flags |= GGML_TENSOR_FLAG_F32_VALUES;
+    const std::vector<float> ref = compute(ctx, ggml_mul_mat(ctx, w, x), 1);
+    for (int n_threads : k_threads) {
+        const std::vector<float> y = compute(ctx, ggml_mul_mat(ctx, w16, x), n_threads);
+        CHECK(y.size() == ref.size() && same_bits(y.data(), ref.data(), ref.size()));
+    }
+    ggml_free(ctx);
+}
+
+// Rows written to and read from a tensor by many threads: as by one, also where a row is named twice
+static void test_rows(ggml_type type, int n, int n_rows, int n_all) {
+    ggml_init_params ip = { (size_t) 64*n*(n_rows + n_all) + ((size_t) 16 << 20), nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * x = rnd(ctx, n, n_rows), * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_rows), * all = ggml_new_tensor_2d(ctx, type, n, n_all);
+    std::uniform_int_distribution<int> row(0, n_all - 1);
+    for (int i = 0; i < n_rows; ++i) ((int32_t *) ids->data)[i] = i%3 ? (i + 7)%n_all : row(rng);
+    std::vector<char> ref;
+    for (int n_threads : k_threads) {
+        memset(all->data, 0, ggml_nbytes(all));
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, all, x, ids));
+        ggml_graph_compute_with_ctx(ctx, gf, n_threads);
+        const char * p = (const char *) all->data;
+        if (n_threads == 1) ref.assign(p, p + ggml_nbytes(all));
+        CHECK(memcmp(p, ref.data(), ref.size()) == 0);
+    }
+    if (type == GGML_TYPE_F16) {
+        // the last row of the list that names a place is the one that is there
+        std::vector<int> last(n_all, -1);
+        for (int i = 0; i < n_rows; ++i) last[((int32_t *) ids->data)[i]] = i;
+        for (int r = 0; r < n_all; ++r) for (int j = 0; j < n; ++j) {
+            const ggml_fp16_t want = last[r] < 0 ? 0 : ggml_fp32_to_fp16(((float *) x->data)[(size_t) last[r]*n + j]);
+            CHECK(((ggml_fp16_t *) ref.data())[(size_t) r*n + j] == want);
+        }
+    }
+    // one value for each index, as the weights of the experts of a batch are picked
+    ggml_tensor * probs = rnd(ctx, 1, 384, n_rows), * picks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 6, n_rows);
+    for (int64_t i = 0; i < ggml_nelements(picks); ++i) ((int32_t *) picks->data)[i] = rng()%384;
+    for (int n_threads : k_threads) {
+        const std::vector<float> y = compute(ctx, ggml_get_rows(ctx, probs, picks), n_threads);
+        bool same = true;
+        for (int t = 0; t < n_rows; ++t) for (int k = 0; k < 6; ++k) {
+            same = same && y[6*t + k] == ((float *) probs->data)[(size_t) 384*t + ((int32_t *) picks->data)[6*t + k]];
+        }
+        CHECK(same);
+    }
+    ggml_free(ctx);
+}
+
 static void test_hc_tokens(int ne0, int T) {
     constexpr int S = 4, M = 24;
     ggml_init_params ip = { (size_t) 64*ne0*S*(T + 16) + ((size_t) 64 << 20), nullptr, false };
@@ -456,6 +517,15 @@ int main() {
         test_float_batch(GGML_TYPE_F32, 20480, 24, T);   // its hyper-connections
         test_float_batch(GGML_TYPE_F32, 100,   37, T);
         test_float_batch(GGML_TYPE_F16, 384,   50, T);
+    }
+    for (int T = 1; T <= 17; ++T) {
+        test_f32_values(5120, 384, T);
+        test_f32_values(320,   37, T);
+    }
+    for (int n_rows : { 1, 40, 170, 1100, 2048 }) {
+        test_rows(GGML_TYPE_F16, 512, n_rows, 4352);
+        test_rows(GGML_TYPE_F16, 128, n_rows, 300);
+        test_rows(GGML_TYPE_F32, 64,  n_rows, 2100);
     }
     for (bool back : { false, true }) {
         test_rope(512,  64, 64, 1, back); // DeepSeek-V4 query: many rows, one position

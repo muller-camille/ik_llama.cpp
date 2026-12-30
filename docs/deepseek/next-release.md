@@ -1,8 +1,8 @@
-since: rhel8-b5485
+since: rhel8-b5486
 
-Three changes for the reading of a prompt with DeepSeek-V4.1. The same tokens: the results are the same bit for bit. None is measured yet; the times are those of `rhel8-b5482`, where a batch of 2048 tokens takes 3,396 ms.
+The same tokens: the results are the same bit for bit. Nothing here is measured yet.
 
-- **The experts in larger pieces** (1,039 ms): each of the 32 threads wrote the same tokens for the tiles of AMX again, 17% of that time. Now about a fifth of that is left. `GGML_EXPERT_PIECES=32` goes back with 32 threads.
-- **The matrix products shared by rows and tokens** (about 660 ms): each thread read the values of all the tokens to compute a few rows. Now it has more rows and fewer tokens. `GGML_AMX_MUL=0` goes back.
-- **The up and gate matrices of the shared expert through AMX** (140 ms), as the other experts. `GGML_AMX_SHARED_EXPERT=0` goes back.
-- `GGML_PROFILE=1` gives these products by phase, and how many rows of the indexer a first, rough product would leave to compute.
+- **`llama-amx-bench`**: compares on the server, without a model, the ways to compute the products of a batch with AMX. Stop the server, then `numactl --interleave=all ./llama-amx-bench`, about half a minute. The fastest ones will be the defaults of a later release.
+- **Reading: a group of threads that shares tokens is on one processor.** In `rhel8-b5486` each group was on both, because the threads are placed on the two processors in turn, and half of its tokens came from the other one.
+- **Reading: the rows of the cache and the weights of the experts are written and read by all the threads**, no longer by one: about 19 ms of a batch of 3,396 (`rhel8-b5482`).
+- **Generation: the matrix that picks the experts is read in 16 bits**, which hold its values exactly; each value is checked when the model is loaded. It takes about 1.2 ms of a step of the draft in 32 bits. `LLAMA_GATE_BF16=0` goes back.

@@ -43,6 +43,17 @@ IQK_API void iqk_amx_enable(int on);
 // GGML_AMX_MUL in the environment says, 2 if it says nothing. The results are the same bit for bit.
 IQK_API void iqk_amx_mul_mode(int mode);
 
+// for llama-amx-bench: bytes of converted weights kept in the L2 cache, and blocks of 32 columns at a time; 0 = the usual ones
+IQK_API void iqk_amx_mul_blocks(long w_bytes, int depth);
+
+// The calling thread is one of nth, and thread i of them is on NUMA node i%n_nodes. A product for which these nth threads
+// form a grid gives the threads of a node the tokens which that node prepared: thread i those from i*ceil(n_tok/nth) on.
+IQK_API void iqk_amx_thread_nodes(int nth, int n_nodes);
+// the place of thread ith among the nth when those of the first node come first, then those of the next one
+IQK_API int  iqk_amx_thread_rank(int ith, int nth);
+// the tokens in units of `unit`, those which the first node prepared first: order[0 .. ceil(n_tok/unit))
+IQK_API void iqk_amx_token_order(long n_tok, int unit, int nth, int * order);
+
 // 1 if the attention of a batch of tokens goes through the tiles (iqk_amx_flash_attn below): iqk_amx_bf16() is 1
 // and GGML_AMX_ATTN=1 is in the environment. It is off unless asked for.
 IQK_API int iqk_amx_attn(void);
@@ -105,9 +116,12 @@ IQK_API void iqk_amx_indexer_query(int d, int n_head, const float * q, long stri
 // 32 rows of the index keys, d f16 values each, stride bytes apart, as the tiles take them, and their norms
 IQK_API void iqk_amx_indexer_keys(int d, const uint16_t * k, long stride, void * out, float * norm);
 
-// score[r] += the score of row r, for the 32 rows of iqk_amx_indexer_keys. w: n_head weights, with zeros after them
-// up to a multiple of 32. Between iqk_amx_tiles_begin and iqk_amx_tiles_end, on the same thread.
-IQK_API void iqk_amx_indexer_scores(int d, int n_head, const void * keys, const void * query, const float * w, float * score);
+// For each of the n_tok tokens t: score[t][r] += the score of row r, for the 32 rows of iqk_amx_indexer_keys. w[t]: n_head
+// weights, with zeros after them up to a multiple of 32. Between iqk_amx_tiles_begin and iqk_amx_tiles_end, on the same thread.
+IQK_API void iqk_amx_indexer_scores(int d, int n_head, const void * keys, int n_tok, const void * const * query, const float * const * w, float * const * score);
+// for the tests and llama-amx-bench: how many tokens later the products of a token are taken up, 0 to 2; -1 = as
+// GGML_AMX_INDEXER_AHEAD says, 0 if it says nothing. The scores are the same bit for bit.
+IQK_API void iqk_amx_indexer_ahead(int ahead);
 
 // the tiles of this thread: 8 of 16 rows of 64 bytes
 IQK_API void iqk_amx_tiles_begin(void);
@@ -136,6 +150,10 @@ IQK_API void iqk_amx_phases_report(void);
 // The number of tokens from which on an expert goes through the tiles. 0 = never: iqk_amx_bf16() is 0, the processor
 // has no AMX-INT8, or GGML_AMX_EXPERTS=0 is in the environment (another number there replaces the usual one)
 IQK_API int iqk_amx_experts(void);
+
+// For the tests and llama-amx-bench: way k to compute the products of the experts from now on, -1 = as GGML_AMX_EXPERT_KERNEL
+// says, 0 if it says nothing. Gives its name, nullptr if there is none. The results are the same bit for bit.
+IQK_API const char * iqk_amx_expert_kernel(int k);
 
 // bytes that the functions below write, and floats of iqk_amx_experts_product (multiples of 64 bytes)
 IQK_API long iqk_amx_experts_weights_size(int n, int n_rows);

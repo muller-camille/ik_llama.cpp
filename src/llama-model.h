@@ -308,6 +308,7 @@ struct llama_layer {
 
     // ff MoE
     struct ggml_tensor * ffn_gate_inp = nullptr;
+    struct ggml_tensor * ffn_gate_inp_bf16 = nullptr;   // the same values in 16 bits, for a few tokens (llm_gates_as_bf16)
     struct ggml_tensor * ffn_gate_exps = nullptr;
     struct ggml_tensor * ffn_down_exps = nullptr;
     struct ggml_tensor * ffn_up_exps  = nullptr;
@@ -666,6 +667,9 @@ struct llama_model {
     llama_mmaps numa_mirror_mappings;
     std::vector<const void *> numa_mirror_addrs; // mappings registered with ggml_numa_mirror_add
     std::vector<const void *> numa_shard_datas;  // expert weights registered with ggml_numa_shard_add (--numa-shard)
+
+    // memory of the weights kept in another form next to the files, one piece per NUMA node (llm_gates_as_bf16)
+    std::vector<std::pair<void *, size_t>> extra_memory;
 
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;

@@ -16,6 +16,8 @@
 extern "C" {
 int  iqk_amx_experts(void);
 void iqk_amx_enable(int on);
+const char * iqk_amx_expert_kernel(int k);
+void iqk_amx_thread_nodes(int nth, int n_nodes);
 bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11, int typeA, const void * A, long strideA, int typeB, const void * B, long strideB,
         float * C, long nb1, long nb2, const void * vrow_mapping, int ith, int nth);
 bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int ne11, int unary_op,
@@ -51,6 +53,15 @@ static void fill_floats(float * x, int64_t n, int64_t run) {
 }
 
 static int n_cases = 0, n_fail = 0;
+
+// Pass 0 is without the tiles, 1 with them, 2 with another of the ways to compute the products
+static const int k_passes = 3;
+static void start_pass(int pass) {
+    static int other = 0, n_kernels = 0;
+    while (n_kernels == 0 || iqk_amx_expert_kernel(n_kernels)) ++n_kernels;
+    iqk_amx_enable(pass > 0);
+    iqk_amx_expert_kernel(pass < 2 ? 0 : 1 + other++%(n_kernels - 1));
+}
 
 static void compare(const std::vector<float> & usual, const std::vector<float> & amx, const char * what) {
     ++n_cases;
@@ -116,9 +127,9 @@ static void test_graph(int n, int n_rows, int n_experts, int n_used, int n_tok, 
     plan.work_data = (uint8_t *) (((uintptr_t) work.data() + 63) & ~(uintptr_t) 63);
 
     std::vector<std::vector<float>> usual;
-    for (int amx = 0; amx < 2; ++amx) {
+    for (int amx = 0; amx < k_passes; ++amx) {
         for (auto * t : out) memset(t->data, 0xaa, ggml_nbytes(t));
-        iqk_amx_enable(amx);
+        start_pass(amx);
         ggml_graph_compute(gf, &plan);
         for (size_t i = 0; i < out.size(); ++i) {
             std::vector<float> r((const float *) out[i]->data, (const float *) out[i]->data + ggml_nelements(out[i]));
@@ -157,8 +168,8 @@ static void test_expert(int n, int n_rows, int n_tok, int nth) {
     std::shuffle(rows.begin(), rows.end(), rng);
 
     std::vector<float> usual[2];
-    for (int amx = 0; amx < 2; ++amx) {
-        iqk_amx_enable(amx);
+    for (int amx = 0; amx < k_passes; ++amx) {
+        start_pass(amx);
         for (int kind = 0; kind < 2; ++kind) {
             std::vector<float> out((size_t) n_rows*2*ne11*n_all, -7.0f);
             const long nb1 = n_rows*sizeof(float), nb2 = nb1*2*ne11;
@@ -214,8 +225,9 @@ static void test_shared(int n, int n_rows, int n_tok, int nth, int n_threads) {
     ggml_build_forward_expand(gf, node);
 
     std::vector<float> usual[2];
-    for (int amx = 0; amx < 2; ++amx) {
-        iqk_amx_enable(amx);
+    for (int amx = 0; amx < k_passes; ++amx) {
+        start_pass(amx);
+        iqk_amx_thread_nodes(nth, amx);   // the shares as those of threads on one node, then on two
         const int gap = 5;   // floats after the rows of a token that are not to be written
         std::vector<float> out((size_t) (n_rows + gap)*n_tok, -7.0f);
         for (int ith = 0; ith < nth; ++ith) {

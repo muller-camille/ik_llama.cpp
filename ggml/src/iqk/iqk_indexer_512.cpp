@@ -1244,10 +1244,18 @@ bool idx512_amx_score(const idx512_plan & p, const struct ggml_tensor * dst, con
             numbers  = numbers && norm[ik + r] <= k_amx_max_norm;   // false for a NaN
             max_norm = std::max(max_norm, norm[ik + r]);
         }
-        for (int t = 0; t < nt; ++t) {
-            if (c[t].tok.wanted) {
-                iqk_amx_indexer_scores(p.d, p.n_head, keys, aq(t), aw(t), scores + (size_t) t*p.n_kv + ik);
+        for (int t = 0; t < nt; ) {
+            const void  * query[k_amx_tile_max];
+            const float * weight[k_amx_tile_max];
+            float       * score[k_amx_tile_max];
+            int n = 0;
+            for (; t < nt && n < k_amx_tile_max; ++t) {
+                if (!c[t].tok.wanted) continue;
+                query[n]   = aq(t);
+                weight[n]  = aw(t);
+                score[n++] = scores + (size_t) t*p.n_kv + ik;
             }
+            iqk_amx_indexer_scores(p.d, p.n_head, keys, n, query, weight, score);
         }
     }
     iqk_amx_tiles_end();

@@ -20,6 +20,8 @@ extern "C" {
 int  iqk_amx_bf16(void);
 void iqk_amx_enable(int on);
 void iqk_amx_mul_mode(int mode);
+void iqk_amx_mul_blocks(long w_bytes, int depth);
+void iqk_amx_thread_nodes(int nth, int n_nodes);
 void iqk_amx_from_float(const float * x, void * y, int64_t n);
 }
 bool iqk_amx_mul_mat(long Nx, long Ny, long ne00, int typeA, const void * A, long strideA,
@@ -157,8 +159,15 @@ static void check_ways(int ne00, int nx, int ny, int nth) {
     for (int t = 0; t < ny; ++t) iqk_amx_from_float((const float *) s.x->data + (size_t) t*ne00, y.data() + t*row_y, ne00);
     std::vector<float> ref;
     iqk_amx_enable(1);
-    for (int mode = 0; mode < 3; ++mode) {
+    // by rows, by rows and tokens, and by blocks of columns; then with the threads on 2 and 4 nodes, and other blocks
+    const struct { int mode, n_nodes; long w_bytes; int depth; } ways[] = {
+        { 0, 1, 0, 0 }, { 1, 1, 0, 0 }, { 2, 1, 0, 0 }, { 2, 2, 0, 0 }, { 1, 4, 1L << 19, 0 }, { 2, 2, 3L << 19, 16 }, { 2, 3, 1L << 18, 3 },
+    };
+    for (const auto & way : ways) {
+        const int mode = way.mode;
         iqk_amx_mul_mode(mode);
+        iqk_amx_thread_nodes(nth, way.n_nodes);   // of no effect where the threads are not a multiple of the nodes
+        iqk_amx_mul_blocks(way.w_bytes, way.depth);
         std::vector<float> z((size_t) (nx + gap)*ny, -7.0f);
         for (int ith = 0; ith < nth; ++ith) {
             if (!iqk_amx_mul_mat(nx, ny, ne00, GGML_TYPE_Q8_0_R8, s.w->data, s.w->nb[1], y.data(), row_y, z.data(), nx + gap, ith, nth)) {
@@ -169,10 +178,13 @@ static void check_ways(int ne00, int nx, int ny, int nth) {
         ++n_ways;
         if (memcmp(ref.data(), z.data(), z.size()*sizeof(float)) != 0) {
             ++n_fail;
-            printf("FAIL %d x %d, %d tokens, %d shares: other bits with GGML_AMX_MUL=%d\n", nx, ne00, ny, nth, mode);
+            printf("FAIL %d x %d, %d tokens, %d shares: other bits with GGML_AMX_MUL=%d, %d nodes, %ld bytes, depth %d\n", nx, ne00, ny, nth, mode,
+                    way.n_nodes, way.w_bytes, way.depth);
         }
     }
     iqk_amx_mul_mode(-1);
+    iqk_amx_mul_blocks(0, 0);
+    iqk_amx_thread_nodes(1, 1);
     ggml_free(s.ctx);
 }
 
