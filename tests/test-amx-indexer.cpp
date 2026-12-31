@@ -40,6 +40,7 @@ void   iqk_amx_indexer_scores(int d, int n_head, const void * keys, int n_tok, c
 void   iqk_amx_indexer_ahead(int ahead);
 void   iqk_amx_tiles_begin(void);
 void   iqk_amx_tiles_end(void);
+long   iqk_indexer512_passes(int left);
 }
 
 using rng_t = std::mt19937;
@@ -189,10 +190,30 @@ struct rows_case {
     bool positive, few_visible;
 };
 
-static std::vector<rows_case> make_cases(bool large) {
-    rng_t rng(large ? 7 : 5);
+// 2: batches with many tokens for a thread, which goes through the keys once for all of them
+static std::vector<rows_case> make_cases(int large) {
+    rng_t rng(large == 2 ? 11 : large ? 7 : 5);
     auto pick = [&rng](std::initializer_list<int> l) { return *(l.begin() + rng() % l.size()); };
     std::vector<rows_case> cases;
+    for (int i = 0; large == 2 && i < 56; ++i) {
+        rows_case c = {};
+        c.keys      = i % KEYS_N;
+        c.d         = pick({ 64, 128, 128 });
+        c.n_head    = pick({ 16, 32, 32 });
+        c.n_kv      = pick({ 4096, 8192, 12000/32*32, 20000/32*32 });
+        c.n_threads = pick({ 1, 2, 3 });
+        c.n_tok     = pick({ 5, 17, 40, 70 })*c.n_threads + (int) (rng() % c.n_threads);
+        c.positive  = rng() % 3 != 0;
+        c.few_visible = rng() % 9 == 0;
+        c.q_scale   = rng() % 5 ? 0 : pick({ -40, 20, 90 });
+        c.n_top     = pick({ 1, 40, 256, 512 });
+        if (rng() % 2) {
+            c.block  = pick({ 8, 8, 32 });
+            c.n_keep = std::max(1, c.n_kv/c.block/pick({ 2, 4 }));
+        }
+        cases.push_back(c);
+    }
+    if (large == 2) return cases;
     for (int i = 0; i < (large ? 260 : 2400); ++i) {
         rows_case c = {};
         c.keys      = i % KEYS_N;
@@ -337,12 +358,18 @@ static pid_t start(const std::vector<rows_case> & cases, FILE * f, const char * 
             const auto res = run_case(cases[i], (int) i + 1);
             if (fwrite(res.data(), sizeof(int32_t), res.size(), f) != res.size()) _exit(2);
         }
+        const long passes = iqk_indexer512_passes(0), left = iqk_indexer512_passes(1);
+        if (passes + left > 0) {
+            fprintf(stderr, "%ld tokens done in one pass over the keys, %ld computed again the other way\n", passes, left);
+        }
+        // where the threads have many tokens each, they are to go that way
+        if (cases[0].n_tok >= 5*cases[0].n_threads && *amx == '1' && iqk_amx_bf16() && passes == 0 && cases.size() == 56) _exit(3);
         _exit(fflush(f) == 0 ? 0 : 2);
     }
     return pid;
 }
 
-static int test_rows(bool large, const char * par, const char * rough) {
+static int test_rows(int large, const char * par, const char * rough) {
     const auto cases = make_cases(large);
     FILE * f[2] = { tmpfile(), tmpfile() };
     if (!f[0] || !f[1]) { perror("tmpfile"); return 1; }
@@ -374,11 +401,11 @@ static int test_rows(bool large, const char * par, const char * rough) {
     fclose(f[0]);
     fclose(f[1]);
     printf("%-7s the rows, %s, GGML_INDEXER_PAR=%s, GGML_INDEXER_ROUGH=%s: %zu of %zu cases give the same rows in the same order with and without the tiles\n",
-            n_fail ? "FAILED" : "ok", large ? "8192 rows or more" : "up to 2080 rows", par, rough, cases.size() - n_fail, cases.size());
+            n_fail ? "FAILED" : "ok", large == 2 ? "batches" : large ? "8192 rows or more" : "up to 2080 rows", par, rough, cases.size() - n_fail, cases.size());
     return n_fail;
 }
 
-// without arguments everything; with a number, 0 to 8, one part, to run them side by side
+// without arguments everything; with a number, 0 to 9, one part, to run them side by side
 int main(int argc, char ** argv) {
     int n_fail = 0, k = 0;
     const int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -390,6 +417,7 @@ int main(int argc, char ** argv) {
         if (part()) n_fail += test_rows(true,  "2", rough); // 2 or 3 tokens for the 4 threads together, as in a draft
         if (part()) n_fail += test_rows(true,  "0", rough);
     }
+    if (part()) n_fail += test_rows(2, "1", "1");
     if (!iqk_amx_bf16()) {
         printf("no AMX-BF16 here: the tiles were not used, and their scores are not checked\n");
         return n_fail ? 1 : 0;

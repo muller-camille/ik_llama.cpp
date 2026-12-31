@@ -20105,6 +20105,10 @@ static void ggml_compute_forward_cont_results16(const struct ggml_compute_params
 #endif
 }
 
+#if GGML_USE_IQK_MULMAT
+static bool ggml_compute_forward_moe_scores(const struct ggml_compute_params * params, struct ggml_tensor * dst, const struct ggml_cgraph * cgraph, int node_n);
+#endif
+
 static int ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst,
@@ -20151,6 +20155,7 @@ static int ggml_compute_forward_mul_mat(
     //   compute by src0 rows
 
 #if GGML_USE_IQK_MULMAT
+    if ((dst->flags & GGML_TENSOR_FLAG_MOE_SCORES) && ggml_compute_forward_moe_scores(params, dst, cgraph, node_n)) return node_n;
     if (dst->type == GGML_TYPE_F32 && (src1->type == vec_dot_type || vec_dot_type == type_traits[type].vec_dot_type)) {
         if (iqk_mul_mat_4d(ne01, ne11, ne00,
                     ne02, ne03, ne12, ne13, nb02, nb03, nb12, nb13, nb2/sizeof(float), nb3/sizeof(float),
@@ -30060,6 +30065,100 @@ static void ggml_compute_forward_moe_choice(const struct ggml_compute_params * p
     }
 }
 
+// The scores of the experts for a batch, 384 for a token of DeepSeek-V4, of which the 6 largest are chosen: 2.5 ms a layer for 2048 tokens
+// (rhel8-b5497). With the tiles of AMX they are there in a fraction of that, but to within a bound only (iqk_amx_router). The function
+// of the choice grows with the score, so the bound rules out most experts, whose rough scores are under those of the chosen ones as
+// well. The others, about ten for a token, get the score they always had: the node of the choice finds the same experts with the
+// same weights bit for bit. Only where that is the next node and nothing else reads the scores (GGML_TENSOR_FLAG_MOE_SCORES). GGML_MOE_SCORES=0 in
+// the environment: all the scores as before.
+static int g_moe_scores = -1;
+static atomic_llong g_moe_scores_tokens, g_moe_scores_exact;
+void ggml_moe_scores_enable(int on) { g_moe_scores = on; }
+void ggml_moe_scores_count(int64_t * n_tokens, int64_t * n_exact) {
+    *n_tokens = atomic_load(&g_moe_scores_tokens);
+    *n_exact  = atomic_load(&g_moe_scores_exact);
+}
+
+bool ggml_moe_scores_by_tiles(int64_t n_embd, int64_t n_expert, int64_t n_tokens) {
+#if GGML_USE_IQK_MULMAT && defined(__AVX512F__) && defined(__AVX512DQ__)
+    static int env_on = -1;
+    if (env_on < 0) {
+        const char * env = getenv("GGML_MOE_SCORES");
+        env_on = !(env && strcmp(env, "0") == 0);
+    }
+    return (g_moe_scores >= 0 ? g_moe_scores != 0 : env_on != 0) && ggml_moe_choice_enabled() && iqk_amx_bf16() &&
+        n_embd % 32 == 0 && n_embd <= 16384 && n_expert >= 32 && n_expert <= GGML_MOE_CHOICE_MAX_EXPERTS && n_tokens >= 64;
+#else
+    UNUSED(n_embd); UNUSED(n_expert); UNUSED(n_tokens);
+    return false;
+#endif
+}
+
+#if GGML_USE_IQK_MULMAT
+static bool ggml_compute_forward_moe_scores(const struct ggml_compute_params * params, struct ggml_tensor * dst, const struct ggml_cgraph * cgraph, int node_n) {
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    const struct ggml_tensor * w = dst->src[0], * x = dst->src[1];
+    const int n = (int)w->ne[0], n_expert = (int)w->ne[1];
+    if (!cgraph || params->nth != params->shared->n_threads || w->type != GGML_TYPE_BF16 || !(w->flags & GGML_TENSOR_FLAG_F32_VALUES) ||
+        x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ggml_n_dims(w) != 2 || ggml_n_dims(x) != 2 || ggml_n_dims(dst) != 2 ||
+        !ggml_moe_scores_by_tiles(n, n_expert, x->ne[1])) return false;
+    struct ggml_moe_choice c;
+    const int next = ggml_next_computed(cgraph, node_n);
+    if (next >= cgraph->n_nodes || !ggml_moe_choice_find(cgraph, next, params->nth, &c) || c.scores != dst) return false;
+
+    // the tokens that this thread chooses the experts for in the next node
+    const int64_t rows = x->ne[1], first = rows*params->ith/params->nth, last = rows*(params->ith + 1)/params->nth;
+    if (first >= last) return true;
+    const char  * weights = (const char *)ggml_numa_local(w->data, params->ith);
+    const float * bias    = (const float *)c.bias->data;
+    float norm[GGML_MOE_CHOICE_MAX_EXPERTS + 16], err[GGML_MOE_CHOICE_MAX_TOKENS + 1];
+    memset(norm, 0, sizeof(norm));
+    iqk_amx_router(n, n_expert, weights, w->nb[1], (int)(last - first), (const float *)((const char *)x->data + first*x->nb[1]), x->nb[1],
+            (float *)((char *)dst->data + first*dst->nb[1]), dst->nb[1], norm, err);
+    const __m512 off = _mm512_set1_ps(GGML_MOE_ESTIMATE_OFF);
+    int64_t n_exact = 0;
+    for (int64_t t = first; t < last; ++t) {
+        float * s = (float *)((char *)dst->data + t*dst->nb[1]);
+        const __m512 e = _mm512_set1_ps(err[t - first]);
+        // the least that the k-th largest value can be
+        struct ggml_moe_best best = { { 0 }, { 0 }, 0 };
+        for (int j = 0; j < n_expert; j += 16) {
+            const __mmask16 there = (__mmask16)(n_expert - j >= 16 ? 0xffff : (1u << (n_expert - j)) - 1);
+            const __m512 lo = _mm512_sub_ps(_mm512_maskz_loadu_ps(there, s + j), _mm512_mul_ps(e, _mm512_loadu_ps(norm + j)));
+            const __m512 v  = _mm512_sub_ps(_mm512_add_ps(ggml_v_sqrt_softplus_estimate(lo), _mm512_maskz_loadu_ps(there, bias + j)), off);
+            uint32_t some = _mm512_mask_cmp_ps_mask(there, v, _mm512_set1_ps(best.n < c.k ? -INFINITY : best.v[c.k - 1]), _CMP_GE_OQ);
+            if (!some) continue;
+            float about[16];
+            _mm512_storeu_ps(about, v);
+            for (; some; some &= some - 1) {
+                const int l = __builtin_ctz(some);
+                ggml_moe_best_add(&best, c.k, about[l], j + l);
+            }
+        }
+        const __m512 least = _mm512_set1_ps(best.n < c.k ? -INFINITY : best.v[c.k - 1]);
+        // the experts whose value can be that much. What is not a number does not rule an expert out.
+        int ids[GGML_MOE_CHOICE_MAX_EXPERTS], n_ids = 0;
+        for (int j = 0; j < n_expert; j += 16) {
+            const __mmask16 there = (__mmask16)(n_expert - j >= 16 ? 0xffff : (1u << (n_expert - j)) - 1);
+            const __m512 hi = _mm512_add_ps(_mm512_maskz_loadu_ps(there, s + j), _mm512_mul_ps(e, _mm512_loadu_ps(norm + j)));
+            const __m512 v  = _mm512_add_ps(_mm512_add_ps(ggml_v_sqrt_softplus_estimate(hi), _mm512_maskz_loadu_ps(there, bias + j)), off);
+            const __mmask16 out = _mm512_mask_cmp_ps_mask(there, v, least, _CMP_LT_OQ) &
+                _mm512_mask_cmp_ps_mask(there, hi, _mm512_set1_ps(INFINITY), _CMP_LT_OQ);
+            for (uint32_t some = (uint32_t)(there & ~out); some; some &= some - 1) ids[n_ids++] = j + __builtin_ctz(some);
+        }
+        iqk_router_exact(n, weights, w->nb[1], (const float *)((const char *)x->data + t*x->nb[1]), ids, n_ids, s);
+        n_exact += n_ids;
+    }
+    atomic_fetch_add(&g_moe_scores_tokens, last - first);
+    atomic_fetch_add(&g_moe_scores_exact, n_exact);
+    return true;
+#else
+    UNUSED(params); UNUSED(dst); UNUSED(cgraph); UNUSED(node_n);
+    return false;
+#endif
+}
+#endif
+
 int ggml_graph_n_moe_choices(const struct ggml_cgraph * cgraph, int nth) {
     int n = 0;
     struct ggml_moe_choice c;
@@ -33271,6 +33370,14 @@ static void ggml_prof_report(void) {
     }
 #if GGML_USE_IQK_MULMAT
     iqk_fa_report();
+    {
+        int64_t n_tokens, n_exact;
+        ggml_moe_scores_count(&n_tokens, &n_exact);
+        if (n_tokens > 0) {
+            fprintf(stderr, "ggml_profile:\nggml_profile: scores of the experts of a batch through AMX: %.1f million tokens in a layer, %.1f scores of each computed exactly\n",
+                    1e-6*n_tokens, (double)n_exact/n_tokens);
+        }
+    }
 #endif
 }
 

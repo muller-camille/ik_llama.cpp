@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -126,12 +127,23 @@ struct way {
 // The graphs differ in their weights only, taken in turn so that these come from the memory and not from the caches. result:
 // where they all write.
 static void compare(const std::string & what, const std::vector<ggml_cgraph *> & graphs, const std::vector<way> & ways, const ggml_tensor * result) {
-    std::vector<uint8_t> work;
+    // the work space, in large pages where there are any, as the server has it
+    struct {
+        std::unique_ptr<arena> mem;
+        uint8_t * p = nullptr;
+        size_t size = 0;
+        void need(size_t n) {
+            if (n <= size) return;
+            mem.reset(new arena);
+            p = (uint8_t *) mem->take(n);
+            size = n;
+        }
+    } work;
     const auto run = [&] (const way & w, size_t g) {
         ggml_cgraph * graph = (w.graphs.empty() ? graphs : w.graphs)[g];
         ggml_cplan plan = ggml_graph_plan(graph, n_threads);
-        if (work.size() < plan.work_size + 64) work.resize(plan.work_size + 64);
-        plan.work_data = (uint8_t *) (((uintptr_t) work.data() + 63) & ~(uintptr_t) 63);
+        work.need(plan.work_size + 64);
+        plan.work_data = (uint8_t *) (((uintptr_t) work.p + 63) & ~(uintptr_t) 63);
         const auto t0 = std::chrono::steady_clock::now();
         ggml_graph_compute(graph, &plan);
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -182,6 +194,7 @@ static void at_hand(bool large_pages, int ahead) {
     iqk_amx_enable(1);
     iqk_amx_large_pages(large_pages);
     iqk_amx_tiles_ahead(ahead);
+    iqk_amx_tokens_ahead(-1);
     iqk_amx_stream(0);
 }
 
@@ -191,6 +204,11 @@ static void add_at_hand(std::vector<way> & ways, const std::function<void()> & u
     for (int ahead : { 1, 2, 4 }) {
         ways.push_back({ what + "tiles asked for " + std::to_string(ahead) + " ahead (GGML_AMX_TILES_AHEAD=" + std::to_string(ahead) + ")",
             [=] { at_hand(true, ahead); usual(); }, same });
+    }
+    for (int lines : { 0, 3, 12 }) {
+        ways.push_back({ what + (lines ? "tokens asked for " + std::to_string(lines) + " lines ahead (GGML_AMX_TOKENS_AHEAD=" + std::to_string(lines) + ")"
+                                       : "tokens not asked for ahead, as up to rhel8-b5500 (GGML_AMX_TOKENS_AHEAD=0)"),
+            [=] { at_hand(true, 0); iqk_amx_tokens_ahead(lines); usual(); }, same });
     }
     ways.push_back({ what + "results written past the caches (GGML_AMX_STREAM=1)", [=] { at_hand(true, 0); iqk_amx_stream(2); usual(); }, same });
 }
@@ -219,6 +237,7 @@ static void usual_ways() {
     iqk_amx_enable(-1);
     iqk_amx_large_pages(-1);
     iqk_amx_tiles_ahead(-1);
+    iqk_amx_tokens_ahead(-1);
     iqk_amx_stream(-1);
     iqk_amx_experts16_enable(-1);
     iqk_amx_expert_kernel(-1);
@@ -609,7 +628,7 @@ static void memory() {}
 #endif
 
 static void indexer() {
-    const int d = 128, n_head = 32, n_kv = check ? 2048 : 79744, n_tok = check ? 70 : 2048, n_top = check ? 100 : 512;
+    const int d = 128, n_head = 32, n_kv = check ? 4096 : 79744, n_tok = check ? 70 : 2048, n_top = check ? 100 : 512;
     arena mem;
     ggml_context * ctx = new_context();
     ggml_tensor * k = tensor(ctx, mem, GGML_TYPE_F16, d, n_kv), * q = tensor(ctx, mem, GGML_TYPE_F32, d, n_head, n_tok);
@@ -624,13 +643,66 @@ static void indexer() {
     const int rounds = n_rounds;
     n_rounds = std::min(n_rounds, 5);   // a tenth of a second each
     std::vector<way> ways;
-    add_at_hand(ways, [] { iqk_indexer512_rough(1); });
+    add_at_hand(ways, [] { iqk_indexer512_rough(1); iqk_indexer512_one_pass(1); });
+    ways.push_back({ "a pass over the keys for every 13 tokens, as up to rhel8-b5500 (GGML_INDEXER_ONE_PASS=0)",
+        [] { at_hand(true, 0); iqk_indexer512_rough(1); iqk_indexer512_one_pass(0); } });
     ways.push_back({ "three products for every row (b5489)", [] { at_hand(true, 0); iqk_indexer512_rough(0); } });
     if (check) ways.push_back({ "the same, asked for 2 ahead", [] { at_hand(true, 2); iqk_indexer512_rough(0); } });
     compare("indexer, 79744 rows", { gf }, ways, node);
     usual_ways();
     n_rounds = rounds;
     iqk_indexer512_rough(-1);
+    iqk_indexer512_one_pass(-1);
+    ggml_free(ctx);
+}
+
+// The 384 scores of the experts for each token, and the choice of 6 of them: all the scores in floats, as up to rhel8-b5500, then with the
+// tiles first and exactly for those that can be chosen
+static void scores() {
+    const int n = 5120, n_expert = 384, n_tok = check ? 130 : 2048, k = 6;
+    arena mem;
+    ggml_context * ctx = new_context();
+    ggml_tensor * w[2] = { tensor(ctx, mem, GGML_TYPE_F32, n, n_expert), tensor(ctx, mem, GGML_TYPE_BF16, n, n_expert) };
+    ggml_tensor * x = tensor(ctx, mem, GGML_TYPE_F32, n, n_tok), * b = tensor(ctx, mem, GGML_TYPE_F32, n_expert, 1);
+    fill(w[0], 1);
+    fill(x, 2);
+    memset(b->data, 0, ggml_nbytes(b));
+    w[1]->flags |= GGML_TENSOR_FLAG_F32_VALUES;
+    for (int64_t i = 0; i < ggml_nelements(w[0]); ++i) {
+        uint32_t & u = ((uint32_t *) w[0]->data)[i];
+        u &= 0xffff0000u;
+        ((uint16_t *) w[1]->data)[i] = (uint16_t) (u >> 16);
+    }
+    void * place[8] = {};     // both graphs write to the same places
+    std::vector<struct way> ways;
+    ggml_tensor * node = nullptr;
+    for (int way = 0; way < 2; ++way) {
+        ggml_tensor * s = ggml_mul_mat(ctx, w[way], x), * p = ggml_sqrt_softplus(ctx, s);
+        s->flags |= GGML_TENSOR_FLAG_MOE_SCORES;
+        p->flags |= GGML_TENSOR_FLAG_MOE_CHOICE;
+        ggml_tensor * ids = ggml_top_k(ctx, ggml_add(ctx, p, ggml_reshape_1d(ctx, b, n_expert)), k);
+        node = ggml_reshape_2d(ctx, ggml_get_rows(ctx, ggml_reshape_3d(ctx, p, 1, n_expert, n_tok), ids), k, n_tok);
+        node = ggml_div(ctx, node, ggml_sum_rows(ctx, node));
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, node);
+        int n_place = 0;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_tensor * t = ggml_graph_node(gf, i);
+            if (t->view_src) continue;
+            void *& at = place[n_place++];
+            if (!at) at = mem.take(ggml_nbytes(t));
+            t->data = at;
+        }
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_tensor * t = ggml_graph_node(gf, i);
+            if (t->view_src) t->data = (char *) t->view_src->data + t->view_offs;
+        }
+        ways.push_back({ way ? "with the tiles first, exactly for those that can be chosen (in use)" : "all of them in floats, as up to rhel8-b5500 (GGML_MOE_SCORES=0)",
+            [=] { at_hand(true, 0); ggml_moe_scores_enable(way); }, true, { gf } });
+    }
+    compare("scores of the 384 experts for each token, and the choice", ways[0].graphs, ways, node);
+    ggml_moe_scores_enable(-1);
+    usual_ways();
     ggml_free(ctx);
 }
 
@@ -689,6 +761,7 @@ int main(int argc, char ** argv) {
     window();
     streams();
     indexer();
+    scores();
     long bytes = 0, large = 0;
     iqk_amx_buffers_pages(&bytes, &large);
     printf("working memory of the threads asked for in pages of 2 MB: %ld MB, given so: %ld MB\n", bytes >> 20, large >> 20);

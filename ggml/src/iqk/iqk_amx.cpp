@@ -202,6 +202,25 @@ int tiles_ahead() {
     return set >= 0 ? set : env_ahead;
 }
 
+// See iqk_amx_tokens_ahead() in iqk_amx.h
+constexpr int k_tokens_ahead = 6;
+std::atomic<int> g_tokens_ahead{-1};
+
+int tokens_ahead() {
+    static const int env_ahead = [] {
+        const char * env = getenv("GGML_AMX_TOKENS_AHEAD");
+        const int want = env && *env ? atoi(env) : k_tokens_ahead;
+        return want < 0 ? 0 : want > 32 ? 32 : want;
+    }();
+    const int set = g_tokens_ahead.load(std::memory_order_relaxed);
+    return set >= 0 ? set : env_ahead;
+}
+
+// The first lines of up to 8 rows, before they are read side by side
+inline void ask_for_rows(const char * const * rows, int n, int lines) {
+    for (int l = 0; l < lines; ++l) for (int t = 0; t < n; ++t) _mm_prefetch(rows[t] + 64*(size_t)l, _MM_HINT_T0);
+}
+
 // See iqk_amx_stream() in iqk_amx.h
 constexpr size_t k_stream_from = (size_t)64 << 20;
 std::atomic<int> g_stream{-1};
@@ -629,8 +648,18 @@ void product_packed(const char * a, const char * w0, const char * w1, int nb, co
 // read side by side.
 __attribute__((noinline))
 void pack_tokens(const char * a, long a_stride, int nt, int nb, char * out) {
+    const int ahead = tokens_ahead();
     for (int t0 = 0; t0 < 32; t0 += 8) {
+        const int n = nt - t0 < 8 ? nt - t0 : 8;
+        if (ahead > 0 && n > 0) {
+            const char * rows[8];
+            for (int t = 0; t < n; ++t) rows[t] = a + (size_t)(t0 + t)*a_stride;
+            ask_for_rows(rows, n, ahead < nb ? ahead : nb);
+        }
         for (int ib = 0; ib < nb; ++ib) {
+            if (ahead > 0 && ib + ahead < nb) {
+                for (int t = 0; t < n; ++t) _mm_prefetch(a + (size_t)(t0 + t)*a_stride + 64*(size_t)(ib + ahead), _MM_HINT_T0);
+            }
             char * o = out + 2048*(size_t)ib + 64*t0;
             for (int t = t0; t < t0 + 8; ++t, o += 64) {
                 _mm512_store_si512((__m512i *)o, t < nt ? _mm512_loadu_si512((const __m512i *)(a + (size_t)t*a_stride + 64*(size_t)ib)) : _mm512_setzero_si512());
@@ -1819,7 +1848,14 @@ void iqk_amx_experts_tokens(int n, int n_tok, const char * const * rows, void * 
         const char * r[4];
         for (int k = 0; k < 4; ++k) r[k] = t + k < n_tok ? rows[t + k] : nullptr;
         if (!r[0]) break;   // the tokens up to the next multiple of 4 are there, as zeros
+        const int ahead4 = (tokens_ahead() + 1)/2;   // blocks of 4 x 32 values, two lines and a little
         for (int ib4 = 0; ib4 < nb4; ++ib4) {
+            if (ahead4 > 0 && ib4 + ahead4 < nb4) {
+                for (int k = 0; k < 4; ++k) if (r[k]) {
+                    const char * p = (const char *)((const block_q8_2_x4 *)r[k] + ib4 + ahead4);
+                    for (size_t o = 0; o < sizeof(block_q8_2_x4); o += 64) _mm_prefetch(p + o, _MM_HINT_T0);
+                }
+            }
             __m128 d[4], m[4];
             for (int k = 0; k < 4; ++k) {
                 const block_q8_2_x4 * b = r[k] ? (const block_q8_2_x4 *)r[k] + ib4 : nullptr;
@@ -2054,10 +2090,17 @@ void iqk_amx_experts16_weights(int n, int n_rows, const void * A, long strideA, 
 }
 
 void iqk_amx_experts16_tokens(int n, int n_tok, const char * const * rows, void * out) {
-    const int nb = n/32;
+    const int nb = n/32, ahead = tokens_ahead() < nb ? tokens_ahead() : nb;
     for (int t0 = 0; t0 < n_tok; t0 += 8) {
-        const int t1 = n_tok - t0 < 8 ? n_tok : t0 + 8;
+        const int t1 = n_tok - t0 < 8 ? n_tok : t0 + 8, t2 = n_tok - t1 < 8 ? n_tok : t1 + 8;
+        if (ahead > 0 && t0 == 0) ask_for_rows(rows, t1, ahead);
         for (int ib = 0; ib < nb; ++ib) {
+            // a line further on in each of these tokens, and at their end the first ones of the next tokens
+            if (ib + ahead < nb) {
+                if (ahead > 0) for (int t = t0; t < t1; ++t) _mm_prefetch(rows[t] + 64*(size_t)(ib + ahead), _MM_HINT_T0);
+            } else {
+                for (int t = t1; t < t2; ++t) _mm_prefetch(rows[t] + 64*(size_t)(ib + ahead - nb), _MM_HINT_T0);
+            }
             char * o = (char *)out + 2048*(size_t)ib;
             for (int t = t0; t < t1; ++t) _mm512_storeu_si512((__m512i *)(o + 64*t), _mm512_loadu_si512((const __m512i *)(rows[t] + 64*(size_t)ib)));
         }
@@ -2091,6 +2134,138 @@ void iqk_amx_experts16_product(int n, int n_units, const void * const * weights,
     _tile_release();
 }
 
+// ----------------------------------------------------------------------------------------------------------
+// The scores of the experts, see iqk_amx.h
+//
+// The weights are bf16 values as they are. x is x1 and a rest, x1 the nearest bf16 values, and the tiles give x1 . w. With u = 2^-24:
+//   - what is left out, (x - x1) . w, is |x - x1|*|w| at most;
+//   - the tiles add up n/2 pairs, with under 3 roundings each on the way of any of them, and the product in fp32 makes n/16
+//     fused additions and the 4 of its 16 sums: (1.5n + n/16 + 16)*u*|x|*|w| for both;
+//   - the norms are computed in fp32, 1.001 is more than they can be short of, but squares under 2^-126 are lost, of values under
+//     2^-63: 2^-56 is more than these add to a norm for n up to 16384. That also covers the products that the tiles take for 0.
+// ----------------------------------------------------------------------------------------------------------
+
+namespace {
+
+// 16 rows of 32*nb bf16 values as a panel for the tiles (see convert_q8_0_r8); rows past the last one are zeros. sq: the sums of their
+// squares so far.
+__attribute__((noinline))
+void router_weights(const char * W, long strideW, int n_rows, int nb, char * o, __m512 * sq) {
+    for (int ib = 0; ib < nb; ++ib, o += 1024) {
+        __m512i r[16], t[16];
+        for (int i = 0; i < 16; ++i) {
+            if (i >= n_rows) { r[i] = _mm512_setzero_si512(); continue; }
+            const char * p = W + (size_t)i*strideW + 64*(size_t)ib;
+            r[i] = _mm512_loadu_si512((const __m512i *)p);
+            sq[i] = _mm512_dpbf16_ps(sq[i], (__m512bh)r[i], (__m512bh)r[i]);
+        }
+        // the pairs of values, 4 bytes, from [row][pair] to [pair][row]
+        for (int i = 0; i < 16; i += 2) {
+            t[i]     = _mm512_unpacklo_epi32(r[i], r[i + 1]);
+            t[i + 1] = _mm512_unpackhi_epi32(r[i], r[i + 1]);
+        }
+        for (int i = 0; i < 16; i += 4) {
+            r[i]     = _mm512_unpacklo_epi64(t[i],     t[i + 2]);
+            r[i + 1] = _mm512_unpackhi_epi64(t[i],     t[i + 2]);
+            r[i + 2] = _mm512_unpacklo_epi64(t[i + 1], t[i + 3]);
+            r[i + 3] = _mm512_unpackhi_epi64(t[i + 1], t[i + 3]);
+        }
+        for (int e = 0; e < 4; ++e) {
+            const __m512i lo_a = _mm512_shuffle_i32x4(r[e],     r[4 + e],  0x88), hi_a = _mm512_shuffle_i32x4(r[e],     r[4 + e],  0xdd);
+            const __m512i lo_b = _mm512_shuffle_i32x4(r[8 + e], r[12 + e], 0x88), hi_b = _mm512_shuffle_i32x4(r[8 + e], r[12 + e], 0xdd);
+            _mm512_storeu_si512((__m512i *)(o + 64*(e)),      _mm512_shuffle_i32x4(lo_a, lo_b, 0x88));
+            _mm512_storeu_si512((__m512i *)(o + 64*(8 + e)),  _mm512_shuffle_i32x4(lo_a, lo_b, 0xdd));
+            _mm512_storeu_si512((__m512i *)(o + 64*(4 + e)),  _mm512_shuffle_i32x4(hi_a, hi_b, 0x88));
+            _mm512_storeu_si512((__m512i *)(o + 64*(12 + e)), _mm512_shuffle_i32x4(hi_a, hi_b, 0xdd));
+        }
+    }
+}
+
+// 32*nb values of a token as bf16, for product_packed: 64 bytes of every 2048. sq: the sums of the squares of the values, and of what
+// they lose.
+__attribute__((noinline))
+void router_token(const float * x, int nb, char * o, __m512 * sq) {
+    __m512 all = sq[0], rest = sq[1];
+    for (int ib = 0; ib < nb; ++ib, x += 32, o += 2048) {
+        const __m512  a = _mm512_loadu_ps(x), b = _mm512_loadu_ps(x + 16);
+        const __m512i h = (__m512i)_mm512_cvtne2ps_pbh(b, a);
+        _mm512_storeu_si512((__m512i *)o, h);
+        const __m512 ra = _mm512_sub_ps(a, _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm512_castsi512_si256(h)), 16)));
+        const __m512 rb = _mm512_sub_ps(b, _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(h, 1)), 16)));
+        all  = _mm512_fmadd_ps(b, b, _mm512_fmadd_ps(a, a, all));
+        rest = _mm512_fmadd_ps(rb, rb, _mm512_fmadd_ps(ra, ra, rest));
+    }
+    sq[0] = all;
+    sq[1] = rest;
+}
+
+inline float router_norm(__m512 sq) {
+    return 1.001f*_mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(_mm512_reduce_add_ps(sq)))) + 0x1p-56f;
+}
+
+}
+
+void iqk_amx_router(int n, int n_expert, const void * W, long strideW, int n_tok, const float * x, long stride_x,
+        float * out, long stride_out, float * norm, float * err) {
+    const int nu = (n_expert + 31)/32, n_lots = (n_tok + 31)/32;
+    // the weights of some columns, 1 MB at most, stay in the L2 cache while the tokens go by
+    const int nb_max = std::max(1, std::min(n/32, (1 << 20)/(2048*nu)));
+    auto & buf = buffers();
+    char  * w      = grow(buf.w, (size_t)2048*nu*nb_max + sizeof(__m512)*(32*(size_t)nu + 2*(size_t)n_tok));
+    auto    sq_w   = (__m512 *)(w + (size_t)2048*nu*nb_max), sq_x = sq_w + 32*(size_t)nu;
+    char  * packed = grow(buf.a, (size_t)2048*nb_max + (size_t)4096*nu*n_lots);
+    float * acc    = (float *)(packed + (size_t)2048*nb_max);
+    for (int i = 0; i < 32*nu + 2*n_tok; ++i) sq_w[i] = _mm512_setzero_ps();
+    configure_tiles();
+    for (int k0 = 0; k0 < n/32; k0 += nb_max) {
+        const int nb = std::min(nb_max, n/32 - k0);
+        for (int p = 0; p < 2*nu; ++p) {
+            router_weights((const char *)W + (size_t)16*p*strideW + 64*(size_t)k0, strideW, n_expert - 16*p, nb, w + (size_t)1024*nb*p, sq_w + 16*p);
+        }
+        for (int l = 0; l < n_lots; ++l) {
+            const int nt = std::min(32, n_tok - 32*l);
+            if (nt < 32) memset(packed, 0, (size_t)2048*nb);
+            for (int t = 0; t < nt; ++t) {
+                router_token((const float *)((const char *)x + (size_t)(32*l + t)*stride_x) + 32*(size_t)k0, nb, packed + 64*t, sq_x + 2*(32*l + t));
+            }
+            for (int u = 0; u < nu; ++u) {
+                float * c = acc + (size_t)1024*(nu*l + u);
+                const char * wu = w + (size_t)2048*nb*u;
+                product_packed(packed, wu, wu + (size_t)1024*nb, nb, k0 > 0 ? c : nullptr, 32, c, 32, 0, wu);
+            }
+        }
+    }
+    _tile_release();
+    for (int e = 0; e < n_expert; ++e) norm[e] = router_norm(sq_w[e]);
+    const float u = (1.5f*n + n/16 + 16)*0x1p-24f*1.01f;
+    for (int t = 0; t < n_tok; ++t) {
+        err[t] = 1.001f*(router_norm(sq_x[2*t + 1]) + u*router_norm(sq_x[2*t]));
+        float * to = (float *)((char *)out + (size_t)t*stride_out);
+        for (int e = 0; e < n_expert; e += 32) {
+            memcpy(to + e, acc + (size_t)1024*(nu*(t/32) + e/32) + 32*(t%32), std::min(32, n_expert - e)*sizeof(float));
+        }
+    }
+}
+
+void iqk_router_exact(int n, const void * W, long strideW, const float * x, const int * ids, int n_ids, float * out) {
+    const auto widen = [] (const uint16_t * p) {
+        return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)p)), 16));
+    };
+    for (int j0 = 0; j0 < n_ids; j0 += 8) {
+        const int m = std::min(8, n_ids - j0);
+        const uint16_t * w[8];
+        __m512 acc[8];
+        for (int j = 0; j < 8; ++j) w[j] = (const uint16_t *)((const char *)W + (size_t)ids[j0 + (j < m ? j : 0)]*strideW);
+        const __m512 x0 = _mm512_loadu_ps(x);
+        for (int j = 0; j < 8; ++j) acc[j] = _mm512_mul_ps(x0, widen(w[j]));
+        for (int i = 16; i < n; i += 16) {
+            const __m512 xi = _mm512_loadu_ps(x + i);
+            for (int j = 0; j < 8; ++j) acc[j] = _mm512_fmadd_ps(xi, widen(w[j] + i), acc[j]);
+        }
+        for (int j = 0; j < m; ++j) out[ids[j0 + j]] = _mm512_reduce_add_ps(acc[j]);
+    }
+}
+
 void iqk_amx_store_row(const float * from, float * to, int n, int stream) {
     if (stream && ((uintptr_t)to & 63) == 0) {
         for (int i = 0; i < n; i += 16) _mm512_stream_ps(to + i, _mm512_loadu_ps(from + i));
@@ -2106,6 +2281,10 @@ void iqk_amx_stream_end(void) {
 }
 
 #pragma GCC pop_options
+
+void iqk_amx_tokens_ahead(int lines) {
+    g_tokens_ahead = lines;
+}
 
 void iqk_amx_stream(int mode) {
     g_stream = mode;
@@ -2369,6 +2548,8 @@ void iqk_amx_experts16_weights(int, int, const void *, long, int, void *) {}
 void iqk_amx_to_bf16(const float *, void *, long) {}
 void iqk_amx_experts16_tokens(int, int, const char * const *, void *) {}
 void iqk_amx_experts16_product(int, int, const void * const *, int, const void *, int, float * const *) {}
+void iqk_amx_router(int, int, const void *, long, int, const float *, long, float *, long, float *, float *) {}
+void iqk_router_exact(int, const void *, long, const float *, const int *, int, float *) {}
 int  iqk_amx_attn_fits(int, int, int, int, int, float) { return 0; }
 int    iqk_amx_indexer_fits(int, int) { return 0; }
 double iqk_amx_indexer_bound(int, int) { return 0; }
@@ -2383,6 +2564,7 @@ const char * iqk_amx_expert_kernel(int k) { return k < 0 ? "" : nullptr; }
 void   iqk_amx_mul_blocks(long, int) {}
 void   iqk_amx_large_pages(int) {}
 void   iqk_amx_tiles_ahead(int) {}
+void   iqk_amx_tokens_ahead(int) {}
 void   iqk_amx_stream(int) {}
 void   iqk_amx_result_bytes(size_t) {}
 int    iqk_amx_streams(void) { return 0; }

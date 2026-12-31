@@ -54,6 +54,10 @@ IQK_API void iqk_amx_mul_blocks(long w_bytes, int depth);
 //  - how many blocks of 32 columns ahead the tile kernels ask for their data (GGML_AMX_TILES_AHEAD, 0 = not at all)
 IQK_API void iqk_amx_large_pages(int on);
 IQK_API void iqk_amx_tiles_ahead(int blocks);
+// How many lines of 64 bytes ahead the tokens are asked for when they are put side by side for the tiles, 8 of them at a time: the
+// tokens of an expert lie anywhere among those of the batch, in the caches of the threads that prepared them (GGML_AMX_TOKENS_AHEAD,
+// 0 = not at all, as up to rhel8-b5500). -1 = as the environment says; the results are the same bit for bit.
+IQK_API void iqk_amx_tokens_ahead(int lines);
 
 // Results written past the caches. A store into a line that is in no cache reads it from the memory first; what a batch of 2048 tokens
 // gives, up to 268 MB for a matrix, is in none, and every byte of these lines is written. GGML_AMX_STREAM=1 in the environment: the
@@ -183,6 +187,11 @@ IQK_API void iqk_amx_indexer_ahead(int ahead);
 // for llama-amx-bench (iqk_indexer_512.cpp): 1 = the first product of every row comes first, 0 = all three; -1 = as
 // GGML_INDEXER_ROUGH says, 1 if it says nothing. The rows chosen are the same.
 IQK_API void iqk_indexer512_rough(int on);
+// Whether a thread goes through the keys once for all its tokens of a batch, -1: as GGML_INDEXER_ONE_PASS says. It is not to change
+// between the plan of a graph and its computation.
+IQK_API void iqk_indexer512_one_pass(int on);
+// tokens of batches that one pass over the keys was enough for, since the start; with left != 0 those that it was not enough for
+IQK_API long iqk_indexer512_passes(int left);
 // For the tests: the rows [first, end) of the keys that thread ith of nth computes for an INDEXER_TOPK node with fewer tokens than
 // threads. False if the node goes another way.
 IQK_API bool iqk_indexer512_rows_of(const struct ggml_tensor * dst, int ith, int nth, int * first, int * end);
@@ -227,6 +236,14 @@ IQK_API void iqk_amx_experts16_tokens(int n, int n_tok, const char * const * row
 
 // The products of these tokens by n_units times 32 rows: out[u][token*32 + row]. depth: see iqk_amx_experts16
 IQK_API void iqk_amx_experts16_product(int n, int n_units, const void * const * weights, int n_tok, const void * tokens, int depth, float * const * out);
+
+// The scores of the experts for a batch, x . w for every token and expert, roughly. W: n_expert rows of n bf16 values, n a multiple of
+// 32. x: n_tok rows of n floats. The score that the product in fp32 gives (iqk_router_exact) is within err[t]*norm[e] of
+// out[t][e], unless that or the bound is not a number. The strides are in bytes.
+IQK_API void iqk_amx_router(int n, int n_expert, const void * W, long strideW, int n_tok, const float * x, long stride_x,
+        float * out, long stride_out, float * norm, float * err);
+// out[ids[j]] = x . w for the n_ids rows ids[j] of W, to the last bit what a product of floats gives (mul_mat_fX_fY_T)
+IQK_API void iqk_router_exact(int n, const void * W, long strideW, const float * x, const int * ids, int n_ids, float * out);
 
 // For the profile (GGML_PROFILE=1): where the time of the threads goes in the attention of a batch, in the experts, in the
 // shared expert and in the other matrix products.

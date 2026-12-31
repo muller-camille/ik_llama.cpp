@@ -640,6 +640,29 @@ static void * ggml_backend_cpu_malloc(size_t size) {
     return malloc(size);
 }
 
+// Asks for pages of 2 MB where transparent huge pages are on request ("madvise"); where they are always or never used it changes nothing
+static void ggml_backend_cpu_huge_pages(void * data, size_t size) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    const uintptr_t huge = (uintptr_t)2 << 20, from = ((uintptr_t)data + huge - 1) & ~(huge - 1), to = ((uintptr_t)data + size) & ~(huge - 1);
+    if (from < to) {
+        madvise((void *)from, to - from, MADV_HUGEPAGE);
+    }
+#else
+    GGML_UNUSED(data);
+    GGML_UNUSED(size);
+#endif
+}
+
+// The work space of the graphs. In a prompt batch the inputs of the experts are there, 20 MB of them and more, and each expert reads
+// those of its tokens, which lie anywhere: with pages of 4 kB, nearly every one of them had to be found first.
+static void * ggml_backend_cpu_malloc_work(size_t size) {
+    void * data = ggml_backend_cpu_malloc(size);
+    if (data && size >= ((size_t)8 << 20) && ggml_backend_cpu_alignment() > TENSOR_ALIGNMENT) {
+        ggml_backend_cpu_huge_pages(data, size);
+    }
+    return data;
+}
+
 GGML_CALL static const char * ggml_backend_cpu_buffer_name(ggml_backend_buffer_t buffer) {
     return "CPU";
 
@@ -733,17 +756,11 @@ GGML_CALL static ggml_backend_buffer_t ggml_backend_cpu_buffer_type_alloc_buffer
         fprintf(stderr, "%s: failed to allocate buffer of size %zu\n", __func__, size);
         return NULL;
     }
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
     // The cache of a long context is tens of GB, and the attention reads rows of it that lie anywhere: with pages of 4 kB each
-    // of them is on a page of its own to be found first. Where transparent huge pages are on request ("madvise") this is the
-    // request; where they are always or never used it changes nothing.
+    // of them is on a page of its own to be found first.
     if (size >= ((size_t)64 << 20)) {
-        const uintptr_t huge = (uintptr_t)2 << 20, from = ((uintptr_t)data + huge - 1) & ~(huge - 1), to = ((uintptr_t)data + size) & ~(huge - 1);
-        if (from < to) {
-            madvise((void *)from, to - from, MADV_HUGEPAGE);
-        }
+        ggml_backend_cpu_huge_pages(data, size);
     }
-#endif
 
     return ggml_backend_buffer_init(buft, cpu_backend_buffer_i, data, size);
 }
@@ -884,7 +901,7 @@ GGML_CALL static ggml_backend_graph_plan_t ggml_backend_cpu_graph_plan_create(gg
     cpu_plan->cgraph = *cgraph; // FIXME: deep copy
 
     if (cpu_plan->cplan.work_size > 0) {
-        cpu_plan->cplan.work_data = (uint8_t *)ggml_backend_cpu_malloc(cpu_plan->cplan.work_size);
+        cpu_plan->cplan.work_data = (uint8_t *)ggml_backend_cpu_malloc_work(cpu_plan->cplan.work_size);
         if (cpu_plan->cplan.work_data == NULL) {
             free(cpu_plan);
             return NULL;
@@ -924,7 +941,7 @@ GGML_CALL static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t 
 
     if (cpu_ctx->work_size < cplan.work_size) {
         free(cpu_ctx->work_data);
-        cpu_ctx->work_data = ggml_backend_cpu_malloc(cplan.work_size);
+        cpu_ctx->work_data = ggml_backend_cpu_malloc_work(cplan.work_size);
         if (cpu_ctx->work_data == NULL) {
             cpu_ctx->work_size = 0;
             return GGML_STATUS_ALLOC_FAILED;

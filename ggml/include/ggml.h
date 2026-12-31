@@ -810,6 +810,8 @@ extern "C" {
                                            // that takes BF16 activations it can be written as such (ggml_results16_reader)
         GGML_TENSOR_FLAG_MOE_CHOICE  = 128, // ...is sqrt(softplus()) of the scores of the experts: what is made from it up to the weights of
                                            // the chosen ones is read by these nodes alone (ggml_moe_choice_find)
+        GGML_TENSOR_FLAG_MOE_SCORES  = 256, // ...is these scores, a product with the matrix of the gate, and nothing else reads them: those of
+                                           // experts that will not be chosen need not be right (ggml_moe_scores_find)
     };
 
     enum ggml_tri_type {
@@ -1379,6 +1381,13 @@ extern "C" {
     GGML_API int  ggml_graph_n_moe_choices(const struct ggml_cgraph * cgraph, int n_threads);
     GGML_API void ggml_moe_choice_enable(int on);
     GGML_API float ggml_moe_estimate_error(const float * x, int n);
+    // whether the scores of the experts for so many tokens are computed with the tiles of AMX first, and exactly for those that can be
+    // chosen only: for a gate that is a BF16 matrix with GGML_TENSOR_FLAG_F32_VALUES. The choice is the same bit for bit. For the
+    // tests: 1 = so, 0 = all of them exactly, -1 = as GGML_MOE_SCORES says; and for how many tokens it was done, how many scores
+    // were computed exactly for them
+    GGML_API bool ggml_moe_scores_by_tiles(int64_t n_embd, int64_t n_expert, int64_t n_tokens);
+    GGML_API void ggml_moe_scores_enable(int on);
+    GGML_API void ggml_moe_scores_count(int64_t * n_tokens, int64_t * n_exact);
 
     // For the tests: what thread ith of nth would ask for in advance for a node of a graph (GGML_READ_AHEAD), run by run
     GGML_API void ggml_read_ahead_of(const struct ggml_cgraph * cgraph, int node, int ith, int nth,

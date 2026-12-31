@@ -204,6 +204,10 @@ llama_test(test-draft-rows)
 llama_build(test-moe-choice.cpp)
 llama_test(test-moe-choice)
 
+# the scores of the experts of a batch through AMX, exact where they decide
+llama_build(test-moe-scores.cpp)
+llama_test(test-moe-scores)
+
 # the attention of a batch on a sliding window through AMX, on request
 llama_build(test-amx-window.cpp)
 llama_test(test-amx-window)
