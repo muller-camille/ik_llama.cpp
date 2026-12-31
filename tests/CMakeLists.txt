@@ -187,6 +187,8 @@ llama_build(test-amx-share.cpp)
 llama_test(test-amx-share)
 llama_build(test-engram-add.cpp)
 llama_test(test-engram-add)
+llama_build(test-experts-join.cpp)
+llama_test(test-experts-join)
 # the experts of a mixture through the same tiles, against the usual kernels: the same results, bit for bit
 # the experts of a batch with bf16 values, on request
 llama_build(test-amx-experts-bf16.cpp)

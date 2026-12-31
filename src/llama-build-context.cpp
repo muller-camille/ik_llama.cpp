@@ -1908,10 +1908,18 @@ llm_expert_gating_func_type   gating_op,
         cb(weights, "ffn_moe_weights_scaled", il);
     }
 
+    ggml_tensor * shared_down = nullptr;   // the down matrix of the shared expert, if it is to be computed with those of the experts
     if (graph) {
         ggml_build_forward_expand(graph, weights);
         if (lctx.build_before_experts) {
-            ggml_build_forward_expand(graph, lctx.build_before_experts);
+            // its up and gate matrices first: with those of the experts, if these are in one operation too, and then the down matrices
+            ggml_tensor * shared = lctx.build_before_experts;
+            if (ggml_experts_join_enabled() && shared->op == GGML_OP_MUL_MAT && shared->src[1]->op == GGML_OP_FUSED_UP_GATE) {
+                ggml_build_forward_expand(graph, shared->src[1]);
+                shared_down = shared;
+            } else {
+                ggml_build_forward_expand(graph, shared);
+            }
         }
     }
 
@@ -2430,12 +2438,19 @@ llm_expert_gating_func_type   gating_op,
     }
     }
     cb(par, "ffn_moe_gate_par", il);
+    if (shared_down) {
+        ggml_build_forward_expand(graph, par);
+        ggml_build_forward_expand(graph, shared_down);
+    }
 
     ggml_tensor * experts = llm_build_lora_mm_id(lctx, ctx, down_exps, par, selected_experts, cached_down, cache_ids); // [n_embd, n_expert_used, n_tokens]
     if (lctx.cparams.force_experts_offload_device) {
         experts->op_params[11] = lctx.model.default_layer_device[il] + 1;
     }
     cb(experts, "ffn_moe_down", il);
+    if (shared_down && experts->op == GGML_OP_MUL_MAT_ID && !experts->src[3]) {
+        experts->src[3] = shared_down->src[1];   // it stays in place until both down matrices are done, see ggml_experts_join_enable
+    }
 
     if (down_exps_b) {
         experts = ggml_add_id(ctx, experts, down_exps_b, selected_experts);

@@ -20324,6 +20324,75 @@ static void ggml_compute_forward_cont_results16(const struct ggml_compute_params
 static bool ggml_compute_forward_moe_scores(const struct ggml_compute_params * params, struct ggml_tensor * dst, const struct ggml_cgraph * cgraph, int node_n);
 #endif
 
+// The shared expert and the others, for the few tokens of a draft. Both take the same tokens, but their up and gate matrices were two
+// nodes, each with its input turned into what the kernels read and all the threads waiting at its end; and so were their down matrices:
+// of the 0.105 ms of the shared expert in a layer the threads waited a tenth (rhel8-b5504). Here a thread does its rows of the shared
+// expert, then its rows of the others, and only then what others have left. Whoever computes a row, it gets the same value.
+static int g_experts_join = -1;   // for the tests, -1: as GGML_EXPERTS_JOIN says, on if it says nothing
+
+void ggml_experts_join_enable(int on) {
+    g_experts_join = on;
+}
+
+bool ggml_experts_join_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_EXPERTS_JOIN");
+        enabled = !(env && strcmp(env, "0") == 0);
+    }
+    return g_experts_join >= 0 ? g_experts_join != 0 : enabled != 0;
+}
+
+#define GGML_EXPERTS_JOIN_MAX_TOKENS 8
+
+static bool ggml_overlap(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+    if (!a || !b) return false;
+    const char * pa = (const char *)a->data, * pb = (const char *)b->data;
+    return pa < pb + ggml_nbytes(b) && pb < pa + ggml_nbytes(a);
+}
+
+// Node i, the up and gate matrices of a shared expert or its down matrix: the node with those of the other experts that is computed
+// with it, or i. The same for all the threads.
+static int ggml_joined_experts(const struct ggml_cgraph * cgraph, int i, int nth) {
+#if GGML_USE_IQK_MULMAT && defined GGML_EXPERT_CHUNKING
+    const struct ggml_tensor * s = cgraph->nodes[i];
+    const bool down = s->op == GGML_OP_MUL_MAT;
+    if ((!down && s->op != GGML_OP_FUSED_UP_GATE) || nth < 2 || s->type != GGML_TYPE_F32) return i;
+    const struct ggml_tensor * w = s->src[0], * x = s->src[down ? 1 : 2];
+    if (x->type != GGML_TYPE_F32 || x->ne[1] > GGML_EXPERTS_JOIN_MAX_TOKENS || x->ne[2] != 1 || x->ne[3] != 1 || w->ne[2] != 1 || w->ne[3] != 1 ||
+        !ggml_is_quantized(w->type) || !ggml_experts_join_enabled()) return i;
+    const int j = ggml_next_computed(cgraph, i);
+    if (j >= cgraph->n_nodes) return i;
+    const struct ggml_tensor * m = cgraph->nodes[j];
+    if (m->op != (down ? GGML_OP_MUL_MAT_ID : GGML_OP_MOE_FUSED_UP_GATE) || m->type != GGML_TYPE_F32) return i;
+    const struct ggml_tensor * y = m->src[down ? 1 : 2];
+    if (y->type != GGML_TYPE_F32 || y->ne[2] != x->ne[1] || y->ne[3] != 1 || ggml_numa_shard_find(m->src[0]->data)) return i;
+    if (down) {
+        // the graph says so, for its work space and for the memory of x (ggml_mul_mat_id_after)
+        if (!m->src[3] || m->src[3]->data != x->data || ggml_mul_mat_goes_with(cgraph, i, x, ggml_mul_mat_vec_dot_type(w, x->ne[1], GGML_OP_MUL_MAT))) return i;
+    } else {
+        // one input for both
+        if (y->data != x->data || y->ne[0] != x->ne[0] || y->ne[1] != 1 || y->nb[2] != x->nb[1] ||
+            type_traits[w->type].vec_dot_type != ggml_mul_mat_vec_dot_type(m->src[0], y->ne[2], GGML_OP_MOE_FUSED_UP_GATE)) return i;
+    }
+    // what one of them writes the other does not touch
+    if (ggml_overlap(s, m)) return i;
+    for (int k = 0; k < GGML_MAX_SRC; ++k) {
+        if (ggml_overlap(s, m->src[k]) || ggml_overlap(m, s->src[k])) return i;
+    }
+    return j;
+#else
+    UNUSED(cgraph); UNUSED(nth);
+    return i;
+#endif
+}
+
+int ggml_graph_n_experts_joined(const struct ggml_cgraph * cgraph, int n_threads) {
+    int n = 0;
+    for (int i = 0; i < cgraph->n_nodes; ++i) n += ggml_joined_experts(cgraph, i, n_threads) > i;
+    return n;
+}
+
 static int ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst,
@@ -20778,9 +20847,24 @@ static void ggml_expert_pieces(int64_t * pieces, int n_as, const int64_t * count
 #endif
 }
 
-static void ggml_compute_forward_mul_mat_id(
+// The down matrix of the shared expert computed with those of the others (ggml_joined_experts): its input, src[3] of theirs, as the
+// kernels read it, at the end of the work space
+static size_t ggml_mul_mat_id_after_size(const struct ggml_tensor * dst) {
+    return dst->src[3] ? GGML_PAD(ggml_nbytes(dst->src[3]), 64) + 64 : 0;
+}
+
+struct ggml_mul_mat_rows {
+    char        * wdata;
+    size_t        row_size;
+    enum ggml_type vec_dot_type;
+    bool          shares;    // the threads take rows from each other
+};
+
+static void ggml_compute_forward_mul_mat_id_x(
         const struct ggml_compute_params * params,
-              struct ggml_tensor * dst) {
+              struct ggml_tensor * dst,
+        const struct ggml_tensor * shared,
+        struct ggml_mul_mat_rows * rows) {
 
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
@@ -20896,11 +20980,28 @@ static void ggml_compute_forward_mul_mat_id(
     if (!shard && ne13 == 1 && dst->type == GGML_TYPE_F32) {
         ggml_expert_runs_init(&runs, params, ids, n_as, ne01, nb01, ne00, type, vec_dot_type);
     }
+    if (shared) {
+        const struct ggml_tensor * w = shared->src[0], * x = shared->src[1];
+        rows->vec_dot_type = ggml_mul_mat_vec_dot_type(w, x->ne[1], GGML_OP_MUL_MAT);
+        rows->row_size     = ggml_row_size(rows->vec_dot_type, x->ne[0]);
+        rows->wdata        = (char *)(((uintptr_t)params->wdata + params->wsize - (ggml_mul_mat_id_after_size(dst) - 64)) & ~(uintptr_t)63);
+        GGML_ASSERT(rows->wdata + rows->row_size*x->ne[1] <= (char *)params->wdata + params->wsize && ggml_nelements(x) <= ggml_nelements(dst->src[3]));
+        ggml_prepare_rows(type_traits[rows->vec_dot_type].from_float, rows->vec_dot_type, x, rows->wdata, rows->row_size, ith, nth, NULL, 0, NULL);
+        rows->shares = params->shared->share && iqk_mul_mat_share_init(ggml_mul_mat_share_slots(params, 1), w->ne[1], x->ne[1], w->ne[0], w->type, w->nb[1],
+                rows->vec_dot_type, ith, nth);
+    }
 #endif
 
     ggml_barrier(params->shared);
 
 #if GGML_USE_IQK_MULMAT
+    if (shared && rows->shares) {
+        ggml_mul_mat_share_run(params, shared, 1, 0, rows->vec_dot_type, rows->wdata, rows->row_size);
+    } else if (shared) {
+        const struct ggml_tensor * w = shared->src[0];
+        if (!iqk_mul_mat(w->ne[1], shared->src[1]->ne[1], w->ne[0], w->type, ggml_numa_local(w->data, ith), w->nb[1], rows->vec_dot_type, rows->wdata, rows->row_size,
+                    (float *)shared->data, shared->nb[1]/sizeof(float), ith, nth)) GGML_ABORT("fatal error");
+    }
     if (runs.n > 0) {
         const void * wdata_mm    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size_mm = ggml_row_size(vec_dot_type, ne10);
@@ -21184,9 +21285,101 @@ IQK_MulMat_Not_Available:;
 }
 
 #if GGML_USE_IQK_MULMAT
-static void ggml_compute_forward_mul_mat_id_up_gate(
+static void ggml_compute_forward_mul_mat_id(const struct ggml_compute_params * params, struct ggml_tensor * dst, const struct ggml_tensor * shared) {
+    struct ggml_mul_mat_rows rows = { NULL, 0, GGML_TYPE_F32, false };
+    ggml_compute_forward_mul_mat_id_x(params, dst, shared, &rows);
+    // what the others have left of the shared expert
+#if GGML_USE_IQK_MULMAT
+    if (shared && rows.shares) ggml_mul_mat_share_run(params, shared, 1, 1, rows.vec_dot_type, rows.wdata, rows.row_size);
+#endif
+}
+
+// The rows of the up and gate matrices of a feed-forward, for the threads to take.
+// For a few tokens the weights come from memory, and not at the same speed for every thread at every
+// moment: the threads take rows from each other as for the other matrices (see ggml_mul_mat_share_init).
+// With each thread on its own rows only, 32 threads were busy 83% of this node for one token; 93% this way,
+// and the node took 2.91 ms instead of 3.09 for the 40 layers of DeepSeek-V4.1 (rhel8-b5397).
+struct ggml_up_gate_rows {
+    void  * slots;
+    int64_t unit;   // the rows of a kernel unit, 0: every thread keeps to its own rows
+};
+
+// the first row of thread i, as iqk_moe_fused_up_gate() gives the rows out
+static inline int64_t ggml_up_gate_first_row(const struct ggml_tensor * dst, const struct ggml_up_gate_rows * r, int i, int nth) {
+    return r->unit*((dst->src[0]->ne[1]/r->unit)*i/nth);
+}
+
+// before a barrier: slots, one for each thread, or NULL
+static struct ggml_up_gate_rows ggml_up_gate_rows_open(const struct ggml_compute_params * params, const struct ggml_tensor * dst, void * slots) {
+    const struct ggml_tensor * w = dst->src[0], * x = dst->src[2];
+    const int     ith = params->ith, nth = params->nth;
+    const int64_t n_rows = w->ne[1];
+    struct ggml_up_gate_rows r = { slots, 0 };
+    if (slots && nth > 1 && x->ne[1] <= 8 && x->ne[2] == 1) {
+        r.unit = iqk_share_unit_rows(n_rows, x->ne[1], w->ne[0], w->type, type_traits[w->type].vec_dot_type);
+        // enough weights per thread (256 kB, some 20 us of reading) for the bookkeeping not to count
+        if (r.unit <= 0 || GGML_SHARE_UNIT_ROWS % r.unit != 0 || n_rows/GGML_SHARE_UNIT_ROWS < 4*(int64_t)nth ||
+            2*(size_t)n_rows*w->nb[1] < (size_t)nth*256*1024) {
+            r.unit = 0;
+        }
+    }
+    if (r.unit > 0) {
+        const int64_t r0 = ggml_up_gate_first_row(dst, &r, ith, nth), r1 = ggml_up_gate_first_row(dst, &r, ith + 1, nth);
+        iqk_share_open(slots, ith, 0, 0, (uint32_t)ggml_share_n_units(r1 - r0));
+    }
+    return r;
+}
+
+// After it: the rows of the threads ith + k0 to ith + k1 - 1. k = 0: its own rows, from the first one on; then what the others have
+// left, from the end. wdata: the tokens as the kernels read them.
+static void ggml_up_gate_rows_run(const struct ggml_compute_params * params, struct ggml_tensor * dst, const struct ggml_up_gate_rows * r,
+        const char * wdata, int k0, int k1) {
+    const struct ggml_tensor * w = dst->src[0], * x = dst->src[2];
+    const int ith = params->ith, nth = params->nth;
+    const enum ggml_type type = w->type, vec_dot_type = type_traits[type].vec_dot_type;
+    const int64_t ne00 = w->ne[0], ne01 = w->ne[1], ne11 = x->ne[1];
+    const size_t  nb01 = w->nb[1], nb1 = dst->nb[1], nb2 = dst->nb[2], row_size = ggml_row_size(vec_dot_type, x->ne[0]);
+    const void  * up = ggml_numa_local(w->data, ith), * gate = ggml_numa_local(dst->src[1]->data, ith);
+    const float limit = *(const float *)(dst->op_params + 1), situ_beta = *(const float *)(dst->op_params + 2), situ_beta_linear = *(const float *)(dst->op_params + 3);
+
+    if (r->unit <= 0) {
+        if (k0 == 0 && !iqk_moe_fused_up_gate(ne01, ne11, ne00, ne11, dst->op_params[0], type, up, gate, nb01, vec_dot_type, wdata, row_size,
+                    NULL, NULL, (float *)dst->data, nb1, nb2, NULL, limit, situ_beta, situ_beta_linear, ith, nth, NULL, 0)) GGML_ABORT("fatal error");
+        return;
+    }
+    // about 128 kB of weights at a time from its own rows, half of that from the rows of another thread
+    const size_t unit_bytes = 2*(size_t)GGML_SHARE_UNIT_ROWS*nb01;
+    const int take_own   = (int)MAX(1, MIN(64, 128*1024/unit_bytes));
+    const int take_other = MAX(1, take_own/2);
+    uint32_t first = 0, id = 0;
+    int64_t row[3];
+    int n, goes_on = 0;
+    for (int k = k0; k < k1; ++k) {
+        const int from = (ith + k)%nth;
+        const int64_t r0 = ggml_up_gate_first_row(dst, r, from, nth), r1 = ggml_up_gate_first_row(dst, r, from + 1, nth);
+        while ((n = k == 0 ? iqk_share_take(r->slots, ith, take_own, &first)
+                           : iqk_share_steal(r->slots, from, take_other, &id, &first)) > 0) {
+            ggml_share_unit_range(r0, r1, first, n, &row[0], &row[1], &row[2]);
+            for (int part = 0; part < 2; ++part) {
+                if (row[part + 1] <= row[part]) continue;
+                if (!iqk_moe_fused_up_gate_rows(row[part], row[part + 1] - row[part], k == 0 ? r1 : row[2], goes_on,
+                            ne11, ne00, ne11, dst->op_params[0],
+                            type, up, gate, nb01, vec_dot_type, wdata, row_size, NULL, NULL,
+                            (float *)dst->data, nb1, nb2, NULL, limit, situ_beta, situ_beta_linear)) GGML_ABORT("fatal error");
+                goes_on = 1;
+            }
+            goes_on = k == 0;
+        }
+        goes_on = 0;
+    }
+}
+
+// shared: NULL, or the up and gate matrices of the shared expert, which take the same tokens, and rows: ggml_joined_experts()
+static void ggml_compute_forward_mul_mat_id_up_gate_x(
         const struct ggml_compute_params * params,
-              struct ggml_tensor * dst) {
+              struct ggml_tensor * dst,
+              struct ggml_tensor * shared,
+        struct ggml_up_gate_rows * rows) {
 
     GGML_ASSERT(!dst->src[1] || dst->src[0]->type == dst->src[1]->type);
     GGML_ASSERT(!dst->src[1] || ggml_are_same_shape(dst->src[0], dst->src[1]));
@@ -21330,8 +21523,11 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
     if (!shard) {
         ggml_expert_runs_init(&runs, params, ids, n_as, src0_2 ? ne01 : ne01/2, 2*nb01, ne00, type, vec_dot_type);
     }
+    if (shared) *rows = ggml_up_gate_rows_open(params, shared, params->shared->share ? ggml_mul_mat_share_slots(params, 1) : NULL);
 
     ggml_barrier(params->shared);
+
+    if (shared) ggml_up_gate_rows_run(params, shared, rows, params->wdata, 0, 1);
 
     const float limit = *(const float *)(dst->op_params + 1);
     const float situ_beta = *(const float *)(dst->op_params + 2);
@@ -21527,6 +21723,13 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
 #undef MMID_MATRIX_ROW
 }
 
+static void ggml_compute_forward_mul_mat_id_up_gate(const struct ggml_compute_params * params, struct ggml_tensor * dst, struct ggml_tensor * shared) {
+    struct ggml_up_gate_rows rows = { NULL, 0 };
+    ggml_compute_forward_mul_mat_id_up_gate_x(params, dst, shared, &rows);
+    // what the others have left of the shared expert
+    if (shared) ggml_up_gate_rows_run(params, shared, &rows, params->wdata, 1, params->nth);
+}
+
 static void ggml_compute_forward_mul_mat_up_gate(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -21591,76 +21794,13 @@ static void ggml_compute_forward_mul_mat_up_gate(
 
     ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, NULL, 0, NULL);
 
-    // For a few tokens the weights come from memory, and not at the same speed for every thread at every
-    // moment: the threads take rows from each other as for the other matrices (see ggml_mul_mat_share_init).
-    // With each thread on its own rows only, 32 threads were busy 83% of this node for one token; 93% this way,
-    // and the node took 2.91 ms instead of 3.09 for the 40 layers of DeepSeek-V4.1 (rhel8-b5397).
-    int64_t share_rows = 0; // the rows of a kernel unit, 0: every thread keeps to its own rows
-    void * const share_slots = params->shared->share;
-    if (share_slots && nth > 1 && ne11 <= 8 && ne12 == 1) {
-        share_rows = iqk_share_unit_rows(ne01, ne11, ne00, type, vec_dot_type);
-        // enough weights per thread (256 kB, some 20 us of reading) for the bookkeeping not to count
-        if (share_rows <= 0 || GGML_SHARE_UNIT_ROWS % share_rows != 0 || ne01/GGML_SHARE_UNIT_ROWS < 4*(int64_t)nth ||
-            2*(size_t)ne01*nb01 < (size_t)nth*256*1024) {
-            share_rows = 0;
-        }
-    }
-    // the first row of thread i, as iqk_moe_fused_up_gate() gives the rows out
-#define UP_GATE_FIRST_ROW(i) (share_rows*((ne01/share_rows)*(i)/nth))
-    if (share_rows > 0) {
-        const int64_t r0 = UP_GATE_FIRST_ROW(ith), r1 = UP_GATE_FIRST_ROW(ith + 1);
-        iqk_share_open(share_slots, ith, 0, 0, (uint32_t)ggml_share_n_units(r1 - r0));
-    }
+    const struct ggml_up_gate_rows rows = ggml_up_gate_rows_open(params, dst, params->shared->share);
 
     ggml_barrier(params->shared);
 
-    float limit = *(const float *)(dst->op_params + 1);
-    const float situ_beta = *(const float *)(dst->op_params + 2);
-    const float situ_beta_linear = *(const float *)(dst->op_params + 3);
-
-    const size_t row_size = ggml_row_size(vec_dot_type, ne10);
-
-    if (share_rows > 0) {
-        const void * up   = ggml_numa_local(src0_1->data, ith);
-        const void * gate = ggml_numa_local(src0_2->data, ith);
-        // about 128 kB of weights at a time from its own rows, half of that from the rows of another thread
-        const size_t unit_bytes = 2*(size_t)GGML_SHARE_UNIT_ROWS*nb01;
-        const int take_own   = (int)MAX(1, MIN(64, 128*1024/unit_bytes));
-        const int take_other = MAX(1, take_own/2);
-        uint32_t first = 0, id = 0;
-        int64_t row[3];
-        int n, goes_on = 0;
-        for (int k = 0; k < nth; ++k) {
-            // k = 0: its own rows, from the first one on; then what the others have left, from the end
-            const int from = (ith + k)%nth;
-            const int64_t r0 = UP_GATE_FIRST_ROW(from), r1 = UP_GATE_FIRST_ROW(from + 1);
-            while ((n = k == 0 ? iqk_share_take(share_slots, ith, take_own, &first)
-                               : iqk_share_steal(share_slots, from, take_other, &id, &first)) > 0) {
-                ggml_share_unit_range(r0, r1, first, n, &row[0], &row[1], &row[2]);
-                for (int part = 0; part < 2; ++part) {
-                    if (row[part + 1] <= row[part]) continue;
-                    if (!iqk_moe_fused_up_gate_rows(row[part], row[part + 1] - row[part], k == 0 ? r1 : row[2], goes_on,
-                                ne11, ne00, ne11, dst->op_params[0],
-                                type, up, gate, nb01, vec_dot_type, (const char *)wdata, row_size, NULL, NULL,
-                                (float *)dst->data, nb1, nb2, NULL, limit, situ_beta, situ_beta_linear)) GGML_ABORT("fatal error");
-                    goes_on = 1;
-                }
-                goes_on = k == 0;
-            }
-            goes_on = 0;
-        }
-        return;
-    }
-#undef UP_GATE_FIRST_ROW
-
-    if (!iqk_moe_fused_up_gate(ne01, ne11, ne00, ne11, dst->op_params[0],
-                         type, ggml_numa_local(src0_1->data, ith), ggml_numa_local(src0_2->data, ith), nb01,
-                         vec_dot_type, (const char *)wdata, row_size,
-                         NULL, NULL,
-                         (float *)dst->data, nb1, nb2,
-                         NULL, limit, situ_beta, situ_beta_linear, ith, nth, NULL, 0)) GGML_ABORT("fatal error");
-
+    ggml_up_gate_rows_run(params, dst, &rows, wdata, 0, nth);
 }
+
 #endif
 
 // ggml_compute_forward_l2_norm
@@ -30823,18 +30963,28 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_MUL_MAT:
             {
+                const int j = params->nth == params->shared->n_threads ? ggml_joined_experts(cgraph, i, params->nth) : i;
+                if (j > i) {
+                    ggml_compute_forward_mul_mat_id(params, cgraph->nodes[j], tensor);
+                    return j;
+                }
                 i = ggml_compute_forward_mul_mat(params, tensor, cgraph, i);
             } break;
         case GGML_OP_MUL_MAT_ID:
             {
-                ggml_compute_forward_mul_mat_id(params, tensor);
+                ggml_compute_forward_mul_mat_id(params, tensor, NULL);
             } break;
         case GGML_OP_MOE_FUSED_UP_GATE:
             {
-                ggml_compute_forward_mul_mat_id_up_gate(params, tensor);
+                ggml_compute_forward_mul_mat_id_up_gate(params, tensor, NULL);
             } break;
         case GGML_OP_FUSED_UP_GATE:
             {
+                const int j = params->nth == params->shared->n_threads ? ggml_joined_experts(cgraph, i, params->nth) : i;
+                if (j > i) {
+                    ggml_compute_forward_mul_mat_id_up_gate(params, cgraph->nodes[j], tensor);
+                    return j;
+                }
                 ggml_compute_forward_mul_mat_up_gate(params, tensor);
             } break;
         case GGML_OP_OUT_PROD:
@@ -33252,6 +33402,7 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
                     cur += n_as * src1->ne[2] * sizeof(int64_t); // matrix_rows
                     cur += n_as * sizeof(int64_t);               // expert_pieces
                     cur += ggml_moe_bf16_row_size(src0, src0->ne[1], src1)*ggml_nrows(src1) + 64;
+                    cur += ggml_mul_mat_id_after_size(node);
                 } break;
             case GGML_OP_MOE_FUSED_UP_GATE:
                 {
@@ -33443,7 +33594,7 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
 // The first graph of each kind is left out: it warms up the memory.
 //
 
-#define GGML_PROF_MAX_GROUPS 32
+#define GGML_PROF_MAX_GROUPS 48
 #define GGML_PROF_MAX_LABELS 512
 #define GGML_PROF_LABEL_SIZE 96
 
@@ -33455,7 +33606,7 @@ struct ggml_prof_time {
 struct ggml_prof_group {
     int       n_nodes;
     int       n_threads;
-    bool      single;      // graphs of one token
+    int       size;        // of the graphs, by their tokens: ggml_prof_size()
     int64_t   n_seen;      // graphs of this kind
     int64_t   n_graphs;    // graphs that were timed
     int64_t   n_other;     // graphs of as many nodes with other operations, once there is no room for more kinds: not timed
@@ -33586,6 +33737,15 @@ static bool ggml_prof_same_ops(const struct ggml_prof_group * g, const struct gg
     return true;
 }
 
+// Graphs of as many nodes are timed apart when one has many more tokens than the other: a short message after a long conversation goes
+// through the same nodes as the end of a long prompt. 0: one token.
+static int ggml_prof_size(int64_t n_tokens) {
+    static const int upto[] = { 1, 16, 64, 512, 1536 };
+    int i = 0;
+    while (i < (int)(sizeof(upto)/sizeof(upto[0])) && n_tokens > upto[i]) ++i;
+    return i;
+}
+
 // the profile this graph adds to, NULL if it is not timed
 static struct ggml_prof_group * ggml_prof_begin(const struct ggml_cgraph * cgraph, int n_threads) {
     static int enabled = -1;
@@ -33597,14 +33757,14 @@ static struct ggml_prof_group * ggml_prof_begin(const struct ggml_cgraph * cgrap
         return NULL;
     }
     const int  n_nodes = cgraph->n_nodes;
-    const bool single  = cgraph->n_batch <= 1;
+    const int  size    = ggml_prof_size(cgraph->n_batch);
 
     ggml_critical_section_start();
     struct ggml_prof_group * g = NULL;
     struct ggml_prof_group * as_large = NULL; // as many nodes, other operations
     for (int i = 0; i < g_prof_n_groups && !g; ++i) {
         struct ggml_prof_group * gi = &g_prof_groups[i];
-        if (gi->n_nodes == n_nodes && gi->n_threads == n_threads && gi->single == single) {
+        if (gi->n_nodes == n_nodes && gi->n_threads == n_threads && gi->size == size) {
             if (ggml_prof_same_ops(gi, cgraph)) {
                 g = gi;
             } else {
@@ -33616,7 +33776,7 @@ static struct ggml_prof_group * ggml_prof_begin(const struct ggml_cgraph * cgrap
         g = &g_prof_groups[g_prof_n_groups];
         g->n_nodes   = n_nodes;
         g->n_threads = n_threads;
-        g->single    = single;
+        g->size      = size;
         g->op        = calloc(n_nodes, sizeof(uint16_t));
         g->label     = calloc(n_nodes, sizeof(uint16_t));
         g->n_run     = calloc(n_nodes, sizeof(int64_t));
@@ -33629,7 +33789,9 @@ static struct ggml_prof_group * ggml_prof_begin(const struct ggml_cgraph * cgrap
                 const struct ggml_sum_join s = ggml_sums_joined(cgraph, i, n_threads);
                 const int j = s.last > i ? s.last : ggml_hc_joined_proj(cgraph, i);
                 const struct ggml_attn_join a = ggml_attn_joined(cgraph, i);
-                g->label[i] = (uint16_t)(a.last == i ? ggml_prof_label(cgraph->nodes[j], s.last > i ? "+ ADD + HC_POST + HC_PROJ " : j > i ? "+ HC_PROJ " : "") :
+                const int e = ggml_joined_experts(cgraph, i, n_threads);
+                g->label[i] = (uint16_t)(e > i ? ggml_prof_label(cgraph->nodes[e], cgraph->nodes[i]->op == GGML_OP_MUL_MAT ? "+ MUL_MAT_ID " : "+ MOE_FUSED_UP_GATE ") :
+                    a.last == i ? ggml_prof_label(cgraph->nodes[j], s.last > i ? "+ ADD + HC_POST + HC_PROJ " : j > i ? "+ HC_PROJ " : "") :
                     ggml_prof_label(a.fa, !a.rope ? "+ ROPE_BACK " : a.back ? "+ FLASH_ATTN_EXT + ROPE_BACK " : "+ FLASH_ATTN_EXT "));
             }
             if (g_prof_n_groups++ == 0) {
@@ -34305,6 +34467,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             if (state->ith == 0) {
                 prof->n_run[prof_node]++;
                 prof->bytes[prof_node] += ggml_prof_weight_bytes(node->op == GGML_OP_HC_POST || node->op == GGML_OP_MUL_MULTI_ADD ? cgraph->nodes[node_n] : node);
+                if (node_n > prof_node && (cgraph->nodes[node_n]->op == GGML_OP_MUL_MAT_ID || cgraph->nodes[node_n]->op == GGML_OP_MOE_FUSED_UP_GATE)) {
+                    prof->bytes[prof_node] += ggml_prof_weight_bytes(cgraph->nodes[node_n]);   // the shared expert with the others
+                }
             }
         }
 

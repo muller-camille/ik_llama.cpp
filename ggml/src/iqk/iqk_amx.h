@@ -196,7 +196,17 @@ IQK_API void iqk_amx_indexer_query(int d, int n_head, const float * q, long stri
 
 // 32 rows of the index keys, d f16 values each, as the tiles take them, their norms, and those of their second parts (norm2 may
 // be NULL)
-IQK_API void iqk_amx_indexer_keys(int d, const uint16_t * const * rows, void * out, float * norm, float * norm2);
+// parts: 2, or 1 for the first parts alone, for scores that are rough. next: NULL, or the 32 rows that are read after these, which are
+// asked for meanwhile.
+IQK_API void iqk_amx_indexer_keys(int d, const uint16_t * const * rows, void * out, float * norm, float * norm2, int parts, const uint16_t * const * next);
+
+// For a few tokens, whose rows all the threads choose together: whether the first round looks near where the cut was the last time
+// (GGML_INDEXER_GUESS), and whether the keys that come next are asked for (GGML_INDEXER_KEYS_AHEAD). For the tests and llama-amx-bench,
+// -1 = as the environment says, 1 if it says nothing. The rows are the same.
+IQK_API void iqk_indexer512_guess(int on);
+IQK_API void iqk_indexer512_keys_ahead(int on);
+// how many choices there were since the start (0), how many started from a guess (1), and from a wrong one (2)
+IQK_API long iqk_indexer512_cuts(int kind);
 
 // For each of the n_tok tokens t: score[t][r] += the score of row r, for the 32 rows of iqk_amx_indexer_keys. w[t]: n_head
 // weights, with zeros after them up to a multiple of 32. Between iqk_amx_tiles_begin and iqk_amx_tiles_end, on the same thread.

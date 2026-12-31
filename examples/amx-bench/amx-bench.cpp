@@ -759,6 +759,42 @@ static void indexer() {
     ggml_free(ctx);
 }
 
+// The same for the 3 tokens of a draft: all the threads go over the rows, and choose among them together
+static void indexer_draft() {
+    const int d = 128, n_head = 32, n_kv = check ? 8192 : 79744, n_tok = 3, n_top = check ? 100 : 512, n_copies = check ? 2 : 8;
+    arena mem;
+    ggml_context * ctx = new_context();
+    ggml_tensor * w = tensor(ctx, mem, GGML_TYPE_F32, n_head, n_tok), * m = tensor(ctx, mem, GGML_TYPE_I32, 1, n_tok), * node = nullptr;
+    fill(w, 3);
+    for (int64_t i = 0; i < ggml_nelements(w); ++i) ((float *) w->data)[i] /= 64;
+    for (int t = 0; t < n_tok; ++t) ((int32_t *) m->data)[t] = n_kv - 40;
+    std::vector<ggml_cgraph *> graphs;
+    void * result = nullptr;
+    // as many layers, for the keys to come from the memory
+    for (int c = 0; c < n_copies; ++c) {
+        ggml_tensor * k = tensor(ctx, mem, GGML_TYPE_F16, d, n_kv), * q = tensor(ctx, mem, GGML_TYPE_F32, d, n_head, n_tok);
+        fill(k, 11 + c);
+        fill(q, 31 + c);
+        node = ggml_indexer_topk(ctx, k, q, w, m, nullptr, GGML_UNARY_OP_RELU, n_top, 0, false, nullptr);
+        ggml_format_name(node, "indexer-%d", c);
+        if (!result) result = mem.take(ggml_nbytes(node));
+        graphs.push_back(graph_of(ctx, node, result));
+    }
+    const auto with = [] (int guess, int ahead) {
+        return [=] { at_hand(true, 0); iqk_indexer512_guess(guess); iqk_indexer512_keys_ahead(ahead); };
+    };
+    compare("indexer of a draft of 3 tokens, 79744 rows", graphs, {
+        { "as in use", with(1, 1) },
+        { "the keys not asked for ahead (GGML_INDEXER_KEYS_AHEAD=0)", with(1, 0) },
+        { "every choice from the start (GGML_INDEXER_GUESS=0)", with(0, 1) },
+        { "neither", with(0, 0) },
+    }, node);
+    usual_ways();
+    iqk_indexer512_guess(-1);
+    iqk_indexer512_keys_ahead(-1);
+    ggml_free(ctx);
+}
+
 // The 384 scores of the experts for each token, and the choice of 6 of them: all the scores in floats, as up to rhel8-b5500, then with the
 // tiles first and exactly for those that can be chosen
 static void scores() {
@@ -867,6 +903,7 @@ int main(int argc, char ** argv) {
     streams();
     engram();
     indexer();
+    indexer_draft();
     scores();
     long bytes = 0, large = 0;
     iqk_amx_buffers_pages(&bytes, &large);

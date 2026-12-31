@@ -1980,7 +1980,7 @@ void iqk_amx_indexer_query(int d, int n_head, const float * q, long stride, void
     }
 }
 
-void iqk_amx_indexer_keys(int d, const uint16_t * const * rows, void * out, float * norm, float * norm2) {
+void iqk_amx_indexer_keys(int d, const uint16_t * const * rows, void * out, float * norm, float * norm2, int parts, const uint16_t * const * next) {
     // The upper 16 bits of a float are a bf16 value, its first 7 bits after the point. An f16 value has 10 of them,
     // so what is left over has 3 bits at most and is a bf16 value too: the split loses nothing. The first part is the nearest
     // bf16 value, for the second one to be small: half a unit of its last place is added before the lower bits are cut off.
@@ -1994,6 +1994,7 @@ void iqk_amx_indexer_keys(int d, const uint16_t * const * rows, void * out, floa
     };
     for (int r = 0; r < 32; ++r) {
         const uint16_t * x = rows[r];
+        if (next) for (int i = 0; i < d; i += 32) _mm_prefetch((const char *)(next[r] + i), _MM_HINT_T1);
         __m512 n0 = _mm512_setzero_ps(), n1 = _mm512_setzero_ps(), m0 = n0, m1 = n0;
         for (int i = 0; i < d; i += 32) {
             const __m512 a  = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(x + i)));
@@ -2003,7 +2004,7 @@ void iqk_amx_indexer_keys(int d, const uint16_t * const * rows, void * out, floa
             const __m512 a2 = _mm512_sub_ps(a, a1);
             const __m512 b2 = _mm512_sub_ps(b, b1);
             _mm512_storeu_si512((__m512i *)(o1 + 2*i), _mm512_permutex2var_epi16(_mm512_castps_si512(a1), up, _mm512_castps_si512(b1)));
-            _mm512_storeu_si512((__m512i *)(o2 + 2*i), _mm512_permutex2var_epi16(_mm512_castps_si512(a2), up, _mm512_castps_si512(b2)));
+            if (parts > 1) _mm512_storeu_si512((__m512i *)(o2 + 2*i), _mm512_permutex2var_epi16(_mm512_castps_si512(a2), up, _mm512_castps_si512(b2)));
             n0 = _mm512_fmadd_ps(a, a, n0);
             n1 = _mm512_fmadd_ps(b, b, n1);
             m0 = _mm512_fmadd_ps(a2, a2, m0);
@@ -3224,7 +3225,7 @@ void   iqk_amx_indexer_query_norms(int, int, const float *, long, double *, doub
 long   iqk_amx_indexer_query_size(int, int) { return 0; }
 long   iqk_amx_indexer_keys_size(int) { return 0; }
 void   iqk_amx_indexer_query(int, int, const float *, long, void *) {}
-void   iqk_amx_indexer_keys(int, const uint16_t * const *, void *, float *, float *) {}
+void   iqk_amx_indexer_keys(int, const uint16_t * const *, void *, float *, float *, int, const uint16_t * const *) {}
 void   iqk_amx_indexer_scores(int, int, const void *, int, const void * const *, const float * const *, float * const *, int) {}
 void   iqk_amx_indexer_ahead(int) {}
 void   iqk_amx_indexer_query_heads(int, int, const float *, long, void *) {}

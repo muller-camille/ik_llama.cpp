@@ -93,6 +93,8 @@ What it takes: a machine with two sockets and about 780 GiB of free memory for t
 | `GGML_AMX_MUL_SHARE` | on | `0`: in a prompt batch, every thread computes its part of a matrix product and of the attention and no more, as up to `rhel8-b5501`, instead of taking tokens from the others when it is done; the same text; `attn_q_b` takes 4% longer in `llama-amx-bench`. Since the release after `rhel8-b5504` also for the attention, `attn_output_a`, `attn_output_b` and the shared expert with `GGML_AMX_SHARED_BF16=1` (this part is not yet measured) |
 | `GGML_AMX_LOTS_AHEAD` | on | `0`: in a prompt batch, the matrix products and the experts do not ask for the next 32 tokens while they compute with the ones at hand, as up to `rhel8-b5510`; the same text (not yet measured) |
 | `GGML_ENGRAM_JOIN` | on | `0`: in a prompt batch, the n-gram memory is added to the streams by some ten operations one after the other, as up to `rhel8-b5510`, instead of one; the same text (not yet measured) |
+| `GGML_INDEXER_KEYS_AHEAD`, `GGML_INDEXER_GUESS` | on | `0`: for the tokens of a draft, the indexer does not ask for the keys that come next, or starts every choice of rows from nothing instead of near where the last one ended, as up to `rhel8-b5511`; the same text (not yet measured) |
+| `GGML_EXPERTS_JOIN` | on | `0`: for the tokens of a draft, the shared expert is computed before the others, as up to `rhel8-b5511`, instead of together with them; the same text (not yet measured) |
 | `GGML_RESULTS_BF16` | on | with `GGML_AMX_ATTN=1`. `0`: the results of the attention of a prompt batch are written in 32 bits, as up to `rhel8-b5495`, instead of the 16 that the next matrix reads; the same text (measured with the other changes up to `rhel8-b5497` only) |
 | `GGML_AMX_WINDOW` | off | with `GGML_AMX_ATTN=1`. `1`: layers 0 and 1 of a prompt batch go through Intel AMX too. The answer to a request is then another text, whose quality has not been compared: 1095 tokens/s instead of 1077 for a text of 318,961 tokens |
 | `GGML_AMX_STREAM` | on | the large results of a prompt batch that gain by it, those of the experts and of `attn_q_b`, are written straight to the memory, without reading it first; the same text. `0`: none, as up to `rhel8-b5504` without this switch: a text of 318,961 tokens read at 1077 tokens/s instead of 1131 with `2`. `2`: all the large ones, as `1` did up to `rhel8-b5504`. The default is not measured yet; about 1% more than `2` is expected |
@@ -141,6 +143,7 @@ Nothing is assumed about another machine: the defaults of `deepseek.sh` come fro
 ```
 ./profil.sh                                               # every pass: about 2 hours, with the usual server stopped
 env RAPIDE=1 ./profil.sh                                  # the short version, about 25 minutes
+env MESSAGES="30 200 1000" ./profil.sh                    # the wait after short messages in a long conversation, a few minutes
 env DRAFT= THREADS=32 VARS=GGML_AMX_ATTN=1 ./profil.sh    # one setting against the reference
 env SANS_DRAFTER=0 CONTEXTE=0 VARS="SPEC=dspark:n_max=4,p_min=0.5 SPEC=dspark:n_max=4,p_min=0.3" ./profil.sh    # settings of the draft
 ```

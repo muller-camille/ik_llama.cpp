@@ -1380,6 +1380,13 @@ extern "C" {
     // The small steps of a few tokens that the threads do on the way (GGML_DRAFT_JOIN), for the tests: 1, 0, or -1 = as the
     // environment says; and how many nodes of a graph are not computed by themselves for that reason, norms by slices included
     GGML_API void ggml_draft_join_enable(int on);
+    // The shared expert of DeepSeek-V4 and the others, for a few tokens: their up and gate matrices together, then their down matrices,
+    // where the graph has them one right after the other and src[3] of the MUL_MAT_ID is the input of the shared down matrix
+    // (GGML_EXPERTS_JOIN=0 in the environment: one after the other). For the tests: 1, 0, or -1 = as the environment says.
+    GGML_API void ggml_experts_join_enable(int on);
+    GGML_API bool ggml_experts_join_enabled(void);
+    // how many nodes of a graph that is allocated are computed with one before them, with so many threads
+    GGML_API int  ggml_graph_n_experts_joined(const struct ggml_cgraph * cgraph, int n_threads);
     GGML_API int  ggml_graph_n_draft_joined(const struct ggml_cgraph * cgraph, int n_threads);
     // how many nodes of the graph write their result as bf16 for the product that reads it (GGML_TENSOR_FLAG_READ_ONCE)
     GGML_API int ggml_graph_n_results16(const struct ggml_cgraph * cgraph);
