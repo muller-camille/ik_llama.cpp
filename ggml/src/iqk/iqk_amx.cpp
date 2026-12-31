@@ -1266,19 +1266,22 @@ void iqk_amx_up_gate16(void * slots, long Nx, long Ny, long ne00, const void * u
     int * lots = (int *)grow(buf.o, (size_t)((Ny + 31)/32)*sizeof(int));
     iqk_amx_token_order(Ny, 32, nth, lots);
     UpGateProduct p = { ne00, Ny, (const char *)up, (const char *)gate, strideA, (const char *)B, strideB, s, mul_depth(ne00), finish, ctx };
-    p.room(mine.n_lots > 0 ? mine.n_lots : 1);
+    // A thread that took tokens of a block goes on with their sums while this one is at its next block: every block has a place of its own
+    const long blocks_of_sums = shared && n_blocks > 1 ? n_blocks : 1;
+    p.room((mine.n_lots > 0 ? mine.n_lots : 1)*blocks_of_sums);
     configure_tiles();
     const long rows = s.rows_of_block(mine), k0_last = (s.n_pass() - 1)*s.plan.kc;
     if (shared) iqk_share_note(slots, ith, p.sums);
     long n_done = 0;
     for (int b = 0; b < n_blocks; ++b) {
+        float * const sums = p.sums + (shared ? b*mine.n_lots*p.size_of_lot() : 0);
         for (long k0 = 0; k0 < ne00; k0 += s.plan.kc) {
             if (shared && k0 == k0_last) iqk_share_open(slots, ith, (uint32_t)b + 1, 0, (uint32_t)mine.n_lots);
             p.weights(mine, mine.x0 + b*rows, k0);
             uint32_t l = 0;
             for (long i = 0; shared && k0 == k0_last ? iqk_share_take(slots, ith, 1, &l) > 0 : i < mine.n_lots; ++i) {
                 if (!(shared && k0 == k0_last)) l = (uint32_t)i;
-                p.tokens(32L*lots[mine.l0 + l], p.sums + l*p.size_of_lot(), l + 1 < mine.n_lots ? 32L*lots[mine.l0 + l + 1] : -1, p.sums + (l + 1)*p.size_of_lot());
+                p.tokens(32L*lots[mine.l0 + l], sums + l*p.size_of_lot(), l + 1 < mine.n_lots ? 32L*lots[mine.l0 + l + 1] : -1, sums + (l + 1)*p.size_of_lot());
                 ++n_done;
             }
         }
@@ -1291,7 +1294,7 @@ void iqk_amx_up_gate16(void * slots, long Nx, long Ny, long ne00, const void * u
             }, [&] (int from, int block, int first, int n) {
                 const MulPart theirs = s.part(from);
                 if (p.prof) p.last = __rdtsc();
-                float * sums = s.n_pass() > 1 ? (float *)iqk_share_noted(slots, from) : p.sums;
+                float * sums = s.n_pass() > 1 ? (float *)iqk_share_noted(slots, from) + block*theirs.n_lots*p.size_of_lot() : p.sums;
                 p.weights(theirs, theirs.x0 + block*s.rows_of_block(theirs), k0_last);
                 for (int l = first; l < first + n; ++l, ++n_done) {
                     p.tokens(32L*lots[theirs.l0 + l], sums + l*p.size_of_lot(), l + 1 < first + n ? 32L*lots[theirs.l0 + l + 1] : -1, sums + (l + 1)*p.size_of_lot());
