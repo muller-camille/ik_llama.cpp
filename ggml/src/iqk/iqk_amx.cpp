@@ -442,7 +442,8 @@ int mul_depth(long ne00) {
     return depth > 0 ? depth : ne00 <= k_mul_undivided ? 0 : k_mul_depth;
 }
 
-MulPlan mul_plan(long nx, long ny, long ne00, int nth, int n_nodes) {
+// n_mat: matrices of nx rows each whose rows go together (the up and gate matrices of the shared expert)
+MulPlan mul_plan(long nx, long ny, long ne00, int nth, int n_nodes, int n_mat = 1) {
     // Nanoseconds, for a thread. Only the order of the plans depends on them, not the results.
     constexpr double t_product = 1e-3;   // a weight by a token
     constexpr double t_weight  = 0.17;   // a weight read and converted
@@ -461,11 +462,11 @@ MulPlan mul_plan(long nx, long ny, long ne00, int nth, int n_nodes) {
         const long tokens = 32*((nchunk + parts_t - 1)/parts_t);
         for (long n_pass = 1; n_pass == 1 || ne00/n_pass >= 256; ++n_pass) {
             const long kc = ((ne00 + n_pass - 1)/n_pass + 31) & ~31L;
-            const long rb = (w_bytes/(2*kc)) & ~31L;
+            const long rb = (w_bytes/(2*kc*n_mat)) & ~31L;
             if (rb < 32) continue;
             const long n_blk = (rows + rb - 1)/rb;
-            const double t = (double)rows*tokens*ne00*t_product + (double)n_blk*tokens*ne00*t_value + (double)rows*ne00*t_weight
-                + (double)(n_pass - 1)*rows*tokens*t_sum;
+            const double t = (double)n_mat*rows*tokens*ne00*t_product + (double)n_blk*tokens*ne00*t_value + (double)n_mat*rows*ne00*t_weight
+                + (double)(n_pass - 1)*n_mat*rows*tokens*t_sum;
             if (best.kc == 0 || t < 0.999*t_best) { best = { parts_t, kc, n_blk }; t_best = t; }
             if (n_blk == 1) break;   // more passes only add to it
         }
@@ -875,6 +876,67 @@ MulPart mul_part(long Nx, long Ny, const MulPlan & plan, int rank, int nth) {
     return { 32*x, 32*(x + nx) < Nx ? 32*(x + nx) : Nx, t, nt };
 }
 
+// Two matrices of as many rows, up and gate, by the same tokens: rows [part.x0, part.x1) of both by the lots of the part. The sums
+// of a block of rows by a lot of 32 tokens stay with the thread until all the columns are done; then finish makes the result of
+// both. As in PlannedProduct every sum is made of the same instructions in the same order whatever the plan is.
+void up_gate_by_plan(const MulPart & part, const int * lots, long ny, long ne00, const char * up, const char * gate, long strideA,
+                     const char * B, long strideB, const MulPlan & plan, int depth, iqk_amx_up_gate_finish finish, void * ctx) {
+    const long rows = plan_rows(part.x1 - part.x0, plan), n_pass = (ne00 + plan.kc - 1)/plan.kc;
+    const int  nb_max = (int)(plan.kc/32), nu_max = (int)(rows/32), ahead = tiles_ahead();
+    auto & buf = buffers();
+    char * w      = grow(buf.w, (size_t)2*rows*plan.kc*2);
+    char * packed = grow(buf.a, (size_t)2048*nb_max + (size_t)4096*2*nu_max*(n_pass > 1 ? part.n_lots : 1));
+    float * sums  = (float *)(packed + (size_t)2048*nb_max);
+
+    const bool prof = iqk_amx_phases_on();
+    uint64_t ticks[4] = {}, last = prof ? __rdtsc() : 0;
+    const auto lap = [&] (int phase) {
+        if (!prof) return;
+        const uint64_t t = __rdtsc();
+        ticks[phase] += t - last;
+        last = t;
+    };
+    for (long xb = part.x0; xb < part.x1; xb += rows) {
+        const int nr = (int)(part.x1 - xb < rows ? part.x1 - xb : rows), nu = (nr + 31)/32;
+        for (long k0 = 0; k0 < ne00; k0 += plan.kc) {
+            const int nb = (int)((ne00 - k0 < plan.kc ? ne00 - k0 : plan.kc)/32);
+            // the units of the gate, then those of the up matrix
+            const char * const from[2] = { gate, up };
+            for (int m = 0; m < 2; ++m) {
+                convert_q8_0_r8(from[m] + (size_t)xb*strideA, strideA, nr, 2*nu, (int)(k0/32), nb, w + (size_t)m*2*nu*nb*1024);
+            }
+            lap(0);
+            for (long l = 0; l < part.n_lots; ++l) {
+                const long t  = 32L*lots[part.l0 + l];
+                const int  nt = (int)(ny - t < 32 ? ny - t : 32);
+                pack_tokens(B + (size_t)t*strideB + 2*k0, strideB, nt, nb, packed);
+                lap(1);
+                float * const acc = sums + (n_pass > 1 ? (size_t)l*2*nu_max*1024 : 0);
+                const int step = depth > 0 && nb > depth + depth/2 ? depth : nb;
+                for (int b0 = 0; b0 < nb; b0 += step) {
+                    const int  n1    = nb - b0 < step ? nb - b0 : step;
+                    const bool final = b0 + n1 == nb;
+                    for (int u = 0; u < 2*nu; ++u) {
+                        const char * w0 = w + (size_t)(2*u)*nb*1024 + (size_t)1024*b0;
+                        const char * w1 = w0 + (size_t)nb*1024;
+                        float * ac = acc + (size_t)1024*u;
+                        const char * next = u + 1 < 2*nu ? w1 + (size_t)nb*1024 : final ? w : w + (size_t)1024*(b0 + n1);
+                        product_packed(packed + (size_t)2048*b0, w0, w1, n1, k0 > 0 || b0 > 0 ? ac : nullptr, 32, ac, 32, ahead, next);
+                    }
+                }
+                lap(2);
+                if (k0 + plan.kc >= ne00) {
+                    for (int u = 0; u < nu; ++u) {
+                        finish(ctx, t, nt, xb + 32*u, nr - 32*u < 32 ? nr - 32*u : 32, acc + (size_t)1024*u, acc + (size_t)1024*(nu + u));
+                    }
+                    lap(3);
+                }
+            }
+        }
+    }
+    if (prof) iqk_amx_phases_add(IQK_AMX_SHARED_PHASES, ticks, 4, 32*part.n_lots);
+}
+
 // Threads that take tokens from each other. The parts of a plan are equal, and still the threads of a batch waited 22% of
 // attn_q_b for the last one, 36 ms of 2.1 s for 2048 tokens (rhel8-b5497): each result is written to memory, which does not take
 // it from all of them at the same speed. So a part is cut into units: a block of rows by k_unit_lots lots of 32 tokens, block after
@@ -970,6 +1032,32 @@ void iqk_amx_mul_share_run(void * slots, int steal, long Nx, long Ny, long ne00,
         const long n_blk = plan.n_blk < 1 ? 1 : plan.n_blk;
         p.done((n_tokens + n_blk - 1)/n_blk);
     }
+}
+
+static std::atomic<int> g_shared16{-1};
+
+void iqk_amx_shared16_enable(int on) {
+    g_shared16.store(on, std::memory_order_relaxed);
+}
+
+int iqk_amx_shared16(void) {
+    static const bool on = [] { const char * env = getenv("GGML_AMX_SHARED_BF16"); return env && atoi(env) > 0; }();
+    const int set = g_shared16.load(std::memory_order_relaxed);
+    return (set >= 0 ? set != 0 : on) && iqk_amx_bf16() && iqk_amx_experts() > 0;
+}
+
+void iqk_amx_up_gate16(long Nx, long Ny, long ne00, const void * up, const void * gate, long strideA, const void * B, long strideB,
+                       int ith, int nth, iqk_amx_up_gate_finish finish, void * ctx) {
+    // a group of threads on the same tokens is on one node, and has those that the threads of this node prepared
+    const MulPlan plan = mul_plan(Nx, Ny, ne00, nth, nodes_of(nth), 2);
+    const MulPart part = mul_part(Nx, Ny, plan, iqk_amx_thread_rank(ith, nth), nth);
+    if (part.x0 >= part.x1 || part.n_lots <= 0) return;
+    auto & buf = buffers();
+    int * lots = (int *)grow(buf.o, (size_t)((Ny + 31)/32)*sizeof(int));
+    iqk_amx_token_order(Ny, 32, nth, lots);
+    configure_tiles();
+    up_gate_by_plan(part, lots, Ny, ne00, (const char *)up, (const char *)gate, strideA, (const char *)B, strideB, plan, mul_depth(ne00), finish, ctx);
+    _tile_release();
 }
 
 bool iqk_amx_mul_mat(long Nx, long Ny, long ne00, int typeA, const void * A, long strideA,
@@ -1693,6 +1781,139 @@ static inline void indexer_take_up(const float * c, const float * w, float * sco
                                    _mm512_mul_ps(_mm512_max_ps(_mm512_load_ps(cr), zero), w0));
         }
         _mm512_storeu_ps(score + 16*g, _mm512_add_ps(_mm512_loadu_ps(score + 16*g), indexer_hsum16(v)));
+    }
+}
+
+// The first product alone, the other way round: the heads are the rows of the tiles, and the results of a head for 16 rows of keys lie
+// side by side. The query is taken as it is, and the scores add up head after head without a shuffle.
+//
+//   dots[head][row] = Q1[head] . K1[row]       A: 16 heads, 32 values each
+//                                              B: the same 32 values of 16 rows of keys, two values per row
+namespace {
+
+// 16 rows of 16 pairs of values each: out gets the first pair of every row, then the second one of every row, ...
+inline void indexer_pairs(const __m512i * r, char * out) {
+    __m512i t[16], u[16];
+    for (int i = 0; i < 16; i += 2) {
+        t[i]     = _mm512_unpacklo_epi32(r[i], r[i + 1]);
+        t[i + 1] = _mm512_unpackhi_epi32(r[i], r[i + 1]);
+    }
+    for (int i = 0; i < 16; i += 4) {
+        u[i]     = _mm512_unpacklo_epi64(t[i],     t[i + 2]);
+        u[i + 1] = _mm512_unpackhi_epi64(t[i],     t[i + 2]);
+        u[i + 2] = _mm512_unpacklo_epi64(t[i + 1], t[i + 3]);
+        u[i + 3] = _mm512_unpackhi_epi64(t[i + 1], t[i + 3]);
+    }
+    // u[4g + e] holds, in its 128-bit lane L, the pairs 4L + e of the rows 4g .. 4g + 3
+    for (int e = 0; e < 4; ++e) {
+        const __m512i lo_a = _mm512_shuffle_i32x4(u[e],     u[4 + e],  0x88);
+        const __m512i hi_a = _mm512_shuffle_i32x4(u[e],     u[4 + e],  0xdd);
+        const __m512i lo_b = _mm512_shuffle_i32x4(u[8 + e], u[12 + e], 0x88);
+        const __m512i hi_b = _mm512_shuffle_i32x4(u[8 + e], u[12 + e], 0xdd);
+        _mm512_storeu_si512((__m512i *)(out + 64*(e +  0)), _mm512_shuffle_i32x4(lo_a, lo_b, 0x88));
+        _mm512_storeu_si512((__m512i *)(out + 64*(e +  8)), _mm512_shuffle_i32x4(lo_a, lo_b, 0xdd));
+        _mm512_storeu_si512((__m512i *)(out + 64*(e +  4)), _mm512_shuffle_i32x4(hi_a, hi_b, 0x88));
+        _mm512_storeu_si512((__m512i *)(out + 64*(e + 12)), _mm512_shuffle_i32x4(hi_a, hi_b, 0xdd));
+    }
+}
+
+// 32 heads by 32 rows of keys. q1: the heads, rows of d bf16 values. k1: two panels of 16 rows of keys. c: 32 x 32 results
+__attribute__((noinline))
+void indexer_dots_heads(int d, const char * q1, const char * k1, float * c) {
+    const long   qs = 2L*d;                  // bytes of a head
+    const size_t kp = (size_t)32*d;          // bytes of a panel of 16 rows of keys
+    _tile_zero(4);
+    _tile_zero(5);
+    _tile_zero(6);
+    _tile_zero(7);
+    for (int ib = 0; ib < d/32; ++ib) {
+        _tile_loadd(0, q1 + (size_t)64*ib, qs);
+        _tile_loadd(1, q1 + 16*qs + (size_t)64*ib, qs);
+        _tile_loadd(2, k1 + (size_t)1024*ib, 64);
+        _tile_loadd(3, k1 + kp + (size_t)1024*ib, 64);
+        _tile_dpbf16ps(4, 0, 2);
+        _tile_dpbf16ps(5, 0, 3);
+        _tile_dpbf16ps(6, 1, 2);
+        _tile_dpbf16ps(7, 1, 3);
+    }
+    _tile_stored(4, c, 128);
+    _tile_stored(5, c + 16, 128);
+    _tile_stored(6, c + 16*32, 128);
+    _tile_stored(7, c + 16*32 + 16, 128);
+}
+
+// The dots of 32 heads with 32 rows turned into a part of the scores
+IQK_AMX_INLINE void indexer_take_up_heads(const float * c, const float * w, float * score) {
+    const __m512 zero = _mm512_setzero_ps();
+    __m512 s[4], t[4];
+    for (int i = 0; i < 4; ++i) s[i] = t[i] = zero;
+    for (int h = 0; h < 32; h += 4) {
+        for (int i = 0; i < 4; ++i) {
+            const __m512 wh = _mm512_set1_ps(w[h + i]);
+            s[i] = _mm512_fmadd_ps(_mm512_max_ps(_mm512_load_ps(c + (size_t)32*(h + i)),      zero), wh, s[i]);
+            t[i] = _mm512_fmadd_ps(_mm512_max_ps(_mm512_load_ps(c + (size_t)32*(h + i) + 16), zero), wh, t[i]);
+        }
+    }
+    _mm512_storeu_ps(score,      _mm512_add_ps(_mm512_loadu_ps(score),      _mm512_add_ps(_mm512_add_ps(s[0], s[1]), _mm512_add_ps(s[2], s[3]))));
+    _mm512_storeu_ps(score + 16, _mm512_add_ps(_mm512_loadu_ps(score + 16), _mm512_add_ps(_mm512_add_ps(t[0], t[1]), _mm512_add_ps(t[2], t[3]))));
+}
+
+}
+
+void iqk_amx_indexer_query_heads(int d, int n_head, const float * q, long stride, void * out) {
+    const int nh = (n_head + 31) & ~31;
+    for (int h = 0; h < nh; ++h) {
+        char * o = (char *)out + (size_t)2*d*h;
+        if (h < n_head) to_bf16((const float *)((const char *)q + (size_t)h*stride), (uint16_t *)o, d);
+        else            memset(o, 0, (size_t)2*d);
+    }
+}
+
+void iqk_amx_indexer_keys_pairs(int d, const uint16_t * const * rows, void * out, float * norm, float * norm2) {
+    // the first parts and the norms, as iqk_amx_indexer_keys makes them
+    alignas(64) uint16_t upper[32];
+    for (int i = 0; i < 32; ++i) upper[i] = (uint16_t)(2*i + 1);
+    const __m512i up   = _mm512_load_si512((const __m512i *)upper);
+    const __m512i mask = _mm512_set1_epi32((int)0xffff0000u), half = _mm512_set1_epi32(0x8000);
+    for (int r0 = 0; r0 < 32; r0 += 16) {
+        __m512 n0[16], n1[16], m0[16], m1[16];
+        for (int r = 0; r < 16; ++r) n0[r] = n1[r] = m0[r] = m1[r] = _mm512_setzero_ps();
+        char * o = (char *)out + (size_t)32*d*(r0/16);
+        for (int i = 0; i < d; i += 32) {
+            __m512i first[16];
+            for (int r = 0; r < 16; ++r) {
+                const uint16_t * x = rows[r0 + r];
+                const __m512 a  = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(x + i)));
+                const __m512 b  = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(x + i + 16)));
+                const __m512 a1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_add_epi32(_mm512_castps_si512(a), half), mask));
+                const __m512 b1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_add_epi32(_mm512_castps_si512(b), half), mask));
+                const __m512 a2 = _mm512_sub_ps(a, a1);
+                const __m512 b2 = _mm512_sub_ps(b, b1);
+                first[r] = _mm512_permutex2var_epi16(_mm512_castps_si512(a1), up, _mm512_castps_si512(b1));
+                n0[r] = _mm512_fmadd_ps(a, a, n0[r]);
+                n1[r] = _mm512_fmadd_ps(b, b, n1[r]);
+                m0[r] = _mm512_fmadd_ps(a2, a2, m0[r]);
+                m1[r] = _mm512_fmadd_ps(b2, b2, m1[r]);
+            }
+            indexer_pairs(first, o + (size_t)32*i);
+        }
+        for (int r = 0; r < 16; ++r) {
+            norm [r0 + r] = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(_mm512_reduce_add_ps(_mm512_add_ps(n0[r], n1[r])))));
+            norm2[r0 + r] = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(_mm512_reduce_add_ps(_mm512_add_ps(m0[r], m1[r])))));
+        }
+    }
+}
+
+void iqk_amx_indexer_scores_heads(int d, int n_head, int n_unit, const void * keys, int n_tok, const void * const * query, const float * const * w,
+        const uint8_t * wanted, float * const * score) {
+    const int nc = (n_head + 31)/32;
+    alignas(64) float c[32*32];
+    for (int t = 0; t < n_tok; ++t) for (int ic = 0; ic < nc; ++ic) {
+        for (int u = 0; u < n_unit; ++u) {
+            if (!(wanted[t] >> u & 1)) continue;
+            indexer_dots_heads(d, (const char *)query[t] + (size_t)64*d*ic, (const char *)keys + (size_t)64*d*u, c);
+            indexer_take_up_heads(c, w[t] + 32*ic, score[t] + 32*u);
+        }
     }
 }
 
@@ -2682,6 +2903,9 @@ void iqk_amx_experts_tokens(int, int, const char * const *, void *) {}
 void iqk_amx_experts_product(int, int, int, const void *, const void *, int, float *) {}
 int  iqk_amx_experts16(void) { return 0; }
 void iqk_amx_experts16_enable(int) {}
+int  iqk_amx_shared16(void) { return 0; }
+void iqk_amx_shared16_enable(int) {}
+void iqk_amx_up_gate16(long, long, long, const void *, const void *, long, const void *, long, int, int, iqk_amx_up_gate_finish, void *) {}
 long iqk_amx_experts16_size(int n) { return (long)64*n; }
 void iqk_amx_experts16_weights(int, int, const void *, long, int, void *) {}
 void iqk_amx_to_bf16(const float *, void *, long) {}
@@ -2699,6 +2923,9 @@ void   iqk_amx_indexer_query(int, int, const float *, long, void *) {}
 void   iqk_amx_indexer_keys(int, const uint16_t * const *, void *, float *, float *) {}
 void   iqk_amx_indexer_scores(int, int, const void *, int, const void * const *, const float * const *, float * const *, int) {}
 void   iqk_amx_indexer_ahead(int) {}
+void   iqk_amx_indexer_query_heads(int, int, const float *, long, void *) {}
+void   iqk_amx_indexer_keys_pairs(int, const uint16_t * const *, void *, float *, float *) {}
+void   iqk_amx_indexer_scores_heads(int, int, int, const void *, int, const void * const *, const float * const *, const uint8_t *, float * const *) {}
 const char * iqk_amx_expert_kernel(int k) { return k < 0 ? "" : nullptr; }
 void   iqk_amx_mul_blocks(long, int) {}
 void   iqk_amx_large_pages(int) {}

@@ -1,7 +1,7 @@
-since: rhel8-b5501
+since: rhel8-b5503
 
-Two changes that give the same tokens as before with the same settings, and one on request. Not measured yet.
+Two changes for the reading of a prompt that give the same tokens as before with the same settings, and one on request. Not measured yet.
 
-- **On request, passages that the model writes a second time are proposed 7 to 15 tokens at a time** (`PASSAGES=15` in `~/.deepseek.conf` or in front of `deepseek.sh`): a file sent back with a few lines changed, a name, a path, the result of a tool. Everywhere else the drafter proposes, as before. The model still verifies every token; the text can differ in some words, as between an answer with and without a drafter. `VARS=PASSAGES=15 ./profil.sh` measures it on a file that the model writes again with a name changed, and after a short question, where nothing repeats.
-- **The threads meet less often in a draft** (`GGML_DRAFT_JOIN=0` goes back): the sum of the experts, the shared expert and the hyper-connections in one operation, the norms by slices, the rotation inside the attention, one copy less.
-- **In a prompt batch, threads that are done early take tokens from the others** (`GGML_AMX_MUL_SHARE=0` goes back) in `attn_q_b` and `ffn_down_shexp`, where they waited up to 22% of the time.
+- **The indexer of a prompt batch does the same products with fewer steps around them** (`GGML_INDEXER_TOGETHER=0` goes back): the scores of 16 rows add up side by side, and the query of a token is fetched once for 64 rows instead of 32.
+- **Less for one thread to do between the batches**: the server makes only the checkpoints that are still there at the end of the prompt, 32 instead of 156 for a text of 318,961 tokens (`LLAMA_CKPT_PLAN=0` goes back), and the mask of a batch is written a stretch at a time.
+- **On request, the shared expert in 16 bits** (`GGML_AMX_SHARED_BF16=1`), as `GGML_AMX_EXPERTS_BF16=1` does it for the other experts: nearer to the exact results, but another text. `llama-amx-bench` compares both ways.

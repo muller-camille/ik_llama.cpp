@@ -4071,8 +4071,50 @@ void server_context::create_checkpoint_at_interval(server_slot & slot) {
     }
     auto pos = llama_kv_cache_seq_pos_max(slot.ctx, slot.id);
     if (slot.checkpoint_pos + this->params_base.ctx_checkpoints_interval <= pos) {
+        if (slot.command == SLOT_COMMAND_LOAD_PROMPT && !checkpoint_stays(slot, pos)) {
+            // it would be thrown out before the end of the prompt. As if it had been made, for what follows.
+            slot.checkpoint_pos = pos;
+            return;
+        }
         create_checkpoint(slot);
     }
+}
+
+// While a prompt is read, under lcp: whether the checkpoint that is due after the batch that ended at pos will be there at the end
+// of the prompt (server_ckpt_lcp_plan). LLAMA_CKPT_PLAN=0 in the environment: one after every batch, as up to rhel8-b5503.
+bool server_context::checkpoint_stays(server_slot & slot, llama_pos pos) {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_CKPT_PLAN");
+        return !(env && strcmp(env, "0") == 0);
+    }();
+    if (!enabled || params_base.ctx_checkpoint_eviction != COMMON_CHECKPOINT_EVICTION_LCP || params_base.ctx_checkpoints_n < 1) {
+        return true;
+    }
+    if (slot.ckpt_plan_task != slot.id_task || !slot.ckpt_plan.knows(pos)) {
+        // the batches from here on, up to an image: positions and tokens go together that far
+        const auto cuts = prompt_cuts(slot, slot.n_past_prompt, llama_n_batch(ctx));
+        const int32_t n0 = slot.n_past_prompt, interval = params_base.ctx_checkpoints_interval;
+        std::vector<server_ckpt_mark> to_come = { { pos } };
+        int32_t last = pos;
+        for (int32_t n = n0; n < cuts.run_end; ) {
+            const int32_t end = server_prompt_batch_end(cuts, n, 1);
+            if (end <= n) {
+                break;
+            }
+            n = end;
+            server_ckpt_mark mark = { pos + (n - n0) };
+            mark.prompt_end  = n == slot.n_prompt_tokens - std::max(0, params_base.ctx_checkpoints_tolerance);
+            mark.is_lcp_root = n == slot.n_past_lcp || n == slot.n_past_msg;
+            // none after the last tokens of the prompt, but the one that is made for its end
+            if (mark.prompt_end || mark.is_lcp_root || (n < slot.n_prompt_tokens && mark.pos_max >= last + interval)) {
+                to_come.push_back(mark);
+                last = mark.pos_max;
+            }
+        }
+        slot.ckpt_plan      = server_ckpt_lcp_plan(slot.server_cached_prompt.checkpoints, to_come, (size_t) params_base.ctx_checkpoints_n, interval);
+        slot.ckpt_plan_task = slot.id_task;
+    }
+    return slot.ckpt_plan.keeps(pos);
 }
 
 server_prompt_cuts server_context::prompt_cuts(const server_slot & slot, int32_t n_past, int32_t n_room) const {
@@ -4418,9 +4460,8 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
     const size_t cap = (size_t) params_base.ctx_checkpoints_n;
     // lcp with a full list: no checkpoint at an interval right after the one at the end of the prompt, which would
     // push out an older one for nothing (ikawrakow/ik_llama.cpp#3294)
-    if (do_checkpoint && is_lcp && !prompt_end && !mark_lcp_root && ckpts_slot.size() >= cap && !ckpts_slot.empty() &&
-            ckpts_slot.back().prompt_end &&
-            (cap == 2 || slot.cache_tokens.n_tokens() - ckpts_slot.back().n_tokens < params_base.ctx_checkpoints_interval)) {
+    if (do_checkpoint && is_lcp && !prompt_end && !mark_lcp_root &&
+            server_ckpt_lcp_too_close(ckpts_slot, cap, ckpts_slot.empty() ? 0 : slot.cache_tokens.n_tokens() - ckpts_slot.back().n_tokens, params_base.ctx_checkpoints_interval)) {
         slot.checkpoint_pos = pos_max;
         return false;
     }
@@ -4428,25 +4469,16 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
     if (do_checkpoint) {
         const int64_t t_start = ggml_time_us();
         if (prompt_end) {
-            // under lcp with 4 checkpoints or more the one at the end of the previous prompt stays kept too: a
-            // request that drops the thinking of the last answer goes back to it
-            size_t keep_prev = (is_lcp && cap >= 4) ? 1 : 0;
-            for (auto rit = ckpts_slot.rbegin(); rit != ckpts_slot.rend(); ++rit) {
-                if (rit->prompt_end) {
-                    if (keep_prev > 0) {
-                        keep_prev--;
-                    } else {
-                        rit->prompt_end = false;
-                    }
-                }
-            }
+            server_ckpt_lcp_new_prompt_end(ckpts_slot, is_lcp ? cap : 0);
         }
         server_bytes spare;
         while (slot.server_cached_prompt.checkpoints.size() >= (size_t)params_base.ctx_checkpoints_n) {
             // make room for the new checkpoint, if needed
             auto it = slot.server_cached_prompt.checkpoints.begin();
             if (is_lcp) {
-                it = server_ckpt_lcp_victim(slot.server_cached_prompt.checkpoints, pos_max);
+                it = slot.ckpt_plan_task == slot.id_task && slot.ckpt_plan.knows(pos_max) ?
+                    server_ckpt_lcp_victim_by(slot.server_cached_prompt.checkpoints, pos_max, slot.ckpt_plan) :
+                    server_ckpt_lcp_victim(slot.server_cached_prompt.checkpoints, pos_max);
             } else {
                 if (params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_VARIANCE ||
                     params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_AUTO) {

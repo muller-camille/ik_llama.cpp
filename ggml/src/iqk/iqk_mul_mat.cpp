@@ -1455,6 +1455,10 @@ extern "C" IQK_API bool iqk_moe_wants_bf16(long Nx, long ne00, int typeA, int ty
     return iqk_amx_experts16() > 0 && expert_through_amx(Nx, INT32_MAX, ne00, typeA, typeB, &Nx);
 }
 
+extern "C" IQK_API bool iqk_shared_expert_wants_bf16(long Nx, long Ny, long ne00, int typeA, int typeB) {
+    return iqk_amx_shared16() && shared_expert_through_amx(Nx, Ny, ne00, typeA, typeB, nullptr);
+}
+
 extern "C" IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
@@ -1570,6 +1574,22 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
         DataInfo info{C + 16*first, (const char *)B, nb1/sizeof(float), (size_t)strideB, 0, ne11, row_mapping, nb2/sizeof(float)};
         expert_amx(typeA, ne00, Ny, 16*first, 16*n, 0, Ny, (const char *)Aup, (const char *)Agate, strideA, info,
                 (const float *)up_b_c, (const float *)gate_b_c, ggml_unary_op(unary_op), limit, situ_beta, situ_beta_linear);
+        return true;
+    }
+    if (B16 && iqk_shared_expert_wants_bf16(Nx, Ny, ne00, typeA, typeB)) {
+        struct finish_args {
+            char * C; long nb1; const float * up_b, * gate_b; ggml_unary_op op; float limit, situ_beta, situ_beta_linear; int stream;
+        } args = { (char *)C, nb1, (const float *)up_b_c, (const float *)gate_b_c, ggml_unary_op(unary_op), limit, situ_beta, situ_beta_linear, iqk_amx_streams() };
+        iqk_amx_up_gate16(Nx, Ny, ne00, Aup, Agate, strideA, B16, strideB16, ith, nth, [] (void * ctx, long t, int nt, long x, int nx, float * gate, float * up) {
+            const auto & a = *(const finish_args *)ctx;
+            for (int j = 0; j < nt; ++j) {
+                alignas(64) float act[32];
+                MulMat::finish_gate(a.op, nx, gate + 32*j, act, a.gate_b ? a.gate_b + x : nullptr, a.limit, a.situ_beta);
+                MulMat::finish_up(a.op, nx, up + 32*j, act, a.up_b ? a.up_b + x : nullptr, a.limit, a.situ_beta_linear);
+                iqk_amx_store_row(up + 32*j, (float *)(a.C + (size_t)(t + j)*a.nb1) + x, nx, a.stream);
+            }
+        }, &args);
+        if (args.stream) iqk_amx_stream_end();
         return true;
     }
     if (shared_expert_through_amx(Nx, Ny, ne00, typeA, typeB, row_mapping)) {
@@ -3575,6 +3595,7 @@ extern "C" IQK_API int iqk_share_steal_within(void *, int, int, int, uint32_t *,
 
 extern "C" IQK_API bool iqk_moe_through_amx(long, long, long, int, int) { return false; }
 extern "C" IQK_API bool iqk_moe_wants_bf16(long, long, int, int) { return false; }
+extern "C" IQK_API bool iqk_shared_expert_wants_bf16(long, long, long, int, int) { return false; }
 
 extern "C" IQK_API bool iqk_mul_mat_moe_rows(long, long, long, int, long, long, int, int, const void *, long, int, const void *, long,
         float *, long, long, const void *) { return false; }

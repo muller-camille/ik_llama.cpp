@@ -20162,6 +20162,17 @@ static size_t ggml_moe_bf16_row_size(const struct ggml_tensor * w, int64_t n_row
 #endif
 }
 
+// The same for the input x of the shared expert, w and a gate matrix like it
+static size_t ggml_up_gate_bf16_row_size(const struct ggml_tensor * w, const struct ggml_tensor * x) {
+#if GGML_USE_IQK_MULMAT
+    if (x->type != GGML_TYPE_F32 || x->ne[2] != 1 || x->ne[3] != 1) return 0;
+    return iqk_shared_expert_wants_bf16(w->ne[1], x->ne[1], w->ne[0], w->type, type_traits[w->type].vec_dot_type) ? GGML_PAD(2*x->ne[0], 64) : 0;
+#else
+    UNUSED(w); UNUSED(x);
+    return 0;
+#endif
+}
+
 // the node after node i that computes something, n_nodes if there is none
 static int ggml_next_computed(const struct ggml_cgraph * cgraph, int i) {
     for (++i; i < cgraph->n_nodes; ++i) {
@@ -21499,6 +21510,25 @@ static void ggml_compute_forward_mul_mat_up_gate(
     const size_t nbw1 = ggml_row_size(vec_dot_type, ne10);
     assert(params->wsize >= nbw1*ne11*ne12*ne13);
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
+
+    // the shared expert of a batch with bf16 values (GGML_AMX_SHARED_BF16=1): its tokens only so
+    const size_t row_size16 = ggml_up_gate_bf16_row_size(src0_1, src1);
+    if (row_size16) {
+        char * const rows16 = (char *)GGML_PAD((uintptr_t)params->wdata, 64);
+        assert(params->wsize >= row_size16*ne11 + 64);
+        // those that the threads which take them up expect from this one, see iqk_amx_token_order
+        const int64_t dr = (ne11 + nth - 1)/nth;
+        for (int64_t r = dr*ith; r < MIN(dr*(ith + 1), ne11); ++r) {
+            iqk_amx_to_bf16((const float *)((const char *)src1->data + r*nb11), rows16 + r*row_size16, ne10);
+        }
+        ggml_barrier(params->shared);
+        if (!iqk_moe_fused_up_gate(ne01, ne11, ne00, ne11, dst->op_params[0],
+                             type, ggml_numa_local(src0_1->data, ith), ggml_numa_local(src0_2->data, ith), nb01,
+                             vec_dot_type, NULL, 0, NULL, NULL, (float *)dst->data, nb1, nb2, NULL,
+                             *(const float *)(dst->op_params + 1), *(const float *)(dst->op_params + 2), *(const float *)(dst->op_params + 3),
+                             ith, nth, rows16, row_size16)) GGML_ABORT("fatal error");
+        return;
+    }
 
     ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, NULL, 0, NULL);
 
@@ -33041,6 +33071,10 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
                     const enum ggml_type vec_dot_type = type_traits[src0->type].vec_dot_type;
                     if (src2->type != vec_dot_type) {
                         cur += ggml_row_size(vec_dot_type, src2->ne[0]) * ggml_nrows(src2);
+                    }
+                    const size_t row_size16 = ggml_up_gate_bf16_row_size(src0, src2);
+                    if (row_size16) {
+                        cur = MAX(cur, row_size16*src2->ne[1] + 64);
                     }
                 } break;
             case GGML_OP_OUT_PROD:

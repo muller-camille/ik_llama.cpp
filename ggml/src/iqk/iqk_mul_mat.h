@@ -48,6 +48,8 @@ IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
 IQK_API bool iqk_moe_through_amx(long Nx, long Ny, long ne00, int typeA, int typeB);
 // Whether they do it with bf16 values (GGML_AMX_EXPERTS_BF16) if they are given
 IQK_API bool iqk_moe_wants_bf16(long Nx, long ne00, int typeA, int typeB);
+// the same for the shared expert of a batch of Ny tokens (iqk_moe_fused_up_gate without vrow_mapping)
+IQK_API bool iqk_shared_expert_wants_bf16(long Nx, long Ny, long ne00, int typeA, int typeB);
 
 // iqk_mul_mat_moe for the rows [first_row, first_row + n_rows) of an expert, in units of iqk_share_unit_rows(): the caller
 // hands out the rows. run_end_row: where the run of rows the thread reads ends, for the prefetch; goes_on: the call takes up

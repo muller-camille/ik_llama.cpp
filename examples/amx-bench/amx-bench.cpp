@@ -216,12 +216,20 @@ static void add_at_hand(std::vector<way> & ways, const std::function<void()> & u
 // routed: the experts that the tokens pick, which can also take bf16 values; not the shared expert
 static std::vector<way> expert_ways(bool routed) {
     std::vector<way> ways;
-    add_at_hand(ways, [] { iqk_amx_experts16_enable(0); iqk_amx_expert_kernel(-1); });
+    add_at_hand(ways, [] { iqk_amx_experts16_enable(0); iqk_amx_shared16_enable(0); iqk_amx_mul_blocks(0, 0); iqk_amx_expert_kernel(-1); });
     // the others were no faster (rhel8-b5489): only their results are looked at
     for (int k = 0; check && iqk_amx_expert_kernel(k); ++k) {
-        ways.push_back({ iqk_amx_expert_kernel(k), [k] { at_hand(true, 3); iqk_amx_experts16_enable(0); iqk_amx_expert_kernel(k); } });
+        ways.push_back({ iqk_amx_expert_kernel(k), [k] { at_hand(true, 3); iqk_amx_experts16_enable(0); iqk_amx_shared16_enable(0); iqk_amx_expert_kernel(k); } });
     }
     ways.push_back({ "without AMX", [] { iqk_amx_enable(0); } });
+    if (!routed) {
+        // other results, nearer to the exact ones
+        add_at_hand(ways, [] { iqk_amx_shared16_enable(1); iqk_amx_mul_blocks(0, 0); }, false, "bf16 values (GGML_AMX_SHARED_BF16=1): ");
+        for (long kb : { 1024, 1792 }) {
+            ways.push_back({ "bf16 values: " + std::to_string(kb) + " kB of weights in the L2 cache instead of 1536",
+                [kb] { at_hand(true, 0); iqk_amx_shared16_enable(1); iqk_amx_mul_blocks(kb << 10, 0); }, false });
+        }
+    }
     if (routed) {
         // other results, nearer to the exact ones
         add_at_hand(ways, [] { iqk_amx_experts16_enable(8); }, false, "bf16 values: ");
@@ -240,6 +248,7 @@ static void usual_ways() {
     iqk_amx_tokens_ahead(-1);
     iqk_amx_stream(-1);
     iqk_amx_experts16_enable(-1);
+    iqk_amx_shared16_enable(-1);
     iqk_amx_expert_kernel(-1);
     iqk_amx_mul_mode(-1);
     iqk_amx_mul_blocks(0, 0);
@@ -645,7 +654,13 @@ static void indexer() {
     const int rounds = n_rounds;
     n_rounds = std::min(n_rounds, 5);   // a tenth of a second each
     std::vector<way> ways;
-    add_at_hand(ways, [] { iqk_indexer512_rough(1); iqk_indexer512_one_pass(1); });
+    add_at_hand(ways, [] { iqk_indexer512_rough(1); iqk_indexer512_one_pass(1); iqk_indexer512_together(2); });
+    for (int units : { 1, 3, 4 }) {
+        ways.push_back({ std::to_string(32*units) + " rows at a time instead of 64 (GGML_INDEXER_TOGETHER=" + std::to_string(units) + ")",
+            [units] { at_hand(true, 0); iqk_indexer512_rough(1); iqk_indexer512_one_pass(1); iqk_indexer512_together(units); } });
+    }
+    ways.push_back({ "the keys as the rows of the tiles, as up to rhel8-b5503 (GGML_INDEXER_TOGETHER=0)",
+        [] { at_hand(true, 0); iqk_indexer512_rough(1); iqk_indexer512_one_pass(1); iqk_indexer512_together(0); } });
     ways.push_back({ "a pass over the keys for every 13 tokens, as up to rhel8-b5500 (GGML_INDEXER_ONE_PASS=0)",
         [] { at_hand(true, 0); iqk_indexer512_rough(1); iqk_indexer512_one_pass(0); } });
     ways.push_back({ "three products for every row (b5489)", [] { at_hand(true, 0); iqk_indexer512_rough(0); } });
@@ -655,6 +670,7 @@ static void indexer() {
     n_rounds = rounds;
     iqk_indexer512_rough(-1);
     iqk_indexer512_one_pass(-1);
+    iqk_indexer512_together(-1);
     ggml_free(ctx);
 }
 

@@ -187,6 +187,16 @@ IQK_API void iqk_amx_indexer_keys(int d, const uint16_t * const * rows, void * o
 // rough: with the first of the three products alone.
 IQK_API void iqk_amx_indexer_scores(int d, int n_head, const void * keys, int n_tok, const void * const * query, const float * const * w, float * const * score,
         int rough);
+// The rough scores of many tokens, for a pass over the keys that has the queries at hand: the same products with the heads as the rows
+// of the tiles. The sums over the heads are added up in another order, which the bound allows for.
+//   query_heads: 64*d bytes for every 32 heads, the last ones filled up with zeros
+//   keys_pairs:  32 rows as the tiles take them so, 64*d bytes, and their norms as those of iqk_amx_indexer_keys
+//   scores_heads: n_unit times 32 rows, 8 at most, one unit after the other in keys; score[t][32*u + r] += the score of row r of unit
+//     u for token t, if bit u of wanted[t] is set. The query of a token goes by once for all of them.
+IQK_API void iqk_amx_indexer_query_heads(int d, int n_head, const float * q, long stride, void * out);
+IQK_API void iqk_amx_indexer_keys_pairs(int d, const uint16_t * const * rows, void * out, float * norm, float * norm2);
+IQK_API void iqk_amx_indexer_scores_heads(int d, int n_head, int n_unit, const void * keys, int n_tok, const void * const * query,
+        const float * const * w, const uint8_t * wanted, float * const * score);
 // for the tests and llama-amx-bench: how many tokens later the products of a token are taken up, 0 to 2; -1 = as
 // GGML_AMX_INDEXER_AHEAD says, 0 if it says nothing. The scores are the same bit for bit.
 IQK_API void iqk_amx_indexer_ahead(int ahead);
@@ -196,6 +206,9 @@ IQK_API void iqk_indexer512_rough(int on);
 // Whether a thread goes through the keys once for all its tokens of a batch, -1: as GGML_INDEXER_ONE_PASS says. It is not to change
 // between the plan of a graph and its computation.
 IQK_API void iqk_indexer512_one_pass(int on);
+// How many times 32 rows such a pass takes at a time, 1 to 4, or 0: the keys are the rows of the tiles, 32 at a time, as up to
+// rhel8-b5503. -1: as GGML_INDEXER_TOGETHER says, 2 if it says nothing. The rows chosen are the same.
+IQK_API void iqk_indexer512_together(int units);
 // tokens of batches that one pass over the keys was enough for, since the start; with left != 0 those that it was not enough for
 IQK_API long iqk_indexer512_passes(int left);
 // For the tests: the rows [first, end) of the keys that thread ith of nth computes for an INDEXER_TOPK node with fewer tokens than
@@ -242,6 +255,19 @@ IQK_API void iqk_amx_experts16_tokens(int n, int n_tok, const char * const * row
 
 // The products of these tokens by n_units times 32 rows: out[u][token*32 + row]. depth: see iqk_amx_experts16
 IQK_API void iqk_amx_experts16_product(int n, int n_units, const void * const * weights, int n_tok, const void * tokens, int depth, float * const * out);
+
+// The shared expert of a batch the same way, on request: GGML_AMX_SHARED_BF16=1. Its weights are Q8_0_R8: the tiles take them as bf16
+// values, as they do for the other Q8_0 matrices of a batch, and the activations too. Another text again.
+IQK_API int  iqk_amx_shared16(void);
+// for the tests and llama-amx-bench: 1 or 0, -1 = as the environment says
+IQK_API void iqk_amx_shared16_enable(int on);
+
+// The up and gate matrices, Nx rows of ne00 Q8_0_R8 weights each (Nx a multiple of 8, ne00 of 32), by Ny tokens, rows of bf16 values
+// (strideB bytes apart). finish gets the products of the tokens [t, t + nt) by the rows [x, x + nx), both 32 at most, for a token and
+// a row at [32*token + row], and makes the result of them. The part of thread ith of nth.
+typedef void (*iqk_amx_up_gate_finish)(void * ctx, long t, int nt, long x, int nx, float * gate, float * up);
+IQK_API void iqk_amx_up_gate16(long Nx, long Ny, long ne00, const void * up, const void * gate, long strideA, const void * B, long strideB,
+        int ith, int nth, iqk_amx_up_gate_finish finish, void * ctx);
 
 // The scores of the experts for a batch, x . w for every token and expert, roughly. W: n_expert rows of n bf16 values, n a multiple of
 // 32. x: n_tok rows of n floats. The score that the product in fp32 gives (iqk_router_exact) is within err[t]*norm[e] of

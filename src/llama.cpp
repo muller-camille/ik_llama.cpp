@@ -36,6 +36,7 @@
 #include "llama-moe-cache-policy.h"
 #include "llama-spec-features.h"
 #include "llama-dflash.h"
+#include "llama-window-mask.h"
 #include "llama-dsv4.h"
 #include "llama-quantize.h"
 
@@ -7357,9 +7358,16 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 const int64_t   row_base     = mask_kv_self.sink_rows;
                 const int64_t   row_end      = mask_kv_self.head_swa + n_stored;
                 const llama_pos pos_base     = mask_kv_self.pos_base_swa;
+                const llama_window_mask lines = { W_view, win_off, row_base, row_end, pos_base, (int64_t) built.window };
+                const bool one_stretch = compacted && !hparams.use_alibi && !hparams.n_attn_chunk;
                 for (int j = 0; j < n_tokens; ++j) {
                     const llama_pos    pos    = batch.pos[j];
                     const llama_seq_id seq_id = batch.seq_id[j][0];
+                    if (one_stretch) {
+                        if (data_swa_win)     lines.fill_line(data_swa_win + j*W_view, pos, -INFINITY, 0.0f);
+                        if (data_swa_win_f16) lines.fill_line(data_swa_win_f16 + j*W_view, pos, ggml_fp32_to_fp16(-INFINITY), ggml_fp32_to_fp16(0.0f));
+                        continue;
+                    }
                     for (int64_t c = 0; c < W_view; ++c) {
                         const int64_t i = win_off + c;
                         const llama_pos cell_pos = compacted

@@ -76,6 +76,12 @@
 #              - hors de la liste : GGML_AMX_EXPERTS_BF16=1 calcule les experts d'un lot en bf16, plus près du résultat exact et
 #                sans doute plus vite ; le texte n'est plus le même, l'empreinte non plus. À comparer avec
 #                VARS=GGML_AMX_EXPERTS_BF16=1 (MOE_FUSED_UP_GATE et MUL_MAT_ID, à la lecture)
+#              - hors de la liste : GGML_AMX_SHARED_BF16=1 fait de même pour l'expert partagé d'un lot (FUSED_UP_GATE, à la
+#                lecture) ; encore un autre texte, et une autre empreinte
+#              - GGML_INDEXER_TOGETHER=0 : dans l'indexeur d'un lot, les lignes de clés sont celles des tuiles AMX, comme
+#                jusqu'à rhel8-b5503, au lieu des têtes (INDEXER_TOPK, à la lecture) ; même texte
+#              - LLAMA_CKPT_PLAN=0 : pendant la lecture, un point de reprise après chaque lot, comme jusqu'à rhel8-b5503, au lieu
+#                de ceux qui restent à la fin (ligne « checkpoint of the conversation after a batch ») ; même texte
 #              - GGML_EXPERT_PIECES=32 coupe les lignes de chaque expert d'un lot en 32 morceaux, un par thread comme
 #                jusqu'à rhel8-b5485, au lieu de morceaux plus grands ; GGML_AMX_MUL=0 partage les autres produits d'un
 #                lot par lignes seulement, comme jusqu'à rhel8-b5485, au lieu de lignes et de tokens (1 : sans les blocs
