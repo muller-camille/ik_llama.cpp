@@ -109,8 +109,8 @@
 #                rhel8-b5501, au lieu d'en faire quatre au passage (à la génération : MUL_MULTI_ADD, ADD, HC_POST + HC_PROJ,
 #                FUSED_RMS_NORM attn_norm et ffn_norm, ROPE_BACK, CONT attn_wo_a) ; même texte
 #              - GGML_AMX_MUL_SHARE=0 : dans un lot, chaque thread calcule sa part d'une matrice et rien de plus, comme jusqu'à
-#                rhel8-b5501, au lieu de prendre des tokens aux autres quand il a fini (attn_q_b et ffn_down_shexp, à la
-#                lecture) ; même texte
+#                rhel8-b5501, au lieu de prendre des tokens aux autres quand il a fini (attn_q_b et ffn_down_shexp ; après
+#                rhel8-b5504 aussi FLASH_ATTN_EXT, attn_output_a, attn_output_b et FUSED_UP_GATE, à la lecture) ; même texte
 #              - GGML_MOE_CHOICE=0 : les experts sont choisis en six étapes, comme jusqu'à rhel8-b5496 (lignes UNARY
 #                ffn_moe_probs, ARGSORT et SUM_ROWS, à la génération) ; même texte
 #              - GGML_RESULTS_BF16=0, avec GGML_AMX_ATTN=1 : les résultats de l'attention d'un lot écrits en 32 bits, comme

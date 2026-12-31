@@ -388,9 +388,12 @@ static void check_tokens(int D, int nq, int n, int n_tok, int n_cache, int chang
         const int n_first = reuse*(n_cache/3);
         std::vector<ggml_fp16_t> rest((size_t)(n_cache - n_first)*(D + 5));
         for (int r = n_first; r < n_cache; ++r) memcpy(rest.data() + (size_t)(r - n_first)*(D + 5), kv.data() + (size_t)r*D, D*2);
-        iqk_amx_flash_attn_tokens(D, nq, n, n_tok, q.data(), D*f, nq*D*f, kv.data(), D*2, n_first, rest.data(), (D + 5)*2,
+        // all the tokens at once, or as many as it is told each time it asks for more
+        struct { int left; } given = { reuse ? n_tok - (n_tok + 1)/2 : 0 };
+        const iqk_fa_more more = { [] (void * p) { int & left = *(int *)p; const int k = left < 3 ? left : 1 + left%3; left -= k; return k; }, &given };
+        iqk_amx_flash_attn_tokens(D, nq, n, n_tok - given.left, q.data(), D*f, nq*D*f, kv.data(), D*2, n_first, rest.data(), (D + 5)*2,
                 idx.data(), n*(long)sizeof(int), m, n_cache*2L,
-                sinks.data(), 0.1f, all.data(), D*f, nq*D*f, nullptr, 0);
+                sinks.data(), 0.1f, all.data(), D*f, nq*D*f, nullptr, 0, reuse ? &more : nullptr);
         iqk_amx_attn_reuse(-1);
         share[reuse] = 1 - (double)(iqk_amx_attn_rows(1) - converted)/std::max(1L, iqk_amx_attn_rows(0) - listed);
         ok = ok && memcmp(all.data(), each.data(), all.size()*sizeof(float)) == 0;

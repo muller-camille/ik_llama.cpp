@@ -48,6 +48,9 @@ IQK_API void iqk_amx_mul_mode(int mode);
 // Whether the threads take tokens from each other in the products of a batch: 1, 0, or -1 = as GGML_AMX_MUL_SHARE in the
 // environment says, 1 if it says nothing. The results are the same bit for bit.
 IQK_API void iqk_amx_mul_share_enable(int on);
+IQK_API int  iqk_amx_mul_share_on(void);
+// The nanoseconds that this thread waited inside a product, for the others to get to what they can share, since it last asked
+IQK_API int64_t iqk_amx_share_waited(void);
 
 // for llama-amx-bench: bytes of converted weights kept in the L2 cache, and blocks of 32 columns at a time; 0 = the usual ones
 IQK_API void iqk_amx_mul_blocks(long w_bytes, int depth);
@@ -143,11 +146,17 @@ IQK_API void iqk_amx_results16_enable(int on);
 // tokens in a row is read from the cache and converted once, and the rows that are to come are asked for while the tiles
 // compute. The results are bit for bit those of a call for each token.
 // rows: NULL, or what to do to the rows of token first_token + t before and after.
+// more: NULL, or how many of the tokens that follow are the caller's too, asked for when the last one is at hand; 0: none, and it is
+// not asked again.
+struct iqk_fa_more {
+    int (*tokens)(void * ctx);
+    void * ctx;
+};
 IQK_API void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q, long stride_q, long token_q,
                                        const void * kv, long stride_kv, int n_first, const void * kv_rest, long stride_rest,
                                        const int * idx, long token_idx, const uint16_t * mask, long token_mask,
                                        const float * sinks, float scale, float * out, long stride_out, long token_out,
-                                       const struct iqk_fa_rows * rows, int first_token);
+                                       const struct iqk_fa_rows * rows, int first_token, const struct iqk_fa_more * more);
 
 // 0 (or GGML_AMX_ATTN_REUSE=0 in the environment): every token reads and converts all its rows. 1 = share them, -1 = as
 // the environment says
@@ -269,8 +278,10 @@ IQK_API void iqk_amx_shared16_enable(int on);
 // The up and gate matrices, Nx rows of ne00 Q8_0_R8 weights each (Nx a multiple of 8, ne00 of 32), by Ny tokens, rows of bf16 values
 // (strideB bytes apart). finish gets the products of the tokens [t, t + nt) by the rows [x, x + nx), both 32 at most, for a token and
 // a row at [32*token + row], and makes the result of them. The part of thread ith of nth.
+// slots: NULL, or a slot for each thread (iqk_share_open), opened as (0, 0, 0) by each of them before a barrier: a thread that is done
+// then takes tokens from the others, whose sums are not to be touched until all the threads are done.
 typedef void (*iqk_amx_up_gate_finish)(void * ctx, long t, int nt, long x, int nx, float * gate, float * up);
-IQK_API void iqk_amx_up_gate16(long Nx, long Ny, long ne00, const void * up, const void * gate, long strideA, const void * B, long strideB,
+IQK_API void iqk_amx_up_gate16(void * slots, long Nx, long Ny, long ne00, const void * up, const void * gate, long strideA, const void * B, long strideB,
         int ith, int nth, iqk_amx_up_gate_finish finish, void * ctx);
 
 // The scores of the experts for a batch, x . w for every token and expert, roughly. W: n_expert rows of n bf16 values, n a multiple of
@@ -332,7 +343,9 @@ bool iqk_amx_mul_mat(long Nx, long Ny, long ne00, int typeA, const void * A, lon
 // The same product with threads that take tokens from each other, called as iqk_mul_mat_share_init() and _run() are: each thread
 // opens its own part, false for all of them if this product is not shared; and, after a barrier, computes its own with steal = 0,
 // then with steal = 1 what others have not begun.
-bool iqk_amx_mul_share_init(void * slots, long Nx, long Ny, long ne00, int typeA, int ith, int nth);
-void iqk_amx_mul_share_run(void * slots, int steal, long Nx, long Ny, long ne00, const void * A, long strideA,
-                           const void * B, long strideB, float * C, long stride_C, int ith, int nth);
+// n_groups: 1, or the matrix is so many times Nx rows, each with its own Ny tokens and results: step_A, step_B (bytes) and step_C
+// (values) from one to the next. nth is a multiple of it, and thread i belongs to group i%n_groups, as in iqk_mul_mat_4d().
+bool iqk_amx_mul_share_init(void * slots, int n_groups, long Nx, long Ny, long ne00, int typeA, int ith, int nth);
+void iqk_amx_mul_share_run(void * slots, int steal, int n_groups, long Nx, long Ny, long ne00, const void * A, long strideA, long step_A,
+                           const void * B, long strideB, long step_B, float * C, long stride_C, long step_C, int ith, int nth);
 #endif

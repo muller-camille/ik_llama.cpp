@@ -955,7 +955,8 @@ namespace {
 // either side. The owner takes from the front, the others from the back.
 struct ShareSlot {
     std::atomic<uint64_t> range;
-    char pad[IQK_SHARE_SLOT_SIZE - sizeof(std::atomic<uint64_t>)];
+    std::atomic<const void *> note;     // iqk_share_note()
+    char pad[IQK_SHARE_SLOT_SIZE - sizeof(std::atomic<uint64_t>) - sizeof(std::atomic<const void *>)];
 };
 static_assert(sizeof(ShareSlot) == IQK_SHARE_SLOT_SIZE, "IQK_SHARE_SLOT_SIZE");
 
@@ -982,7 +983,7 @@ extern "C" IQK_API bool iqk_mul_mat_share_init(void * vslots, long Nx, long Ny, 
     auto & mine = ((ShareSlot *)vslots)[ith].range;
     if (typeB == GGML_TYPE_BF16) {
         // a batch of tokens through the tiles of AMX
-        if (iqk_amx_mul_share_init(vslots, Nx, Ny, ne00, typeA, ith, nth)) return true;
+        if (iqk_amx_mul_share_init(vslots, 1, Nx, Ny, ne00, typeA, ith, nth)) return true;
         mine.store(0, std::memory_order_release);
         return false;
     }
@@ -996,6 +997,15 @@ extern "C" IQK_API bool iqk_mul_mat_share_init(void * vslots, long Nx, long Ny, 
     split_units(Nx/rows, ith, nth, first, n);
     mine.store(share_range(first, first + n), std::memory_order_release);
     return true;
+}
+
+extern "C" IQK_API bool iqk_mul_mat_groups_share_init(void * slots, int n_groups, long Nx, long Ny, long ne00, int typeA, int typeB, int ith, int nth) {
+    return typeB == GGML_TYPE_BF16 && n_groups > 0 && iqk_amx_mul_share_init(slots, n_groups, Nx, Ny, ne00, typeA, ith, nth);
+}
+
+extern "C" IQK_API void iqk_mul_mat_groups_share_run(void * slots, int steal, int n_groups, long Nx, long Ny, long ne00, const void * A, long strideA, long step_A,
+        const void * B, long strideB, long step_B, float * C, long stride_C, long step_C, int ith, int nth) {
+    iqk_amx_mul_share_run(slots, steal, n_groups, Nx, Ny, ne00, A, strideA, step_A, B, strideB, step_B, C, stride_C, step_C, ith, nth);
 }
 
 extern "C" IQK_API void iqk_mul_mat_first_rows(long Nx, long Ny, int typeA, long strideA, int typeB, int ith, int nth, long * first, long * n) {
@@ -1013,7 +1023,7 @@ extern "C" IQK_API bool iqk_mul_mat_share_run(void * vslots, int steal, long Nx,
         int typeB, const void * B, long strideB,
         float * C, long stride_C, int ith, int nth) {
     if (typeB == GGML_TYPE_BF16) {
-        iqk_amx_mul_share_run(vslots, steal, Nx, Ny, ne00, A, strideA, B, strideB, C, stride_C, ith, nth);
+        iqk_amx_mul_share_run(vslots, steal, 1, Nx, Ny, ne00, A, strideA, 0, B, strideB, 0, C, stride_C, 0, ith, nth);
         return true;
     }
     auto slots = (ShareSlot *)vslots;
@@ -1459,6 +1469,23 @@ extern "C" IQK_API bool iqk_shared_expert_wants_bf16(long Nx, long Ny, long ne00
     return iqk_amx_shared16() && shared_expert_through_amx(Nx, Ny, ne00, typeA, typeB, nullptr);
 }
 
+extern "C" IQK_API void iqk_shared_expert_bf16(void * slots, long Nx, long Ny, long ne00, int unary_op, const void * Aup, const void * Agate, long strideA,
+        const void * B16, long strideB16, float * C, long nb1, float limit, float situ_beta, float situ_beta_linear, int ith, int nth) {
+    struct finish_args {
+        char * C; long nb1; ggml_unary_op op; float limit, situ_beta, situ_beta_linear; int stream;
+    } args = { (char *)C, nb1, ggml_unary_op(unary_op), limit, situ_beta, situ_beta_linear, iqk_amx_streams() };
+    iqk_amx_up_gate16(slots, Nx, Ny, ne00, Aup, Agate, strideA, B16, strideB16, ith, nth, [] (void * ctx, long t, int nt, long x, int nx, float * gate, float * up) {
+        const auto & a = *(const finish_args *)ctx;
+        for (int j = 0; j < nt; ++j) {
+            alignas(64) float act[32];
+            MulMat::finish_gate(a.op, nx, gate + 32*j, act, nullptr, a.limit, a.situ_beta);
+            MulMat::finish_up(a.op, nx, up + 32*j, act, nullptr, a.limit, a.situ_beta_linear);
+            iqk_amx_store_row(up + 32*j, (float *)(a.C + (size_t)(t + j)*a.nb1) + x, nx, a.stream);
+        }
+    }, &args);
+    if (args.stream) iqk_amx_stream_end();
+}
+
 extern "C" IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
@@ -1574,22 +1601,6 @@ extern "C" IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int n
         DataInfo info{C + 16*first, (const char *)B, nb1/sizeof(float), (size_t)strideB, 0, ne11, row_mapping, nb2/sizeof(float)};
         expert_amx(typeA, ne00, Ny, 16*first, 16*n, 0, Ny, (const char *)Aup, (const char *)Agate, strideA, info,
                 (const float *)up_b_c, (const float *)gate_b_c, ggml_unary_op(unary_op), limit, situ_beta, situ_beta_linear);
-        return true;
-    }
-    if (B16 && iqk_shared_expert_wants_bf16(Nx, Ny, ne00, typeA, typeB)) {
-        struct finish_args {
-            char * C; long nb1; const float * up_b, * gate_b; ggml_unary_op op; float limit, situ_beta, situ_beta_linear; int stream;
-        } args = { (char *)C, nb1, (const float *)up_b_c, (const float *)gate_b_c, ggml_unary_op(unary_op), limit, situ_beta, situ_beta_linear, iqk_amx_streams() };
-        iqk_amx_up_gate16(Nx, Ny, ne00, Aup, Agate, strideA, B16, strideB16, ith, nth, [] (void * ctx, long t, int nt, long x, int nx, float * gate, float * up) {
-            const auto & a = *(const finish_args *)ctx;
-            for (int j = 0; j < nt; ++j) {
-                alignas(64) float act[32];
-                MulMat::finish_gate(a.op, nx, gate + 32*j, act, a.gate_b ? a.gate_b + x : nullptr, a.limit, a.situ_beta);
-                MulMat::finish_up(a.op, nx, up + 32*j, act, a.up_b ? a.up_b + x : nullptr, a.limit, a.situ_beta_linear);
-                iqk_amx_store_row(up + 32*j, (float *)(a.C + (size_t)(t + j)*a.nb1) + x, nx, a.stream);
-            }
-        }, &args);
-        if (args.stream) iqk_amx_stream_end();
         return true;
     }
     if (shared_expert_through_amx(Nx, Ny, ne00, typeA, typeB, row_mapping)) {
@@ -1772,6 +1783,20 @@ extern "C" IQK_API int iqk_share_steal(void * vslots, int from, int want, uint32
 extern "C" IQK_API int iqk_share_left(void * vslots, int from) {
     const uint64_t r = ((ShareSlot *)vslots)[from].range.load(std::memory_order_relaxed);
     return run_next(r) < run_end(r) ? (int)(run_end(r) - run_next(r)) : 0;
+}
+
+extern "C" IQK_API int iqk_share_run_of(void * vslots, int from, uint32_t * id) {
+    const uint64_t r = ((ShareSlot *)vslots)[from].range.load(std::memory_order_relaxed);
+    *id = run_id(r);
+    return run_next(r) < run_end(r) ? (int)(run_end(r) - run_next(r)) : 0;
+}
+
+extern "C" IQK_API void iqk_share_note(void * vslots, int ith, const void * what) {
+    ((ShareSlot *)vslots)[ith].note.store(what, std::memory_order_relaxed);
+}
+
+extern "C" IQK_API const void * iqk_share_noted(void * vslots, int from) {
+    return ((ShareSlot *)vslots)[from].note.load(std::memory_order_relaxed);
 }
 
 extern "C" IQK_API int iqk_share_steal_within(void * vslots, int from, int want, int block, uint32_t * id, uint32_t * first) {
@@ -3592,10 +3617,16 @@ extern "C" IQK_API int iqk_share_steal(void *, int, int, uint32_t *, uint32_t *)
 
 extern "C" IQK_API int iqk_share_left(void *, int) { return 0; }
 extern "C" IQK_API int iqk_share_steal_within(void *, int, int, int, uint32_t *, uint32_t *) { return 0; }
+extern "C" IQK_API int iqk_share_run_of(void *, int, uint32_t * id) { *id = 0; return 0; }
+extern "C" IQK_API void iqk_share_note(void *, int, const void *) {}
+extern "C" IQK_API const void * iqk_share_noted(void *, int) { return nullptr; }
 
 extern "C" IQK_API bool iqk_moe_through_amx(long, long, long, int, int) { return false; }
 extern "C" IQK_API bool iqk_moe_wants_bf16(long, long, int, int) { return false; }
 extern "C" IQK_API bool iqk_shared_expert_wants_bf16(long, long, long, int, int) { return false; }
+extern "C" IQK_API void iqk_shared_expert_bf16(void *, long, long, long, int, const void *, const void *, long, const void *, long, float *, long, float, float, float, int, int) {}
+extern "C" IQK_API bool iqk_mul_mat_groups_share_init(void *, int, long, long, long, int, int, int, int) { return false; }
+extern "C" IQK_API void iqk_mul_mat_groups_share_run(void *, int, int, long, long, long, const void *, long, long, const void *, long, long, float *, long, long, int, int) {}
 
 extern "C" IQK_API bool iqk_mul_mat_moe_rows(long, long, long, int, long, long, int, int, const void *, long, int, const void *, long,
         float *, long, long, const void *) { return false; }

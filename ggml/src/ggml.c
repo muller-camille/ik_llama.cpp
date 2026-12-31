@@ -20331,9 +20331,10 @@ static int ggml_compute_forward_mul_mat(
     }
 #endif
 
-    // the matrices whose rows the threads take from each other, see ggml_mul_mat_share_init
+    // the matrices whose rows the threads take from each other, see ggml_mul_mat_share_init; share_tiles: the same for a matrix in
+    // groups and a batch of tokens (iqk_mul_mat_groups_share_init)
     uint32_t share_mask = 0;
-    bool share_groups = false;
+    bool share_groups = false, share_tiles = false;
 
     // The activations in the form the kernels read. As bf16 for the tiles of AMX, each row starts a cache line:
     // a tile is loaded 64 bytes of 16 tokens at a time, and a third slower when each of them spans two lines.
@@ -20403,6 +20404,8 @@ static int ggml_compute_forward_mul_mat(
 #if GGML_USE_IQK_MULMAT
         share_mask = ggml_mul_mat_share_init(params, dst, cgraph, node_n, vec_dot_type);
         share_groups = !share_mask && ggml_mul_mat_groups_share_init(params, dst, vec_dot_type);
+        share_tiles  = !share_mask && !share_groups && tiles && params->shared->share && dst->type == GGML_TYPE_F32 && ne02 > 1 && ne12 == ne02 &&
+            ne03 == 1 && ne13 == 1 && iqk_mul_mat_groups_share_init(params->shared->share, (int)ne02, ne01, ne11, ne00, type, vec_dot_type, ith, nth);
 #endif
 
         ggml_barrier(params->shared);
@@ -20427,6 +20430,13 @@ static int ggml_compute_forward_mul_mat(
             ggml_mul_mat_share_run(params, dst, 0, 0, vec_dot_type, wdata, row_size);
         } else if (share_groups) {
             ggml_mul_mat_groups_share_run(params, dst, vec_dot_type, (const char *)wdata, row_size);
+#if GGML_USE_IQK_MULMAT
+        } else if (share_tiles) {
+            for (int steal = 0; steal < 2; ++steal) {
+                iqk_mul_mat_groups_share_run(params->shared->share, steal, (int)ne02, ne01, ne11, ne00, ggml_numa_local(src0->data, ith), nb01, nb02,
+                        wdata, row_size, nbq2, (float *)dst->data, nb1/sizeof(float), nb2/sizeof(float), ith, nth);
+            }
+#endif
         } else {
             done = iqk_mul_mat_4d(ne01, ne11, ne00,
                     ne02, ne03, ne12, ne13, nb02, nb03, nbq2, nbq3,
@@ -21521,12 +21531,12 @@ static void ggml_compute_forward_mul_mat_up_gate(
         for (int64_t r = dr*ith; r < MIN(dr*(ith + 1), ne11); ++r) {
             iqk_amx_to_bf16((const float *)((const char *)src1->data + r*nb11), rows16 + r*row_size16, ne10);
         }
+        void * const slots = params->shared->share;     // threads that are done take tokens from the others
+        if (slots) iqk_share_open(slots, ith, 0, 0, 0);
         ggml_barrier(params->shared);
-        if (!iqk_moe_fused_up_gate(ne01, ne11, ne00, ne11, dst->op_params[0],
-                             type, ggml_numa_local(src0_1->data, ith), ggml_numa_local(src0_2->data, ith), nb01,
-                             vec_dot_type, NULL, 0, NULL, NULL, (float *)dst->data, nb1, nb2, NULL,
-                             *(const float *)(dst->op_params + 1), *(const float *)(dst->op_params + 2), *(const float *)(dst->op_params + 3),
-                             ith, nth, rows16, row_size16)) GGML_ABORT("fatal error");
+        iqk_shared_expert_bf16(slots, ne01, ne11, ne00, dst->op_params[0],
+                ggml_numa_local(src0_1->data, ith), ggml_numa_local(src0_2->data, ith), nb01, rows16, row_size16, (float *)dst->data, nb1,
+                *(const float *)(dst->op_params + 1), *(const float *)(dst->op_params + 2), *(const float *)(dst->op_params + 3), ith, nth);
         return;
     }
 
@@ -26060,7 +26070,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     }
     // for a few tokens the rows are changed only if the threads go by the plan
     struct iqk_fa_rows * few = rows && rows->few ? rows : NULL;
-    const struct iqk_fa_progress progress = { params->shared->progress, params->node, few, dst->op_params[5] };
+    const struct iqk_fa_progress progress = { params->shared->progress, params->node, few, dst->op_params[5], params->shared->share };
     if (few) rows = NULL;
     for (int attempt = 0; attempt < (k_cat != NULL ? 2 : 1); ++attempt) {
         const bool through = k_cat != NULL && attempt == 0;
@@ -34081,7 +34091,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             state->shared->ec = GGML_STATUS_ABORTED;
         }
 
-        const int64_t prof_t1 = prof_time ? ggml_prof_ns() : 0;
+        int64_t prof_t1 = prof_time ? ggml_prof_ns() : 0;
+#if GGML_USE_IQK_MULMAT
+        // as if the thread had come to the barrier earlier by what it waited for the others inside the node
+        if (prof_time) prof_t1 -= iqk_amx_share_waited();
+#endif
 
         ggml_ahead_move(node_n + 1, prof_node);
         ggml_barrier(state->shared);

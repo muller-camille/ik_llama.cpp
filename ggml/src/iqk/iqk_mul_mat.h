@@ -48,8 +48,16 @@ IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
 IQK_API bool iqk_moe_through_amx(long Nx, long Ny, long ne00, int typeA, int typeB);
 // Whether they do it with bf16 values (GGML_AMX_EXPERTS_BF16) if they are given
 IQK_API bool iqk_moe_wants_bf16(long Nx, long ne00, int typeA, int typeB);
-// the same for the shared expert of a batch of Ny tokens (iqk_moe_fused_up_gate without vrow_mapping)
+// the same for the shared expert of a batch of Ny tokens, whose up and gate products and their activation the second function computes.
+// slots: see iqk_amx_up_gate16 (iqk_amx.h)
 IQK_API bool iqk_shared_expert_wants_bf16(long Nx, long Ny, long ne00, int typeA, int typeB);
+IQK_API void iqk_shared_expert_bf16(void * slots, long Nx, long Ny, long ne00, int unary_op, const void * Aup, const void * Agate, long strideA,
+        const void * B16, long strideB16, float * C, long nb1, float limit, float situ_beta, float situ_beta_linear, int ith, int nth);
+// a matrix in groups by a batch of tokens through the tiles of AMX, each group with its own input, with threads that take tokens from
+// each other: see iqk_amx_mul_share_init() and _run() (iqk_amx.h)
+IQK_API bool iqk_mul_mat_groups_share_init(void * slots, int n_groups, long Nx, long Ny, long ne00, int typeA, int typeB, int ith, int nth);
+IQK_API void iqk_mul_mat_groups_share_run(void * slots, int steal, int n_groups, long Nx, long Ny, long ne00, const void * A, long strideA, long step_A,
+        const void * B, long strideB, long step_B, float * C, long stride_C, long step_C, int ith, int nth);
 
 // iqk_mul_mat_moe for the rows [first_row, first_row + n_rows) of an expert, in units of iqk_share_unit_rows(): the caller
 // hands out the rows. run_end_row: where the run of rows the thread reads ends, for the prefetch; goes_on: the call takes up
@@ -94,6 +102,11 @@ IQK_API int  iqk_share_steal(void * slots, int from, int want, uint32_t * id, ui
 // how many units thread `from` has left, at this moment; and iqk_share_steal() with units of one block, of `block` units each
 IQK_API int  iqk_share_left(void * slots, int from);
 IQK_API int  iqk_share_steal_within(void * slots, int from, int want, int block, uint32_t * id, uint32_t * first);
+// iqk_share_left(), and the run that thread `from` is on: a thread can open several, one after the other
+IQK_API int  iqk_share_run_of(void * slots, int from, uint32_t * id);
+// a word for whoever takes units from thread ith, to be left before it opens the run they are of
+IQK_API void iqk_share_note(void * slots, int ith, const void * what);
+IQK_API const void * iqk_share_noted(void * slots, int from);
 IQK_API bool iqk_moe_fused_up_gate_rows(long first_row, long n_rows, long run_end_row, int goes_on,
         long Ny, long ne00, int ne11, int unary_op,
         int typeA, const void * Aup, const void * Agate, long strideA,
@@ -144,6 +157,7 @@ struct iqk_fa_progress {
     uint32_t node;
     struct iqk_fa_rows * rows;   // NULL, or what is to be done to each result once it is put together (its member few says if it was)
     int draft;                   // ggml_flash_attn_ext_set_draft()
+    void * share;                // NULL, or a slot of IQK_SHARE_SLOT_SIZE bytes per thread: those that are done take tokens of a batch from the others
 };
 // -1: as GGML_FA_PLAN says (0: without the plan, n > 1: as if the threads were spread over n NUMA nodes); for the tests
 IQK_API void iqk_fa_plan_enable(int mode);

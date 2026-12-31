@@ -1573,13 +1573,53 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                 const iqk_fa_two_parts one = { k, stride_k, INT32_MAX, nullptr, 0 };
                 const auto & kv = two_parts ? *two_parts : one;
                 if (two_parts && ith == 0) fa_n_two_parts_tiles.fetch_add(1, std::memory_order_relaxed);
-                iqk_amx_flash_attn_tokens(Dk, nh, n_listed, neq1_this_thread, (const float *)((const char *)q + first*stride_q + h_first*nbq2),
-                        nbq2, stride_q, kv.k0, kv.stride0, kv.n0, kv.k1, kv.stride1, (const int *)((const char *)indexer->data + first*indexer->nb[1]), indexer->nb[1],
-                        mask ? (const uint16_t *)((const char *)mask + first*size_t(stride_m)) : nullptr, stride_m,
-                        sinks ? (const float *)sinks + h_first : nullptr, scale,
-                        // as bf16 the heads of a token are half as far apart
-                        (float *)((char *)qkv + size_t(first)*ne1*nb1 + size_t(h_first)*(rows_fn && rows_fn->bf16 ? nb1/2 : nb1)),
-                        Dv*sizeof(float), long(ne1)*nb1, rows_fn, first);
+                const auto tokens = [&] (int first, int n, const iqk_fa_more * more) {
+                    iqk_amx_flash_attn_tokens(Dk, nh, n_listed, n, (const float *)((const char *)q + first*stride_q + h_first*nbq2),
+                            nbq2, stride_q, kv.k0, kv.stride0, kv.n0, kv.k1, kv.stride1, (const int *)((const char *)indexer->data + first*indexer->nb[1]), indexer->nb[1],
+                            mask ? (const uint16_t *)((const char *)mask + first*size_t(stride_m)) : nullptr, stride_m,
+                            sinks ? (const float *)sinks + h_first : nullptr, scale,
+                            // as bf16 the heads of a token are half as far apart
+                            (float *)((char *)qkv + size_t(first)*ne1*nb1 + size_t(h_first)*(rows_fn && rows_fn->bf16 ? nb1/2 : nb1)),
+                            Dv*sizeof(float), long(ne1)*nb1, rows_fn, first, more);
+                };
+                // As in the matrix products of a batch, a thread that is done takes tokens from the one that has most left: they waited 9 to
+                // 13% of the attention for the last one (rhel8-b5504). A unit is 2 tokens. A thread takes its own in order, each token
+                // after the one before it, whose rows it reads again for the most part; what is taken from it comes from the end.
+                // The slots need no barrier: a thread that has not opened its own yet has nothing left there from the node before.
+                static constexpr int k_unit = 2;
+                void * const slots = progress ? progress->share : nullptr;
+                if (!slots || nth < 2 || neq1/nth < 8*k_unit || !iqk_amx_mul_share_on()) {
+                    tokens(first, neq1_this_thread, nullptr);
+                    return true;
+                }
+                // first token of thread i, as above
+                const int n_longer = npt*nth > neq1 ? neq1 - nth*(npt - 1) : nth;
+                const auto first_of = [&] (int i) { return i < n_longer ? i*npt : n_longer*npt + (i - n_longer)*(npt - 1); };
+                struct own_tokens {
+                    void * slots;
+                    int ith, n;
+                    static int more(void * ctx) {
+                        auto & t = *(own_tokens *)ctx;
+                        uint32_t u;
+                        return iqk_share_take(t.slots, t.ith, 1, &u) > 0 ? std::min(k_unit, t.n - (int)u*k_unit) : 0;
+                    }
+                } own = { slots, ith, neq1_this_thread };
+                iqk_share_open(slots, ith, 1, 0, uint32_t((neq1_this_thread + k_unit - 1)/k_unit));
+                const iqk_fa_more more = { own_tokens::more, &own };
+                if (const int n = own_tokens::more(&own); n > 0) tokens(first, n, &more);
+                for (const int n_nodes = iqk_amx_nodes(nth);;) {
+                    int from = -1, most = 0;
+                    for (int far = 0; far < n_nodes; ++far) for (int i = far; i < nth; i += n_nodes) {
+                        const int other = (ith + i)%nth, left = other == ith ? 0 : iqk_share_left(slots, other);
+                        if (left > most) { most = left; from = other; }
+                    }
+                    if (most == 0) break;
+                    uint32_t run, u;
+                    const int n = iqk_share_steal(slots, from, (most + 1)/2, &run, &u);
+                    if (n <= 0) continue;
+                    const int f = first_of(from), l = first_of(from + 1);
+                    tokens(f + int(u)*k_unit, std::min(n*k_unit, l - f - int(u)*k_unit), nullptr);
+                }
                 return true;
             }
             for (int iq = first; iq < first + neq1_this_thread; ++iq) {

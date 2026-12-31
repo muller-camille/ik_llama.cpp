@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #if defined(__x86_64__) && defined(__linux__) && defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11
@@ -879,74 +880,12 @@ MulPart mul_part(long Nx, long Ny, const MulPlan & plan, int rank, int nth) {
     return { 32*x, 32*(x + nx) < Nx ? 32*(x + nx) : Nx, t, nt };
 }
 
-// Two matrices of as many rows, up and gate, by the same tokens: rows [part.x0, part.x1) of both by the lots of the part. The sums
-// of a block of rows by a lot of 32 tokens stay with the thread until all the columns are done; then finish makes the result of
-// both. As in PlannedProduct every sum is made of the same instructions in the same order whatever the plan is.
-void up_gate_by_plan(const MulPart & part, const int * lots, long ny, long ne00, const char * up, const char * gate, long strideA,
-                     const char * B, long strideB, const MulPlan & plan, int depth, iqk_amx_up_gate_finish finish, void * ctx) {
-    const long rows = plan_rows(part.x1 - part.x0, plan), n_pass = (ne00 + plan.kc - 1)/plan.kc;
-    const int  nb_max = (int)(plan.kc/32), nu_max = (int)(rows/32), ahead = tiles_ahead();
-    auto & buf = buffers();
-    char * w      = grow(buf.w, (size_t)2*rows*plan.kc*2);
-    char * packed = grow(buf.a, (size_t)2048*nb_max + (size_t)4096*2*nu_max*(n_pass > 1 ? part.n_lots : 1));
-    float * sums  = (float *)(packed + (size_t)2048*nb_max);
-
-    const bool prof = iqk_amx_phases_on();
-    uint64_t ticks[4] = {}, last = prof ? __rdtsc() : 0;
-    const auto lap = [&] (int phase) {
-        if (!prof) return;
-        const uint64_t t = __rdtsc();
-        ticks[phase] += t - last;
-        last = t;
-    };
-    for (long xb = part.x0; xb < part.x1; xb += rows) {
-        const int nr = (int)(part.x1 - xb < rows ? part.x1 - xb : rows), nu = (nr + 31)/32;
-        for (long k0 = 0; k0 < ne00; k0 += plan.kc) {
-            const int nb = (int)((ne00 - k0 < plan.kc ? ne00 - k0 : plan.kc)/32);
-            // the units of the gate, then those of the up matrix
-            const char * const from[2] = { gate, up };
-            for (int m = 0; m < 2; ++m) {
-                convert_q8_0_r8(from[m] + (size_t)xb*strideA, strideA, nr, 2*nu, (int)(k0/32), nb, w + (size_t)m*2*nu*nb*1024);
-            }
-            lap(0);
-            for (long l = 0; l < part.n_lots; ++l) {
-                const long t  = 32L*lots[part.l0 + l];
-                const int  nt = (int)(ny - t < 32 ? ny - t : 32);
-                pack_tokens(B + (size_t)t*strideB + 2*k0, strideB, nt, nb, packed);
-                lap(1);
-                float * const acc = sums + (n_pass > 1 ? (size_t)l*2*nu_max*1024 : 0);
-                const int step = depth > 0 && nb > depth + depth/2 ? depth : nb;
-                for (int b0 = 0; b0 < nb; b0 += step) {
-                    const int  n1    = nb - b0 < step ? nb - b0 : step;
-                    const bool final = b0 + n1 == nb;
-                    for (int u = 0; u < 2*nu; ++u) {
-                        const char * w0 = w + (size_t)(2*u)*nb*1024 + (size_t)1024*b0;
-                        const char * w1 = w0 + (size_t)nb*1024;
-                        float * ac = acc + (size_t)1024*u;
-                        const char * next = u + 1 < 2*nu ? w1 + (size_t)nb*1024 : final ? w : w + (size_t)1024*(b0 + n1);
-                        product_packed(packed + (size_t)2048*b0, w0, w1, n1, k0 > 0 || b0 > 0 ? ac : nullptr, 32, ac, 32, ahead, next);
-                    }
-                }
-                lap(2);
-                if (k0 + plan.kc >= ne00) {
-                    for (int u = 0; u < nu; ++u) {
-                        finish(ctx, t, nt, xb + 32*u, nr - 32*u < 32 ? nr - 32*u : 32, acc + (size_t)1024*u, acc + (size_t)1024*(nu + u));
-                    }
-                    lap(3);
-                }
-            }
-        }
-    }
-    if (prof) iqk_amx_phases_add(IQK_AMX_SHARED_PHASES, ticks, 4, 32*part.n_lots);
-}
-
 // Threads that take tokens from each other. The parts of a plan are equal, and still the threads of a batch waited 22% of
 // attn_q_b for the last one, 36 ms of 2.1 s for 2048 tokens (rhel8-b5497): each result is written to memory, which does not take
 // it from all of them at the same speed. So a part is cut into units: a block of rows by k_unit_lots lots of 32 tokens, block after
 // block. A thread takes its own from the front, with the weights of the block at hand; one that is done takes some from the
-// end of the thread that has most left, and converts the weights for them. Only where a pass takes all the columns: with several
-// of them the sums of a pass wait in the results for the next one. GGML_AMX_MUL_SHARE=0 in the environment: every thread its
-// part and no more.
+// end of the thread that has most left, and converts the weights for them. So where a pass takes all the columns; for several, see
+// below. GGML_AMX_MUL_SHARE=0 in the environment: every thread its part and no more.
 constexpr long k_unit_lots  = 2;
 constexpr int  k_least_left = 4;   // units: with fewer, their thread is done before another one has converted the weights
 std::atomic<int> g_mul_share_forced{-1};
@@ -956,6 +895,15 @@ bool mul_share_on() {
     const int forced = g_mul_share_forced.load(std::memory_order_relaxed);
     return forced < 0 ? on : forced != 0;
 }
+
+// Where the columns take several passes, the sums of a pass wait in the results, or with the thread, for the next one. What the others
+// can take is then the last pass of a block of rows, lot by lot, once the thread has done the passes before it (attn_output_a,
+// attn_output_b and the shared expert in bf16: threads busy 80 to 87% of them, 93% of attn_q_b, rhel8-b5504 with every setting on).
+// A thread that is done waits for the others to get there: it would only wait for them after the product.
+// In a matrix in groups (attn_output_a: 8 times 1024 rows, each group with its own part of the input) the threads of every group
+// form a plan of their own; those that are done take from any group.
+constexpr int k_last_pass_lots = 12;   // lots of a thread from which on the last pass is shared: some of them have to be left
+constexpr int k_weights_lots   = 5;    // converting the weights again takes as long as the products of so many lots
 
 inline long units_of_block(const MulPart & part) { return (part.n_lots + k_unit_lots - 1)/k_unit_lots; }
 
@@ -967,73 +915,196 @@ inline long units_of(const MulPart & part, const MulPlan & plan) {
 
 }
 
+namespace {
+
+// How a product is shared out: for each of n_groups groups of rows with their own input a plan of nth/n_groups threads. Thread t is
+// in group t%n_groups, as iqk_mul_mat_4d() has it.
+struct ShareOut {
+    enum { no, units, last_pass } kind = no;
+    MulPlan plan;
+    int  n_groups = 1, nth_group = 1, n_mat = 1;
+    long Nx = 0, Ny = 0, ne00 = 0;
+
+    ShareOut(long Nx, long Ny, long ne00, int nth, int n_groups, int n_mat) : n_groups(n_groups), nth_group(nth/n_groups), n_mat(n_mat), Nx(Nx), Ny(Ny), ne00(ne00) {
+        plan = mul_plan(Nx, Ny, ne00, nth_group, nodes_of(nth_group), n_mat);
+        // the same answer for all the threads: from the smallest part there is
+        const MulPart least = mul_part(Nx, Ny, plan, 0, nth_group);
+        if (nth < 2 || !mul_share_on() || mul_mode() < 1 || (double)n_mat*Nx*Ny*ne00/nth_group < 1e8) return;
+        if (plan.kc >= ne00 && n_mat == 1 && n_groups == 1) kind = units_of(least, plan) < 2*k_least_left ? no : units;
+        else                                                kind = least.x0 >= least.x1 || least.n_lots < k_last_pass_lots ? no : last_pass;
+    }
+    MulPart part(int thread) const { return mul_part(Nx, Ny, plan, iqk_amx_thread_rank(thread/n_groups, nth_group), nth_group); }
+    int  group(int thread) const { return thread%n_groups; }
+    int  n_pass() const { return (int)((ne00 + plan.kc - 1)/plan.kc); }
+    long rows_of_block(const MulPart & p) const { return plan_rows(p.x1 - p.x0, plan); }
+    int  n_blocks(const MulPart & p) const { return p.x0 >= p.x1 || p.n_lots <= 0 ? 0 : (int)((p.x1 - p.x0 + rows_of_block(p) - 1)/rows_of_block(p)); }
+
+    void open(void * slots, int ith) const {
+        if (kind == units) iqk_share_open(slots, ith, 0, 0, (uint32_t)units_of(part(ith), plan));
+        else               iqk_share_open(slots, ith, 0, 0, 0);   // run b + 1: the last pass of block b
+    }
+};
+
+thread_local int64_t t_waited = 0;   // iqk_amx_share_waited()
+
+inline void relax(int & turns) {
+    for (int i = 0; i < 32; ++i) _mm_pause();
+    if (++turns > 100) std::this_thread::yield();   // more threads than cores
+}
+
+// The lots of the last passes that others have left, for a thread that is done with its own: take(from, block, first, n) is told
+// which. at_hand(from, block): whether the weights it needs are those it had last.
+template <typename Take, typename AtHand>
+void steal_last_passes(void * slots, const ShareOut & s, int ith, int nth, const AtHand & at_hand, const Take & take) {
+    const int n_nodes = nodes_of(nth);
+    uint64_t since = 0;
+    const auto waited = [&since] { if (since) t_waited += (int64_t)(clock_ns() - since); since = 0; };
+    for (int turns = 0;;) {
+        // whoever has most left once the weights are paid for; of those with as much, the first one after this thread on the same node
+        int  from = -1, most = 1;
+        bool to_come = false;
+        for (int far = 0; far < n_nodes; ++far) for (int k = far; k < nth; k += n_nodes) {
+            const int other = (ith + k)%nth;
+            if (other == ith) continue;
+            uint32_t run;
+            const int left = iqk_share_run_of(slots, other, &run), blocks = s.n_blocks(s.part(other));
+            to_come = to_come || (int)run < blocks;
+            const int n = left > 0 ? (left - (at_hand(other, (int)run - 1) ? 0 : k_weights_lots))/2 : 0;
+            if (n > most) { most = n; from = other; }
+        }
+        if (from < 0) {
+            if (!to_come) {
+                waited();
+                return;
+            }
+            if (!since) since = clock_ns();
+            relax(turns);
+            continue;
+        }
+        waited();
+        turns = 0;
+        uint32_t run, first;
+        const int n = iqk_share_steal(slots, from, most, &run, &first);
+        if (n > 0) take(from, (int)run - 1, (int)first, n);
+    }
+}
+
+}
+
 void iqk_amx_mul_share_enable(int on) {
     g_mul_share_forced.store(on, std::memory_order_relaxed);
 }
 
-bool iqk_amx_mul_share_init(void * slots, long Nx, long Ny, long ne00, int typeA, int ith, int nth) {
-    if (nth < 2 || !mul_share_on() || mul_mode() < 1 || !iqk_amx_wanted(typeA, Nx, Ny, ne00)) return false;
-    const MulPlan plan = mul_plan(Nx, Ny, ne00, nth, nodes_of(nth));
-    if (plan.kc < ne00) return false;
-    // the same answer for all the threads: from the smallest part there is
-    const double per_thread = (double)Nx*Ny*ne00/nth;
-    if (per_thread < 1e8 || units_of(mul_part(Nx, Ny, plan, 0, nth), plan) < 2*k_least_left) return false;
-    iqk_share_open(slots, ith, 0, 0, (uint32_t)units_of(mul_part(Nx, Ny, plan, iqk_amx_thread_rank(ith, nth), nth), plan));
+int iqk_amx_mul_share_on(void) {
+    return mul_share_on();
+}
+
+int64_t iqk_amx_share_waited(void) {
+    const int64_t ns = t_waited;
+    t_waited = 0;
+    return ns;
+}
+
+bool iqk_amx_mul_share_init(void * slots, int n_groups, long Nx, long Ny, long ne00, int typeA, int ith, int nth) {
+    if (nth%n_groups != 0 || !iqk_amx_wanted(typeA, Nx, Ny, ne00)) return false;
+    const ShareOut s(Nx, Ny, ne00, nth, n_groups, 1);
+    if (s.kind == ShareOut::no) return false;
+    s.open(slots, ith);
     return true;
 }
 
-void iqk_amx_mul_share_run(void * slots, int steal, long Nx, long Ny, long ne00, const void * A, long strideA,
-                           const void * B, long strideB, float * C, long stride_C, int ith, int nth) {
-    const MulPlan plan = mul_plan(Nx, Ny, ne00, nth, nodes_of(nth));
+void iqk_amx_mul_share_run(void * slots, int steal, int n_groups, long Nx, long Ny, long ne00, const void * A, long strideA, long step_A,
+                           const void * B, long strideB, long step_B, float * C, long stride_C, long step_C, int ith, int nth) {
+    const ShareOut s(Nx, Ny, ne00, nth, n_groups, 1);
+    const MulPlan & plan = s.plan;
     auto & buf = buffers();
     int * lots = (int *)grow(buf.o, (size_t)((Ny + 31)/32)*sizeof(int));
-    iqk_amx_token_order(Ny, 32, nth, lots);
+    iqk_amx_token_order(Ny, 32, s.nth_group, lots);
     PlannedProduct p = { ne00, Ny, (const char *)A, strideA, (const char *)B, strideB, C, stride_C, plan,
-                         mul_mode() > 1 ? mul_depth(ne00) : 0, past_the_caches(C, stride_C, Nx, ne00) };
+                         mul_mode() > 1 ? mul_depth(ne00) : 0, (n_groups == 1 || step_C%16 == 0) && past_the_caches(C, stride_C, Nx, ne00) };
+    const int  n_pass  = s.n_pass();
+    const long k0_last = (n_pass - 1)*plan.kc;
     bool ready = false;
-    long n_tokens = 0;
-    const auto compute = [&] (const MulPart & part, long first, long n) {
-        const long rows = plan_rows(part.x1 - part.x0, plan), per_block = units_of_block(part);
+    int  group = 0;
+    long n_done = 0;   // lots by a pass and a block
+    const auto weights = [&] (int of_group, const MulPart & part, long xb, long k0) {
         if (!ready) {
-            const long parts_x = nth/plan.parts_t;
+            const long parts_x = s.nth_group/plan.parts_t;
             p.room(plan_rows(32*(((Nx + 31)/32 + parts_x - 1)/parts_x), plan));   // those of the largest part
             configure_tiles();
             ready = true;
         }
-        for (long u = first; u < first + n; ++u) {
-            const long xb = part.x0 + u/per_block*rows, l0 = u%per_block*k_unit_lots;
-            if (p.xb != xb) p.weights(xb, (int)(part.x1 - xb < rows ? part.x1 - xb : rows), 0);
-            for (long l = l0; l < l0 + k_unit_lots && l < part.n_lots; ++l) {
-                p.tokens(32L*lots[part.l0 + l]);
-                n_tokens += 32;
-            }
-        }
+        if (p.xb == xb && p.k0 == k0 && group == of_group) return;
+        group = of_group;
+        p.A = (const char *)A + group*step_A;
+        p.B = (const char *)B + group*step_B;
+        p.C = C + group*step_C;
+        const long rows = s.rows_of_block(part);
+        p.weights(xb, (int)(part.x1 - xb < rows ? part.x1 - xb : rows), k0);
     };
-    if (!steal) {
-        const MulPart mine = mul_part(Nx, Ny, plan, iqk_amx_thread_rank(ith, nth), nth);
-        uint32_t first;
-        for (int n; (n = iqk_share_take(slots, ith, 1, &first)) > 0; ) compute(mine, first, n);
-    } else {
-        for (;;) {
-            // whoever has most left; of those with as much, the first one after this thread on the same node
-            int from = -1, most = 0;
-            const int n_nodes = nodes_of(nth);
-            for (int far = 0; far < n_nodes; ++far) for (int k = far; k < nth; k += n_nodes) {
-                const int other = (ith + k)%nth, left = other == ith ? 0 : iqk_share_left(slots, other);
-                if (left > most) { most = left; from = other; }
+    const auto tokens = [&] (long lot) {
+        p.tokens(32L*lots[lot]);
+        ++n_done;
+    };
+    if (s.kind == ShareOut::units) {
+        const auto compute = [&] (const MulPart & part, long first, long n) {
+            const long rows = s.rows_of_block(part), per_block = units_of_block(part);
+            for (long u = first; u < first + n; ++u) {
+                weights(0, part, part.x0 + u/per_block*rows, 0);
+                for (long l = u%per_block*k_unit_lots, l1 = l + k_unit_lots; l < l1 && l < part.n_lots; ++l) tokens(part.l0 + l);
             }
-            if (most < k_least_left) break;
-            const MulPart theirs = mul_part(Nx, Ny, plan, iqk_amx_thread_rank(from, nth), nth);
-            // half of it at most, all of one block of rows
-            uint32_t id, first;
-            const int n = iqk_share_steal_within(slots, from, most/2, (int)units_of_block(theirs), &id, &first);
-            if (n > 0) compute(theirs, first, n);
+        };
+        if (!steal) {
+            const MulPart mine = s.part(ith);
+            uint32_t first;
+            for (int n; (n = iqk_share_take(slots, ith, 1, &first)) > 0; ) compute(mine, first, n);
+        } else {
+            for (;;) {
+                // whoever has most left; of those with as much, the first one after this thread on the same node
+                int from = -1, most = 0;
+                const int n_nodes = nodes_of(nth);
+                for (int far = 0; far < n_nodes; ++far) for (int k = far; k < nth; k += n_nodes) {
+                    const int other = (ith + k)%nth, left = other == ith ? 0 : iqk_share_left(slots, other);
+                    if (left > most) { most = left; from = other; }
+                }
+                if (most < k_least_left) break;
+                const MulPart theirs = s.part(from);
+                // half of it at most, all of one block of rows
+                uint32_t id, first;
+                const int n = iqk_share_steal_within(slots, from, most/2, (int)units_of_block(theirs), &id, &first);
+                if (n > 0) compute(theirs, first, n);
+            }
         }
+    } else if (!steal) {
+        const MulPart mine = s.part(ith);
+        const long rows = s.rows_of_block(mine);
+        for (int b = 0; b < s.n_blocks(mine); ++b) {
+            for (long k0 = 0; k0 < k0_last; k0 += plan.kc) {
+                weights(s.group(ith), mine, mine.x0 + b*rows, k0);
+                for (long l = 0; l < mine.n_lots; ++l) tokens(mine.l0 + l);
+            }
+            // the sums of all the lots are in the results: whoever comes can go on with them
+            iqk_share_open(slots, ith, (uint32_t)b + 1, 0, (uint32_t)mine.n_lots);
+            weights(s.group(ith), mine, mine.x0 + b*rows, k0_last);
+            uint32_t first;
+            while (iqk_share_take(slots, ith, 1, &first) > 0) tokens(mine.l0 + first);
+        }
+    } else {
+        // a thread with the same rows and other tokens needs the weights that this one has at hand
+        steal_last_passes(slots, s, ith, nth, [&] (int from, int block) {
+                const MulPart theirs = s.part(from);
+                return p.k0 == k0_last && p.xb == theirs.x0 + block*s.rows_of_block(theirs) && group == s.group(from);
+            }, [&] (int from, int block, int first, int n) {
+                const MulPart theirs = s.part(from);
+                if (p.prof) p.last = __rdtsc();   // what it waited is no part of the phases
+                weights(s.group(from), theirs, theirs.x0 + block*s.rows_of_block(theirs), k0_last);
+                for (int l = first; l < first + n; ++l) tokens(theirs.l0 + l);
+            });
     }
     if (ready) {
         _tile_release();
-        const long n_blk = plan.n_blk < 1 ? 1 : plan.n_blk;
-        p.done((n_tokens + n_blk - 1)/n_blk);
+        const long n_blk = (plan.n_blk < 1 ? 1 : plan.n_blk)*n_pass;
+        p.done((32*n_done + n_blk - 1)/n_blk);
     }
 }
 
@@ -1049,18 +1120,134 @@ int iqk_amx_shared16(void) {
     return (set >= 0 ? set != 0 : on) && iqk_amx_bf16() && iqk_amx_experts() > 0;
 }
 
-void iqk_amx_up_gate16(long Nx, long Ny, long ne00, const void * up, const void * gate, long strideA, const void * B, long strideB,
+namespace {
+
+// Two matrices of as many rows, up and gate, by the same tokens. The sums of a block of rows by a lot of 32 tokens stay with a thread
+// until all the columns are done; then finish makes the result of both. As in PlannedProduct every sum is made of the same instructions
+// in the same order whatever the plan is, and whoever computes it.
+struct UpGateProduct {
+    long ne00, ny;
+    const char * up, * gate; long strideA;
+    const char * B; long strideB;
+    const ShareOut & s;
+    int  depth;
+    iqk_amx_up_gate_finish finish;
+    void * ctx;
+
+    const int ahead = tiles_ahead();
+    int     nu_max = 0;
+    char  * w = nullptr, * packed = nullptr;
+    float * sums = nullptr;          // of this thread's own lots, 2*nu_max times 32 x 32 for each; of the lot at hand with one pass
+    long xb = -1, k0 = -1;           // the weights at hand
+    int  nr = 0, nu = 0, nb = 0;
+    bool     prof     = iqk_amx_phases_on();
+    uint64_t ticks[4] = {}, last = prof ? __rdtsc() : 0;
+
+    void lap(int phase) {
+        if (!prof) return;
+        const uint64_t t = __rdtsc();
+        ticks[phase] += t - last;
+        last = t;
+    }
+    // n_lots: of the thread
+    void room(long n_lots) {
+        const long parts_x = s.nth_group/s.plan.parts_t, rows = plan_rows(32*(((s.Nx + 31)/32 + parts_x - 1)/parts_x), s.plan);
+        const int  nb_max  = (int)(s.plan.kc/32);
+        nu_max = (int)(rows/32);
+        auto & buf = buffers();
+        w      = grow(buf.w, (size_t)2*rows*s.plan.kc*2);
+        packed = grow(buf.a, (size_t)2048*nb_max + (size_t)4096*2*nu_max*(s.n_pass() > 1 ? n_lots : 1));
+        sums   = (float *)(packed + (size_t)2048*nb_max);
+    }
+    size_t size_of_lot() const { return s.n_pass() > 1 ? (size_t)2*nu_max*1024 : 0; }
+    void weights(const MulPart & part, long xb_, long k0_) {
+        if (xb == xb_ && k0 == k0_) return;
+        xb = xb_; k0 = k0_;
+        const long rows = s.rows_of_block(part);
+        nr = (int)(part.x1 - xb < rows ? part.x1 - xb : rows);
+        nu = (nr + 31)/32;
+        nb = (int)((ne00 - k0 < s.plan.kc ? ne00 - k0 : s.plan.kc)/32);
+        // the units of the gate, then those of the up matrix
+        const char * const from[2] = { gate, up };
+        for (int m = 0; m < 2; ++m) {
+            convert_q8_0_r8(from[m] + (size_t)xb*strideA, strideA, nr, 2*nu, (int)(k0/32), nb, w + (size_t)m*2*nu*nb*1024);
+        }
+        lap(0);
+    }
+    // the 32 tokens from t on by the weights at hand, on top of the sums at acc if these are not the first columns
+    void tokens(long t, float * acc) {
+        const int nt = (int)(ny - t < 32 ? ny - t : 32);
+        pack_tokens(B + (size_t)t*strideB + 2*k0, strideB, nt, nb, packed);
+        lap(1);
+        const int step = depth > 0 && nb > depth + depth/2 ? depth : nb;
+        for (int b0 = 0; b0 < nb; b0 += step) {
+            const int  n1    = nb - b0 < step ? nb - b0 : step;
+            const bool final = b0 + n1 == nb;
+            for (int u = 0; u < 2*nu; ++u) {
+                const char * w0 = w + (size_t)(2*u)*nb*1024 + (size_t)1024*b0;
+                const char * w1 = w0 + (size_t)nb*1024;
+                float * ac = acc + (size_t)1024*u;
+                const char * next = u + 1 < 2*nu ? w1 + (size_t)nb*1024 : final ? w : w + (size_t)1024*(b0 + n1);
+                product_packed(packed + (size_t)2048*b0, w0, w1, n1, k0 > 0 || b0 > 0 ? ac : nullptr, 32, ac, 32, ahead, next);
+            }
+        }
+        lap(2);
+        if (k0 + s.plan.kc >= ne00) {
+            for (int u = 0; u < nu; ++u) {
+                finish(ctx, t, nt, xb + 32*u, nr - 32*u < 32 ? nr - 32*u : 32, acc + (size_t)1024*u, acc + (size_t)1024*(nu + u));
+            }
+            lap(3);
+        }
+    }
+};
+
+}
+
+void iqk_amx_up_gate16(void * slots, long Nx, long Ny, long ne00, const void * up, const void * gate, long strideA, const void * B, long strideB,
                        int ith, int nth, iqk_amx_up_gate_finish finish, void * ctx) {
     // a group of threads on the same tokens is on one node, and has those that the threads of this node prepared
-    const MulPlan plan = mul_plan(Nx, Ny, ne00, nth, nodes_of(nth), 2);
-    const MulPart part = mul_part(Nx, Ny, plan, iqk_amx_thread_rank(ith, nth), nth);
-    if (part.x0 >= part.x1 || part.n_lots <= 0) return;
+    const ShareOut s(Nx, Ny, ne00, nth, 1, 2);
+    const MulPart mine = s.part(ith);
+    const bool shared = slots && s.kind == ShareOut::last_pass;
+    const int  n_blocks = s.n_blocks(mine);
+    if (!shared && n_blocks == 0) return;
     auto & buf = buffers();
     int * lots = (int *)grow(buf.o, (size_t)((Ny + 31)/32)*sizeof(int));
     iqk_amx_token_order(Ny, 32, nth, lots);
+    UpGateProduct p = { ne00, Ny, (const char *)up, (const char *)gate, strideA, (const char *)B, strideB, s, mul_depth(ne00), finish, ctx };
+    p.room(mine.n_lots > 0 ? mine.n_lots : 1);
     configure_tiles();
-    up_gate_by_plan(part, lots, Ny, ne00, (const char *)up, (const char *)gate, strideA, (const char *)B, strideB, plan, mul_depth(ne00), finish, ctx);
+    const long rows = s.rows_of_block(mine), k0_last = (s.n_pass() - 1)*s.plan.kc;
+    if (shared) iqk_share_note(slots, ith, p.sums);
+    long n_done = 0;
+    for (int b = 0; b < n_blocks; ++b) {
+        for (long k0 = 0; k0 < ne00; k0 += s.plan.kc) {
+            if (shared && k0 == k0_last) iqk_share_open(slots, ith, (uint32_t)b + 1, 0, (uint32_t)mine.n_lots);
+            p.weights(mine, mine.x0 + b*rows, k0);
+            uint32_t l = 0;
+            for (long i = 0; shared && k0 == k0_last ? iqk_share_take(slots, ith, 1, &l) > 0 : i < mine.n_lots; ++i) {
+                if (!(shared && k0 == k0_last)) l = (uint32_t)i;
+                p.tokens(32L*lots[mine.l0 + l], p.sums + l*p.size_of_lot());
+                ++n_done;
+            }
+        }
+    }
+    if (shared) {
+        // the sums of the others are where they made them, which they leave alone until all the threads are done
+        steal_last_passes(slots, s, ith, nth, [&] (int from, int block) {
+                const MulPart theirs = s.part(from);
+                return p.k0 == k0_last && p.xb == theirs.x0 + block*s.rows_of_block(theirs);
+            }, [&] (int from, int block, int first, int n) {
+                const MulPart theirs = s.part(from);
+                if (p.prof) p.last = __rdtsc();
+                float * sums = s.n_pass() > 1 ? (float *)iqk_share_noted(slots, from) : p.sums;
+                p.weights(theirs, theirs.x0 + block*s.rows_of_block(theirs), k0_last);
+                for (int l = first; l < first + n; ++l, ++n_done) p.tokens(32L*lots[theirs.l0 + l], sums + l*p.size_of_lot());
+            });
+    }
     _tile_release();
+    const long n_blk = (s.plan.n_blk < 1 ? 1 : s.plan.n_blk)*s.n_pass();
+    if (p.prof) iqk_amx_phases_add(IQK_AMX_SHARED_PHASES, p.ticks, 4, (32*n_done + n_blk - 1)/n_blk);
 }
 
 bool iqk_amx_mul_mat(long Nx, long Ny, long ne00, int typeA, const void * A, long strideA,
@@ -1376,7 +1563,7 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
                                const void * kv, long stride_kv, int n_first, const void * kv_rest, long stride_rest,
                                const int * idx, long token_idx, const uint16_t * mask, long token_mask,
                                const float * sinks, float scale, float * out, long stride_out, long token_out,
-                               const struct iqk_fa_rows * rows_fn, int first_token) {
+                               const struct iqk_fa_rows * rows_fn, int first_token, const struct iqk_fa_more * more) {
     const int nb   = D/32;
     const int nqb  = (nq + 15)/16, nq16 = 16*nqb;
     const int n32  = (n + 31) & ~31;
@@ -1467,6 +1654,11 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
     configure_tiles();
     int  cur    = 0;
     bool listed = n_tok > 0 && plan(0, plans[1], plans[0]);
+    // whether token t + 1 is this thread's as well
+    const auto goes_on = [&] (int t) {
+        if (t + 1 >= n_tok && more) n_tok += more->tokens(more->ctx);
+        return t + 1 < n_tok;
+    };
     lap(0);
     const bool past_caches = bf16 && streams(false) && D%32 == 0 && ((uintptr_t)out | (uintptr_t)token_out | (uintptr_t)(stride_out/2)) % 64 == 0;
     // what is left to do with the result of token t
@@ -1493,7 +1685,7 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
             // a list without rows leaves the result as it is, one whose rows are all masked gives zeros
             if (listed || bf16) for (int j = 0; j < nq; ++j) memset((char *)out_t + (size_t)j*stride_t, 0, D*sizeof(float));
             finish(t, out_t, stride_t);
-            listed = t + 1 < n_tok && plan(t + 1, now, next);
+            listed = goes_on(t) && plan(t + 1, now, next);
             cur = 1 - cur;
             continue;
         }
@@ -1541,7 +1733,7 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
             lap(4);
         }
         // the copies have done their work for this token: what the next one reads, whose rows come in meanwhile
-        listed = t + 1 < n_tok && plan(t + 1, now, next);
+        listed = goes_on(t) && plan(t + 1, now, next);
         const int n_ahead = t + 1 < n_tok ? next.first[(next.n + 31)/32] : 0;
         lap(0);
         attn_weights(st, nq16, nk, 2*nkb, nqb, M, S, pb, 64L*nkb);
@@ -1565,7 +1757,7 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
 void iqk_amx_flash_attn(int D, int nq, int n, const float * q, long stride_q, const void * kv, long stride_kv,
                         const int * idx, const uint16_t * mask, const float * sinks, float scale,
                         float * out, long stride_out) {
-    iqk_amx_flash_attn_tokens(D, nq, n, 1, q, stride_q, 0, kv, stride_kv, INT32_MAX, nullptr, 0, idx, 0, mask, 0, sinks, scale, out, stride_out, 0, nullptr, 0);
+    iqk_amx_flash_attn_tokens(D, nq, n, 1, q, stride_q, 0, kv, stride_kv, INT32_MAX, nullptr, 0, idx, 0, mask, 0, sinks, scale, out, stride_out, 0, nullptr, 0, nullptr);
 }
 
 // ----------------------------------------------------------------------------------------------------------
@@ -2888,8 +3080,10 @@ void iqk_amx_token_order(long, int, int, int *) {}
 void iqk_amx_from_float(const float *, void *, int64_t) {}
 bool iqk_amx_mul_mat(long, long, long, int, const void *, long, const void *, long, float *, long, int, int) { return false; }
 void iqk_amx_mul_share_enable(int) {}
-bool iqk_amx_mul_share_init(void *, long, long, long, int, int, int) { return false; }
-void iqk_amx_mul_share_run(void *, int, long, long, long, const void *, long, const void *, long, float *, long, int, int) {}
+int  iqk_amx_mul_share_on(void) { return 0; }
+int64_t iqk_amx_share_waited(void) { return 0; }
+bool iqk_amx_mul_share_init(void *, int, long, long, long, int, int, int) { return false; }
+void iqk_amx_mul_share_run(void *, int, int, long, long, long, const void *, long, long, const void *, long, long, float *, long, long, int, int) {}
 int  iqk_amx_attn(void) { return 0; }
 void iqk_amx_attn_enable(int) {}
 void iqk_amx_attn_reuse(int) {}
@@ -2908,7 +3102,7 @@ int  iqk_amx_experts16(void) { return 0; }
 void iqk_amx_experts16_enable(int) {}
 int  iqk_amx_shared16(void) { return 0; }
 void iqk_amx_shared16_enable(int) {}
-void iqk_amx_up_gate16(long, long, long, const void *, const void *, long, const void *, long, int, int, iqk_amx_up_gate_finish, void *) {}
+void iqk_amx_up_gate16(void *, long, long, long, const void *, const void *, long, const void *, long, int, int, iqk_amx_up_gate_finish, void *) {}
 long iqk_amx_experts16_size(int n) { return (long)64*n; }
 void iqk_amx_experts16_weights(int, int, const void *, long, int, void *) {}
 void iqk_amx_to_bf16(const float *, void *, long) {}
@@ -2950,6 +3144,6 @@ void iqk_amx_flash_attn(int, int, int, const float *, long, const void *, long, 
                         float, float *, long) {}
 void iqk_amx_flash_attn_tokens(int, int, int, int, const float *, long, long, const void *, long, int, const void *, long,
                                const int *, long, const uint16_t *, long,
-                               const float *, float, float *, long, long, const struct iqk_fa_rows *, int) {}
+                               const float *, float, float *, long, long, const struct iqk_fa_rows *, int, const struct iqk_fa_more *) {}
 
 #endif

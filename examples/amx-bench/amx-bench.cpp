@@ -201,6 +201,7 @@ static void at_hand(bool large_pages, int ahead) {
     iqk_amx_tiles_ahead(ahead);
     iqk_amx_tokens_ahead(-1);
     iqk_amx_stream(stream_usual);
+    iqk_amx_mul_share_enable(1);
 }
 
 static void add_at_hand(std::vector<way> & ways, const std::function<void()> & usual, bool same = true, const std::string & what = "") {
@@ -231,6 +232,8 @@ static std::vector<way> expert_ways(bool routed) {
     if (!routed) {
         // other results, nearer to the exact ones
         add_at_hand(ways, [] { iqk_amx_shared16_enable(1); iqk_amx_mul_blocks(0, 0); }, false, "bf16 values (GGML_AMX_SHARED_BF16=1): ");
+        ways.push_back({ "bf16 values: every thread its part and no more, as up to rhel8-b5504 (GGML_AMX_MUL_SHARE=0)",
+            [] { at_hand(true, 0); iqk_amx_shared16_enable(1); iqk_amx_mul_blocks(0, 0); iqk_amx_mul_share_enable(0); }, false });
         for (long kb : { 1024, 1792 }) {
             ways.push_back({ "bf16 values: " + std::to_string(kb) + " kB of weights in the L2 cache instead of 1536",
                 [kb] { at_hand(true, 0); iqk_amx_shared16_enable(1); iqk_amx_mul_blocks(kb << 10, 0); }, false });
@@ -421,6 +424,7 @@ static void attention() {
     std::vector<way> ways;
     add_at_hand(ways, [] { iqk_amx_results16_enable(1); });
     ways.push_back({ "results as floats, as up to rhel8-b5495 (GGML_RESULTS_BF16=0)", [] { at_hand(true, 0); iqk_amx_results16_enable(0); } });
+    ways.push_back({ "every thread its part and no more, as up to rhel8-b5504 (GGML_AMX_MUL_SHARE=0)", [] { at_hand(true, 0); iqk_amx_results16_enable(1); iqk_amx_mul_share_enable(0); } });
     if (check && ggml_graph_n_results16(graphs[0]) != 2) {
         printf("    the results are not written as bf16\n");
         ++n_other_results;
