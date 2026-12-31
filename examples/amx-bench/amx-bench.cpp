@@ -152,11 +152,16 @@ static void compare(const std::string & what, const std::vector<ggml_cgraph *> &
         }
         return;
     }
-    // the ways one after the other, round after round: what changes on the machine meanwhile changes for all of them
+    // The ways one after the other, round after round: what changes on the machine meanwhile changes for all of them. Each round starts
+    // with another one, and each way runs once before it is timed: the first of the list came right after the way without AMX, and two
+    // ways with the same settings were 20% apart (rhel8-b5497).
     std::vector<std::vector<double>> ms(ways.size());
     size_t g = 0;
     for (int r = -1; r < n_rounds; ++r) {
-        for (size_t i = 0; i < ways.size(); ++i) {
+        for (size_t k = 0; k < ways.size(); ++k) {
+            const size_t i = (k + (r + 1)) % ways.size();
+            ways[i].choose();
+            run(ways[i], g++%graphs.size());
             ways[i].choose();
             const double t = run(ways[i], g++%graphs.size());
             if (r >= 0) ms[i].push_back(t);
@@ -652,9 +657,16 @@ int main(int argc, char ** argv) {
 #endif
         if (check) n_threads = std::min(n_threads, 4);
     }
-    if (!check) ggml_numa_init(GGML_NUMA_STRATEGY_DISTRIBUTE);   // as the server with --numa-mirror
-    ggml_context * ctx = new_context();   // the tables of ggml
+    ggml_context * ctx = new_context();   // the tables of ggml: the first context also forgets what is known of the NUMA nodes
     ggml_free(ctx);
+    if (!check) {
+        ggml_numa_init(GGML_NUMA_STRATEGY_DISTRIBUTE);   // as the server with --numa-mirror
+#ifdef __linux__
+        if (!ggml_is_numa() && access("/sys/devices/system/node/node1", F_OK) == 0) {
+            printf("this machine has several NUMA nodes, but the threads are not placed on them: nothing here can be relied on\n");
+        }
+#endif
+    }
     if (!iqk_amx_experts()) {
         printf("no AMX-INT8 on this machine, or not for this process: nothing to compare\n");
         return check ? 0 : 1;

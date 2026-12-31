@@ -520,6 +520,41 @@ A batch of 2048 tokens takes 2,638 ms instead of 3,396:
 - **The server**: transparent huge pages `always`, governor and energy preference `performance`, two memory nodes.
 - **Holding the clock of the uncore at its highest does nothing.** The L3 cache and the way to the memory run at this clock, which goes from 0.8 to 2.2 GHz by itself. With `min_freq_khz` at 2.2 GHz on both processors, after a short prompt: 32.97 tokens/s (28.90 to 36.53) instead of 33.26, a step of the draft 61.7 ms instead of 61.1, the experts read at 394 GB/s instead of 400. All within what two runs differ by, so it is best left as it was.
 
+## `rhel8-b5497`: a prompt read 17% faster, 27% with the experts in bf16
+
+31 Dec, the settings of the run before (32 threads, DSpark, `GGML_AMX_ATTN=1`, `CONTEXTE=400000`, `CTX=1048576`), 5 tries, the long text read once. The releases from `rhel8-b5491` to `rhel8-b5496` were not measured on their own. The last column is the long text with one option on.
+
+| | `rhel8-b5489` | `rhel8-b5497` | `GGML_AMX_EXPERTS_BF16=1` |
+|---|---|---|---|
+| The text of 318,961 tokens read, tokens/s | 751.1 | 881.7 | 950.4 |
+| Time to read it | 425 s | 362 s | 336 s |
+| Generated after it (lowest, highest try) | 29.13 (27.63, 30.63) | 30.19 (28.30, 31.41) | 30.08 (27.67, 32.11) |
+| A step of the draft | 75.2 ms | 72.6 ms | 73.3 ms |
+| Generated after a short prompt | 33.26 (29.84, 37.17) | 34.39 (30.62, 39.10) | |
+| A step of the draft | 61.1 ms | 59.2 ms | |
+| Fingerprints, short and long | `37f9babf3536`, `51a083bb7e78` | the same | `d20cf6dbd10d` (long) |
+
+| Per batch of 2048 tokens, ms | `rhel8-b5489` | `rhel8-b5497` | `GGML_AMX_EXPERTS_BF16=1` |
+|---|---|---|---|
+| Attention, with the rotations around it | 339 | 238 | 238 |
+| of which layers 0 and 1, without the rotations | 58 | 38 | 38 |
+| Hyper-connections | 196 | 105 | 104 |
+| Indexer | 348 | 257 | 256 |
+| `attn_output_a`, `attn_output_b`, `attn_q_b` | 146, 113, 173 | 108, 108, 163 | 108, 107, 163 |
+| Experts, up and gate, then down | 566 + 329 | 564 + 333 | 467 + 267 |
+| Shared expert, up and gate, then down | 102 + 41 | 101 + 32 | 101 + 31 |
+| The whole batch | 2,638 | 2,282 | 2,114 |
+
+- **Three changes make most of it, about 90 to 100 ms each**: the attention with its rotations and its results in 16 bits, the hyper-connections with their streams written and read together, and the indexer with one product first, which leaves 1.9% of the rows undecided.
+- **The experts in bf16 give 7.8% more**, 163 ms of a batch. The text is another one, as said beforehand; whether the answers are as good is for the reader of the answers to say.
+- **The pages of 2 MB do nothing for the experts here**, although `llama-amx-bench` had them 6 to 7% faster.
+- **Generation gains 3.4 and 3.6%.** Between two graphs, taking the results of the model and telling how sure the drafter is went from 0.43 ms to 0.02, for 0.055 ms more in the graph of the drafter.
+- **Where the attention of a draft spends its time after the long text**, by the new phases: 191 µs a layer, of which 21% waiting for the other groups of rows and 13% putting the parts together. For the indexer of a few tokens, 55% goes to choosing the rows and to waiting for the other threads.
+- **13 ms per batch are spent on its inputs by one thread, 12 of them on the masks**, and 17 ms on the checkpoint after it.
+- `ESSAI=lots ./reprises.sh`: the same seven texts with layers 21 to 39 in every batch and in the last large one only, after 5 returns to a checkpoint, none refused, and 3 conversations read back from a file.
+
+`llama-amx-bench` of this release did not place its threads on the two sockets, so its figures are only good for large differences, and its reading of the memory (276 GB/s, however it is read) says nothing: half of what a thread read was on the other socket, while the server reads weights at 440 to 460 GB/s. By it, `attn_q_b` takes 39% less time with its results written past the caches (`GGML_AMX_STREAM=1`), and the experts in bf16 8 and 20%; layers 0 and 1 take 4.8 ms through AMX instead of 16.9; asking for the tiles ahead does nothing that can be told from noise.
+
 ## Where the time goes
 
 ```
