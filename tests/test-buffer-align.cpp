@@ -1,6 +1,7 @@
 // The memory that the CPU backend allocates, as the server does for its caches and the results of its graphs: every tensor starts on a
-// cache line, whatever is before it. Then a matrix product of a batch in such memory: GGML_AMX_STREAM=1 writes its result past the
-// caches, all of it, and the values are the same. Up to rhel8-b5497 a result was on a line or not depending on what came before it.
+// cache line, whatever is before it. Then matrix products of a batch in such memory: a result of 64 MB or more of a matrix with more
+// rows than columns is written past the caches, all of it, one of another matrix only with GGML_AMX_STREAM=2, and the values are
+// the same. Up to rhel8-b5497 a result was on a line or not depending on what came before it.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -42,9 +43,8 @@ static void test_tensors() {
     }
 }
 
-static void test_product() {
+static void test_product(int n_rows, int n_in, int n_tok) {
     if (!iqk_amx_bf16()) { printf("no AMX: the product is not tested\n"); return; }
-    const int n_rows = 16384, n_in = 256, n_tok = 1024;   // a result of 64 MB
     ggml_context * ctx = new_ctx(), * ctx_g = new_ctx();
     ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0_R8, n_in, n_rows), * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_in, n_tok);
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_cpu_buffer_type());
@@ -68,7 +68,8 @@ static void test_product() {
     check(ggml_gallocr_alloc_graph(ga, gf), "no memory for the graph", 0, 0);
     check((uintptr_t) y->data % 64 == 0, "a result that is not on a cache line", 0, (uintptr_t) y->data % 64);
     std::vector<float> ref;
-    for (int mode : { 0, 1 }) {
+    const bool large = ggml_nbytes(y) >= ((size_t) 64 << 20), helps = n_rows >= n_in;
+    for (int mode : { 0, 1, 2, 3, 4, -1 }) {
         iqk_amx_stream(mode);
         memset(y->data, 0xff, ggml_nbytes(y));
         const long long before = iqk_amx_streamed();
@@ -79,8 +80,10 @@ static void test_product() {
             check(streamed == 0, "written past the caches without being asked", (long) streamed, 0);
             ref.assign(p, p + ggml_nelements(y));
         } else {
-            printf("%lld of %zu bytes written past the caches\n", streamed, ggml_nbytes(y));
-            check(streamed == (long long) ggml_nbytes(y), "not all of the result was written past the caches", (long) streamed, (long) ggml_nbytes(y));
+            // -1: as the environment says, which says nothing
+            const bool wanted = mode == 2 ? large : mode == 3 ? true : mode == 4 ? helps : helps && large;
+            printf("%d rows of %d, %d tokens, GGML_AMX_STREAM %2d: %lld of %zu bytes written past the caches\n", n_rows, n_in, n_tok, mode, streamed, ggml_nbytes(y));
+            check(streamed == (wanted ? (long long) ggml_nbytes(y) : 0), "not the results that are to be written past the caches", (long) streamed, mode);
             check(memcmp(p, ref.data(), ggml_nbytes(y)) == 0, "other values past the caches", 0, 0);
         }
     }
@@ -94,7 +97,10 @@ static void test_product() {
 
 int main() {
     test_tensors();
-    test_product();
+    test_product(16384,  256,  1024);   // 64 MB
+    test_product( 1024, 1056, 16384);   // 64 MB, more columns than rows
+    test_product(  512,  256,   320);
+    test_product(  512,  544,   320);
     printf(n_fail ? "%d check(s) FAILED\n" : "OK\n", n_fail);
     return n_fail ? 1 : 0;
 }

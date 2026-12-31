@@ -91,7 +91,7 @@ int main() {
         }
         for (int nth : { 1, 2, 3, 8, 32 }) {
             same(run(1, nth, 0), y, "as usual", nth);
-            same(run(1, nth, 1), y, "results past the caches", nth);
+            same(run(1, nth, 3), y, "results past the caches", nth);
             for (long w_bytes : { 64L << 10, 256L << 10 }) for (int depth : { 3, 1000 }) {
                 iqk_amx_mul_blocks(w_bytes, depth);
                 same(run(1, nth, 0), y, "other blocks", nth);

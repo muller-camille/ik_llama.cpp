@@ -117,6 +117,8 @@ static void fill(ggml_tensor * t, uint64_t seed) {
     });
 }
 
+static const std::string without_amx = "without AMX";
+
 struct way {
     std::string name;
     std::function<void()> choose;
@@ -165,18 +167,20 @@ static void compare(const std::string & what, const std::vector<ggml_cgraph *> &
         return;
     }
     // The ways one after the other, round after round: what changes on the machine meanwhile changes for all of them. Each round starts
-    // with another one, and each way runs once before it is timed: the first of the list came right after the way without AMX, and two
-    // ways with the same settings were 20% apart (rhel8-b5497).
+    // with another one, and each way runs before it is timed: the first of the list came right after the way without AMX, and two
+    // ways with the same settings were 20% apart (rhel8-b5497). Once is not enough after that one (rhel8-b5504): for 30 ms at least.
     std::vector<std::vector<double>> ms(ways.size());
     size_t g = 0;
+    bool after_no_amx = false;
     for (int r = -1; r < n_rounds; ++r) {
         for (size_t k = 0; k < ways.size(); ++k) {
             const size_t i = (k + (r + 1)) % ways.size();
             ways[i].choose();
-            run(ways[i], g++%graphs.size());
+            for (double t = 0; t == 0 || (after_no_amx && t < 30); ) t += run(ways[i], g++%graphs.size());
             ways[i].choose();
             const double t = run(ways[i], g++%graphs.size());
             if (r >= 0) ms[i].push_back(t);
+            after_no_amx = ways[i].name == without_amx;
         }
     }
     double first = 0;
@@ -190,12 +194,13 @@ static void compare(const std::string & what, const std::vector<ggml_cgraph *> &
 }
 
 // Where the threads keep their data, and how far ahead the tiles ask for it: the ways that every comparison has
+static int stream_usual = 1;   // 4 where the results are smaller here than in a batch of the model: see iqk_amx_stream
 static void at_hand(bool large_pages, int ahead) {
     iqk_amx_enable(1);
     iqk_amx_large_pages(large_pages);
     iqk_amx_tiles_ahead(ahead);
     iqk_amx_tokens_ahead(-1);
-    iqk_amx_stream(0);
+    iqk_amx_stream(stream_usual);
 }
 
 static void add_at_hand(std::vector<way> & ways, const std::function<void()> & usual, bool same = true, const std::string & what = "") {
@@ -210,7 +215,8 @@ static void add_at_hand(std::vector<way> & ways, const std::function<void()> & u
                                        : "tokens not asked for ahead, as up to rhel8-b5500 (GGML_AMX_TOKENS_AHEAD=0)"),
             [=] { at_hand(true, 0); iqk_amx_tokens_ahead(lines); usual(); }, same });
     }
-    ways.push_back({ what + "results written past the caches (GGML_AMX_STREAM=1)", [=] { at_hand(true, 0); iqk_amx_stream(2); usual(); }, same });
+    ways.push_back({ what + "results written by way of the caches (GGML_AMX_STREAM=0)", [=] { at_hand(true, 0); iqk_amx_stream(0); usual(); }, same });
+    ways.push_back({ what + "results written past the caches, whatever they are", [=] { at_hand(true, 0); iqk_amx_stream(3); usual(); }, same });
 }
 
 // routed: the experts that the tokens pick, which can also take bf16 values; not the shared expert
@@ -221,7 +227,7 @@ static std::vector<way> expert_ways(bool routed) {
     for (int k = 0; check && iqk_amx_expert_kernel(k); ++k) {
         ways.push_back({ iqk_amx_expert_kernel(k), [k] { at_hand(true, 3); iqk_amx_experts16_enable(0); iqk_amx_shared16_enable(0); iqk_amx_expert_kernel(k); } });
     }
-    ways.push_back({ "without AMX", [] { iqk_amx_enable(0); } });
+    ways.push_back({ without_amx, [] { iqk_amx_enable(0); } });
     if (!routed) {
         // other results, nearer to the exact ones
         add_at_hand(ways, [] { iqk_amx_shared16_enable(1); iqk_amx_mul_blocks(0, 0); }, false, "bf16 values (GGML_AMX_SHARED_BF16=1): ");
@@ -297,7 +303,9 @@ static void experts(bool up_gate) {
     }
     ggml_tensor * node = up_gate ? ggml_moe_up_gate(ctx, w1, w2, x, ids, GGML_UNARY_OP_SILU) : ggml_mul_mat_id(ctx, w1, x, ids);
     ggml_cgraph * gf = graph_of(ctx, node, mem.take(ggml_nbytes(node)));
+    stream_usual = 4;
     compare(up_gate ? "experts, up and gate" : "experts, down", { gf }, expert_ways(true), node);
+    stream_usual = 1;
     usual_ways();
     ggml_free(ctx);
 }
@@ -350,7 +358,7 @@ static void matrix(const char * name, int n, int n_rows, int n_groups) {
     ways.push_back({ "every thread its part and no more, as up to rhel8-b5501 (GGML_AMX_MUL_SHARE=0)",
         [] { at_hand(true, 0); iqk_amx_mul_mode(2); iqk_amx_mul_blocks(0, 0); iqk_amx_mul_share_enable(0); } });
     if (check) ways.push_back({ "by rows, as up to rhel8-b5485",                 with(0, 0, 0) });
-    ways.push_back({ "without AMX", [] { iqk_amx_enable(0); }, false });
+    ways.push_back({ without_amx, [] { iqk_amx_enable(0); }, false });
     compare(name, graphs, ways, node);
     usual_ways();
     ggml_free(ctx);

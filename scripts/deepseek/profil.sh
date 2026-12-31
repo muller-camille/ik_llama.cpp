@@ -101,8 +101,10 @@
 #                blocs de 128, comme jusqu'à rhel8-b5496, au lieu de 32 (FLASH_ATTN_EXT, à la lecture) ; même texte
 #              - hors de la liste : GGML_AMX_WINDOW=1, avec GGML_AMX_ATTN=1, fait passer ces deux couches par AMX ; le texte
 #                n'est plus le même, l'empreinte non plus
-#              - hors de la liste : GGML_AMX_STREAM=1 écrit les plus gros résultats d'un lot directement en mémoire, si
-#                llama-amx-bench dit que c'est plus rapide ; même texte
+#              - GGML_AMX_STREAM=0 : les plus gros résultats d'un lot passent tous par les caches, comme jusqu'à rhel8-b5504
+#                sans ce réglage, au lieu d'écrire ceux des experts et de attn_q_b directement en mémoire ; 2 : tous
+#                directement en mémoire, comme GGML_AMX_STREAM=1 jusqu'à rhel8-b5504 (MOE_FUSED_UP_GATE, MUL_MAT_ID,
+#                attn_q_b, FLASH_ATTN_EXT et attn_output_a, à la lecture) ; même texte
 #              - GGML_DRAFT_JOIN=0 : les threads se rejoignent après chaque petite étape d'un brouillon, comme jusqu'à
 #                rhel8-b5501, au lieu d'en faire quatre au passage (à la génération : MUL_MULTI_ADD, ADD, HC_POST + HC_PROJ,
 #                FUSED_RMS_NORM attn_norm et ffn_norm, ROPE_BACK, CONT attn_wo_a) ; même texte

@@ -63,13 +63,17 @@ IQK_API void iqk_amx_tiles_ahead(int blocks);
 IQK_API void iqk_amx_tokens_ahead(int lines);
 
 // Results written past the caches. A store into a line that is in no cache reads it from the memory first; what a batch of 2048 tokens
-// gives, up to 268 MB for a matrix, is in none, and every byte of these lines is written. GGML_AMX_STREAM=1 in the environment: the
-// large results of a batch are written without this read, those of 64 MB or more, which do not stay in the caches either way.
+// gives, up to 268 MB for a matrix, is in none, and every byte of these lines is written. The large results of a batch are written
+// without this read, those of 64 MB or more, which do not stay in the caches either way, where that was measured to be faster: the
+// experts and the matrices with more rows than columns, not the attention and the matrices after it. GGML_AMX_STREAM=2 in the
+// environment: all the large ones, as with GGML_AMX_STREAM=1 up to rhel8-b5504; 0: none, as before without it.
 // Only where a result starts on a cache line, which in the server was a matter of chance up to rhel8-b5497 (ggml_backend_cpu_malloc).
-// Off until it is measured again. iqk_amx_stream: for the tests and llama-amx-bench: 0, 1, 2 = whatever their size, -1 = as the environment says.
+// iqk_amx_stream: for the tests and llama-amx-bench: 0, 1 = where it is faster, 2 = all the large ones, 3 = all of them whatever
+// their size, 4 = where it is faster whatever their size, -1 = as the environment says.
 IQK_API void iqk_amx_stream(int mode);
 // the calling thread is about to compute a part of a result of so many bytes
 IQK_API void iqk_amx_result_bytes(size_t bytes);
+// whether the experts are to write theirs so
 IQK_API int  iqk_amx_streams(void);
 // n values, a multiple of 16, to a place on a cache line: past the caches if stream is set. Then, after the last ones, iqk_amx_stream_end
 IQK_API void iqk_amx_store_row(const float * from, float * to, int n, int stream);

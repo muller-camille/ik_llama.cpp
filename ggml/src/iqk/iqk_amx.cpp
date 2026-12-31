@@ -230,13 +230,14 @@ std::atomic<long long> g_streamed{0};
 thread_local long long t_streamed = 0;   // of this thread, until it is done with its part
 
 int stream_mode() {
-    static const int env_mode = [] { const char * env = getenv("GGML_AMX_STREAM"); return env ? atoi(env) : 0; }();
+    static const int env_mode = [] { const char * env = getenv("GGML_AMX_STREAM"); return env && *env ? atoi(env) : 1; }();
     const int set = g_stream.load(std::memory_order_relaxed);
     return set >= 0 ? set : env_mode;
 }
-bool streams() {
+// helps: whether the result is one of those that are made faster so
+bool streams(bool helps) {
     const int mode = stream_mode();
-    return mode > 0 && (mode > 1 || t_result_bytes >= k_stream_from);
+    return mode > 0 && (helps || mode == 2 || mode == 3) && (mode > 2 || t_result_bytes >= k_stream_from);
 }
 void count_streamed() {
     g_streamed.fetch_add(t_streamed, std::memory_order_relaxed);
@@ -759,7 +760,7 @@ struct PlannedProduct {
     float * C; long stride_C;
     MulPlan plan;
     int  depth;          // the blocks of 32 columns taken for all the rows before the next ones, so that the tokens stay in the L1 cache
-    bool past_caches;    // the results written past the caches (GGML_AMX_STREAM=1)
+    bool past_caches;    // the results written past the caches (GGML_AMX_STREAM)
 
     int      ahead    = tiles_ahead();
     bool     prof     = iqk_amx_phases_on();
@@ -843,16 +844,18 @@ inline long plan_rows(long n_rows, const MulPlan & plan) {
     return ((n_rows + n_blk - 1)/n_blk + 31) & ~31L;
 }
 
-inline bool past_the_caches(const float * c, long stride_C) {
-    return streams() && ((uintptr_t)c | (uintptr_t)stride_C*sizeof(float)) % 64 == 0;
+// A matrix with more rows than columns gives more values than it takes: for the others, writing is the smaller part, and what comes
+// next finds a part of the results in the caches (rhel8-b5504: attn_q_b 71 ms of a batch instead of 114, attn_output_a 110 instead of 103)
+inline bool past_the_caches(const float * c, long stride_C, long n_rows, long n_columns) {
+    return streams(n_rows >= n_columns) && ((uintptr_t)c | (uintptr_t)stride_C*sizeof(float)) % 64 == 0;
 }
 
-// Rows [x0, x1) by the tokens of the lots of 32 named by lots[0 .. n_lots), of ny in all.
-void product_by_plan(long x0, long x1, const int * lots, long n_lots, long ny, long ne00, const char * A, long strideA,
+// Rows [x0, x1) of nx by the tokens of the lots of 32 named by lots[0 .. n_lots), of ny in all.
+void product_by_plan(long x0, long x1, const int * lots, long n_lots, long nx, long ny, long ne00, const char * A, long strideA,
                      const char * B, long strideB, float * C, long stride_C, const MulPlan & plan, int depth) {
     if (x0 >= x1 || n_lots <= 0) return;
     const long rows = plan_rows(x1 - x0, plan);
-    PlannedProduct p = { ne00, ny, A, strideA, B, strideB, C, stride_C, plan, depth, past_the_caches(C + x0, stride_C) };
+    PlannedProduct p = { ne00, ny, A, strideA, B, strideB, C, stride_C, plan, depth, past_the_caches(C + x0, stride_C, nx, ne00) };
     p.room(rows);
     for (long xb = x0; xb < x1; xb += rows) {
         for (long k0 = 0; k0 < ne00; k0 += plan.kc) {
@@ -986,7 +989,7 @@ void iqk_amx_mul_share_run(void * slots, int steal, long Nx, long Ny, long ne00,
     int * lots = (int *)grow(buf.o, (size_t)((Ny + 31)/32)*sizeof(int));
     iqk_amx_token_order(Ny, 32, nth, lots);
     PlannedProduct p = { ne00, Ny, (const char *)A, strideA, (const char *)B, strideB, C, stride_C, plan,
-                         mul_mode() > 1 ? mul_depth(ne00) : 0, past_the_caches(C, stride_C) };
+                         mul_mode() > 1 ? mul_depth(ne00) : 0, past_the_caches(C, stride_C, Nx, ne00) };
     bool ready = false;
     long n_tokens = 0;
     const auto compute = [&] (const MulPart & part, long first, long n) {
@@ -1073,7 +1076,7 @@ bool iqk_amx_mul_mat(long Nx, long Ny, long ne00, int typeA, const void * A, lon
         int * lots = (int *)grow(buf.o, (size_t)((Ny + 31)/32)*sizeof(int));
         iqk_amx_token_order(Ny, 32, nth, lots);
         configure_tiles();
-        product_by_plan(part.x0, part.x1, lots + part.l0, part.n_lots, Ny, ne00, (const char *)A, strideA, (const char *)B, strideB, C, stride_C, plan,
+        product_by_plan(part.x0, part.x1, lots + part.l0, part.n_lots, Nx, Ny, ne00, (const char *)A, strideA, (const char *)B, strideB, C, stride_C, plan,
                         mode > 1 ? mul_depth(ne00) : 0);
         _tile_release();
         return true;
@@ -1465,7 +1468,7 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
     int  cur    = 0;
     bool listed = n_tok > 0 && plan(0, plans[1], plans[0]);
     lap(0);
-    const bool past_caches = bf16 && streams() && D%32 == 0 && ((uintptr_t)out | (uintptr_t)token_out | (uintptr_t)(stride_out/2)) % 64 == 0;
+    const bool past_caches = bf16 && streams(false) && D%32 == 0 && ((uintptr_t)out | (uintptr_t)token_out | (uintptr_t)(stride_out/2)) % 64 == 0;
     // what is left to do with the result of token t
     const auto finish = [&] (int t, float * r, long stride) {
         if (rows_fn && rows_fn->after) rows_fn->after(rows_fn->ctx_after, first_token + t, r, stride, nq);
@@ -2652,7 +2655,7 @@ void iqk_amx_result_bytes(size_t bytes) {
 }
 
 int iqk_amx_streams(void) {
-    return streams();
+    return streams(true);
 }
 
 long long iqk_amx_streamed(void) {
