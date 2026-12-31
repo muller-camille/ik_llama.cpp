@@ -55,6 +55,7 @@ static bool ggml_op_can_inplace(enum ggml_op op) {
         case GGML_OP_ROPE:
         case GGML_OP_RMS_NORM:
         case GGML_OP_SOFT_MAX:
+        case GGML_OP_ENGRAM_ADD:   // the streams of a few tokens at a time are read before they are written
             return true;
 
         default:

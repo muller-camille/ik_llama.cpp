@@ -1202,9 +1202,6 @@ static ggml_tensor * ds4_build_engram(ggml_context * ctx0, llm_build_context & l
     // one projection makes a key per hc copy plus one value they all share
     ggml_tensor * kv = llm.llm_build_lora_mm(lctx, ctx0, layer.engram_wkv, emb);  // [n_embd*(hc+1), nt]
     cb(kv, "engram_kv", il);
-    ggml_tensor * key   = ggml_cont(ctx0, ggml_view_2d(ctx0, kv, hc_dim, nt, kv->nb[1], 0));
-    ggml_tensor * value = ggml_cont(ctx0, ggml_view_2d(ctx0, kv, n_embd, nt, kv->nb[1], hc_dim*kv->nb[0]));
-
     // the gate scales reach ggml_mul, which takes f32; the file may carry them quantized
     auto as_f32 = [&](ggml_tensor * w, const char * name) -> ggml_tensor * {
         if (w->type == GGML_TYPE_F32) return ggml_reshape_2d(ctx0, w, hc_dim, 1);
@@ -1214,6 +1211,20 @@ static ggml_tensor * ds4_build_engram(ggml_context * ctx0, llm_build_context & l
         lctx.inp_engram_gate_ids.push_back(ids);
         return ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, w, ids), hc_dim, 1);
     };
+    const float gate_scale = 1.0f/sqrtf((float) n_embd);
+
+    // a batch: all of what follows in one pass over the tokens
+    if (ggml_engram_add_fits(x, kv)) {
+        ggml_tensor * wk  = as_f32(layer.engram_k, "engram_k");
+        ggml_tensor * wq  = layer.engram_q ? as_f32(layer.engram_q, "engram_q") : nullptr;
+        ggml_tensor * out = ggml_engram_add(ctx0, x, kv, wk, wq, gate_mask, hparams.f_norm_rms_eps, gate_scale);
+        cb(out, "engram_out", il);
+        return out;
+    }
+
+    ggml_tensor * key   = ggml_cont(ctx0, ggml_view_2d(ctx0, kv, hc_dim, nt, kv->nb[1], 0));
+    ggml_tensor * value = ggml_cont(ctx0, ggml_view_2d(ctx0, kv, n_embd, nt, kv->nb[1], hc_dim*kv->nb[0]));
+
     // normalized per (token, hc copy) over n_embd
     auto grouped_norm = [&](ggml_tensor * t, ggml_tensor * w) {
         t = ggml_reshape_3d(ctx0, t, n_embd, hc, nt);
@@ -1230,7 +1241,7 @@ static ggml_tensor * ds4_build_engram(ggml_context * ctx0, llm_build_context & l
     ggml_tensor * q = grouped_norm(ggml_cont(ctx0, x), layer.engram_q ? as_f32(layer.engram_q, "engram_q") : nullptr);
 
     ggml_tensor * s = ggml_sum_rows(ctx0, ggml_mul(ctx0, k, q));                 // [1, hc, nt]
-    s = ggml_scale(ctx0, s, 1.0f/sqrtf((float) n_embd));
+    s = ggml_scale(ctx0, s, gate_scale);
     // signed square root before the sigmoid, as in the training kernel
     ggml_tensor * mag  = ggml_sqrt(ctx0, ggml_clamp(ctx0, ggml_abs(ctx0, s), 1e-6f, INFINITY));
     ggml_tensor * gate = ggml_sigmoid(ctx0, ggml_mul(ctx0, ggml_sgn(ctx0, s), mag));

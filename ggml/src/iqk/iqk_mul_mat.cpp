@@ -1440,20 +1440,35 @@ void expert_amx16(int depth, int n, int Ny, int first_x, int nrc_x, const char *
         iqk_amx_experts16_weights(n_cols(c0), n_rows(p), A + at, strideA, pf, w + (n_mat*k + n_mat - 1)*size);
         lap(0);
     };
-    const auto activations = [&] (int l, int k, int c0) {
+    // the tokens of lot l, from column c0 on
+    const auto rows_of = [&] (int l, int c0, const char ** rows) {
         const int nt = std::min(k_tok, Ny - k_tok*l);
-        const char * rows[k_tok];
         for (int t = 0; t < nt; ++t) rows[t] = info.src1_row(k_tok*l + t) + 2*(size_t)c0;
+        return nt;
+    };
+    const auto activations = [&] (int l, int k, int c0) {
+        const char * rows[k_tok];
+        const int nt = rows_of(l, c0, rows);
         iqk_amx_experts16_tokens(n_cols(c0), nt, rows, tokens + k*size);
         lap(1);
     };
-    // the parts [p0, p0 + np), which are the first ones at hand, by lot l, over the columns from c0 on; ks: where the sums are
-    const auto products = [&] (int p0, int np, int l, int kl, int c0, int ks) {
+    // the parts [p0, p0 + np), which are the first ones at hand, by lot l, over the columns from c0 on; ks: where the sums are.
+    // goes_on: lot l + 1 comes next, by the same weights
+    const auto products = [&] (int p0, int np, int l, int kl, int c0, int ks, bool goes_on) {
         const int nt = std::min(k_tok, Ny - k_tok*l);
         const void * from[2*k_max_parts];
         float      * to[2*k_max_parts];
         for (int u = 0; u < np*n_mat; ++u) { from[u] = w + u*size; to[u] = sums + ((size_t)ks*parts_at_hand*n_mat + u)*k_rows*k_tok; }
-        iqk_amx_experts16_product(n_cols(c0), np*n_mat, from, nt, tokens + kl*size, depth, to, c0 > 0);
+        const char * rows[k_tok];
+        iqk_amx_next next = { rows, 0, nullptr, 0 };
+        if (goes_on) {
+            next.n_rows = rows_of(l + 1, c0, rows);
+            if (c0 > 0) {
+                next.sums   = sums + (size_t)(ks + 1)*parts_at_hand*n_mat*k_rows*k_tok;
+                next.n_sums = (long)np*n_mat*k_rows*k_tok;
+            }
+        }
+        iqk_amx_experts16_product(n_cols(c0), np*n_mat, from, nt, tokens + kl*size, depth, to, c0 > 0, goes_on ? &next : nullptr);
         lap(2);
         if (c0 + order.kc < n) return;
         for (int k = 0; k < np; ++k) {
@@ -1476,7 +1491,7 @@ void expert_amx16(int depth, int n, int Ny, int first_x, int nrc_x, const char *
             for (int l = l0; l < l1; ++l) activations(l, l - l0, 0);
             for (int p = 0; p < n_parts; ++p) {
                 weights(p, 0, 0);
-                for (int l = l0; l < l1; ++l) products(p, 1, l, l - l0, 0, 0);
+                for (int l = l0; l < l1; ++l) products(p, 1, l, l - l0, 0, 0, false);
             }
         }
     } else {
@@ -1490,7 +1505,7 @@ void expert_amx16(int depth, int n, int Ny, int first_x, int nrc_x, const char *
                     for (int k = 0; k < np; ++k) weights(p0 + k, k, c0);
                     for (int l = l0; l < l1; ++l) {
                         activations(l, 0, c0);
-                        products(p0, np, l, 0, c0, n_pass > 1 ? l - l0 : 0);
+                        products(p0, np, l, 0, c0, n_pass > 1 ? l - l0 : 0, l + 1 < l1);
                     }
                 }
             }

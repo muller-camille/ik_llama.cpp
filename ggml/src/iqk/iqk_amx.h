@@ -64,6 +64,9 @@ IQK_API void iqk_amx_tiles_ahead(int blocks);
 // tokens of an expert lie anywhere among those of the batch, in the caches of the threads that prepared them (GGML_AMX_TOKENS_AHEAD,
 // 0 = not at all, as up to rhel8-b5500). -1 = as the environment says; the results are the same bit for bit.
 IQK_API void iqk_amx_tokens_ahead(int lines);
+// Whether the 32 tokens that come next, and the sums that wait for them, are asked for while the tiles compute with the ones at hand,
+// in the matrix products and in the experts (GGML_AMX_LOTS_AHEAD, 1 if it says nothing; 0 = not, as up to rhel8-b5510). The same.
+IQK_API void iqk_amx_lots_ahead(int on);
 
 // Results written past the caches. A store into a line that is in no cache reads it from the memory first; what a batch of 2048 tokens
 // gives, up to 268 MB for a matrix, is in none, and every byte of these lines is written. The large results of a batch are written
@@ -268,7 +271,15 @@ IQK_API void iqk_amx_experts16_tokens(int n, int n_tok, const char * const * row
 
 // The products of these tokens by n_units times 32 rows: out[u][token*32 + row]. depth: see iqk_amx_experts16
 // add: 1 on top of what is in out, the sums of the columns before these
-IQK_API void iqk_amx_experts16_product(int n, int n_units, const void * const * weights, int n_tok, const void * tokens, int depth, float * const * out, int add);
+// next: NULL, or what the call after this one reads, which is asked for meanwhile: rows of n bf16 values, and n_sums sums one after the other
+struct iqk_amx_next {
+    const char * const * rows;
+    int                  n_rows;
+    const float        * sums;
+    long                 n_sums;
+};
+IQK_API void iqk_amx_experts16_product(int n, int n_units, const void * const * weights, int n_tok, const void * tokens, int depth, float * const * out, int add,
+        const struct iqk_amx_next * next);
 
 // How the columns of an expert with bf16 values are taken (iqk_mul_mat.cpp): 1, in as many passes as should be the fastest for its
 // tokens; 0, all of them at once; more: in that many passes. GGML_AMX_EXPERTS_PASSES in the environment, 1 if it says nothing. The

@@ -203,6 +203,7 @@ static void at_hand(bool large_pages, int ahead) {
     iqk_amx_stream(stream_usual);
     iqk_amx_mul_share_enable(1);
     iqk_amx_experts16_passes_enable(1);
+    iqk_amx_lots_ahead(1);
 }
 
 static void add_at_hand(std::vector<way> & ways, const std::function<void()> & usual, bool same = true, const std::string & what = "") {
@@ -212,11 +213,10 @@ static void add_at_hand(std::vector<way> & ways, const std::function<void()> & u
         ways.push_back({ what + "tiles asked for " + std::to_string(ahead) + " ahead (GGML_AMX_TILES_AHEAD=" + std::to_string(ahead) + ")",
             [=] { at_hand(true, ahead); usual(); }, same });
     }
-    for (int lines : { 0, 3, 12 }) {
-        ways.push_back({ what + (lines ? "tokens asked for " + std::to_string(lines) + " lines ahead (GGML_AMX_TOKENS_AHEAD=" + std::to_string(lines) + ")"
-                                       : "tokens not asked for ahead, as up to rhel8-b5500 (GGML_AMX_TOKENS_AHEAD=0)"),
-            [=] { at_hand(true, 0); iqk_amx_tokens_ahead(lines); usual(); }, same });
-    }
+    ways.push_back({ what + "tokens not asked for ahead as they are read, as up to rhel8-b5500 (GGML_AMX_TOKENS_AHEAD=0)",
+        [=] { at_hand(true, 0); iqk_amx_tokens_ahead(0); usual(); }, same });
+    ways.push_back({ what + "the next 32 tokens not asked for meanwhile, as up to rhel8-b5510 (GGML_AMX_LOTS_AHEAD=0)",
+        [=] { at_hand(true, 0); iqk_amx_lots_ahead(0); usual(); }, same });
     ways.push_back({ what + "results written by way of the caches (GGML_AMX_STREAM=0)", [=] { at_hand(true, 0); iqk_amx_stream(0); usual(); }, same });
     ways.push_back({ what + "results written past the caches, whatever they are", [=] { at_hand(true, 0); iqk_amx_stream(3); usual(); }, same });
 }
@@ -274,6 +274,7 @@ static void usual_ways() {
     iqk_amx_mul_mode(-1);
     iqk_amx_mul_blocks(0, 0);
     iqk_amx_mul_share_enable(-1);
+    iqk_amx_lots_ahead(-1);
 }
 
 static ggml_tensor * tensor(ggml_context * ctx, arena & mem, ggml_type type, int64_t n0, int64_t n1, int64_t n2 = 1) {
@@ -323,6 +324,8 @@ static void experts(bool up_gate, bool large) {
     std::vector<way> ways;
     if (large) {
         ways.push_back({ "bf16 values: as in use", [] { at_hand(true, 0); iqk_amx_experts16_enable(8); } });
+        ways.push_back({ "bf16 values: the next 32 tokens not asked for meanwhile, as up to rhel8-b5510 (GGML_AMX_LOTS_AHEAD=0)",
+            [] { at_hand(true, 0); iqk_amx_experts16_enable(8); iqk_amx_lots_ahead(0); } });
         add_passes(ways);
     } else {
         ways = expert_ways(true);
@@ -544,6 +547,56 @@ static void streams() {
         { "one after the other, 64 tokens",                   with(64), true, apart },
     }, node);
     iqk_hc_batch(0);
+    ggml_free(ctx);
+}
+
+// The n-gram memory added to the streams, in 2 layers of DeepSeek-V4.1: in one operation, or in those that it stands for
+static void engram() {
+    const int64_t n = check ? 320 : 5120, S = 4, T = check ? 70 : 2048;
+    arena mem;
+    ggml_context * ctx = new_context();
+    ggml_tensor * x = tensor(ctx, mem, GGML_TYPE_F32, n, S, T), * kv = tensor(ctx, mem, GGML_TYPE_F32, n*(S + 1), T);
+    ggml_tensor * w = tensor(ctx, mem, GGML_TYPE_F32, n*S, 1);
+    fill(x, 1);
+    fill(kv, 2);
+    fill(w, 3);
+    if (!ggml_engram_add_fits(x, kv)) {
+        ggml_free(ctx);
+        return;
+    }
+    const float eps = 1e-6f, factor = 1.0f/sqrtf((float) n);
+    void * const result = mem.take(ggml_nbytes(x));
+    ggml_tensor * node = ggml_engram_add(ctx, x, kv, w, w, nullptr, eps, factor);
+    ggml_cgraph * together = graph_of(ctx, node, result);
+
+    const auto grouped_norm = [&] (ggml_tensor * t) {
+        t = ggml_mul(ctx, ggml_reshape_2d(ctx, ggml_rms_norm(ctx, ggml_reshape_3d(ctx, t, n, S, T), eps), n*S, T), w);
+        return ggml_reshape_3d(ctx, t, n, S, T);
+    };
+    ggml_tensor * key   = ggml_cont(ctx, ggml_view_2d(ctx, kv, n*S, T, kv->nb[1], 0));
+    ggml_tensor * value = ggml_cont(ctx, ggml_view_2d(ctx, kv, n, T, kv->nb[1], n*S*kv->nb[0]));
+    ggml_tensor * s     = ggml_scale(ctx, ggml_sum_rows(ctx, ggml_mul(ctx, grouped_norm(key), grouped_norm(ggml_cont(ctx, x)))), factor);
+    ggml_tensor * gate  = ggml_sigmoid(ctx, ggml_mul(ctx, ggml_sgn(ctx, s), ggml_sqrt(ctx, ggml_clamp(ctx, ggml_abs(ctx, s), 1e-6f, INFINITY))));
+    ggml_tensor * out   = ggml_add(ctx, x, ggml_mul(ctx, ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, value, n, 1, T), n, S, T, 1), gate));
+    ggml_cgraph * apart = ggml_new_graph(ctx);
+    ggml_build_forward_expand(apart, out);
+    out->data = result;
+    // the large ones over what they read where nothing else does, as the allocator of the graphs has it
+    for (int i = 0; i < ggml_graph_n_nodes(apart); ++i) {
+        ggml_tensor * t = ggml_graph_node(apart, i);
+        if (t->view_src || t == out) continue;
+        const ggml_tensor * from = t->src[0]->view_src ? t->src[0]->view_src : t->src[0];
+        const bool over = ggml_nbytes(t) == ggml_nbytes(x) && from != x && from != kv && (t->op == GGML_OP_RMS_NORM || t->op == GGML_OP_MUL) && ggml_nbytes(from) == ggml_nbytes(t);
+        t->data = over ? from->data : mem.take(ggml_nbytes(t));
+    }
+    for (int i = 0; i < ggml_graph_n_nodes(apart); ++i) {
+        ggml_tensor * t = ggml_graph_node(apart, i);
+        if (t->view_src) t->data = (char *) t->view_src->data + t->view_offs;
+    }
+    compare("n-gram memory added to the streams", { together }, {
+        { "in one operation (in use)", [] { at_hand(true, 0); } },
+        { "one operation after the other, as up to rhel8-b5510 (GGML_ENGRAM_JOIN=0)", [] { at_hand(true, 0); }, true, { apart } },
+    }, node);
     ggml_free(ctx);
 }
 
@@ -812,6 +865,7 @@ int main(int argc, char ** argv) {
     attention();
     window();
     streams();
+    engram();
     indexer();
     scores();
     long bytes = 0, large = 0;

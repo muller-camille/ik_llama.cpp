@@ -30,7 +30,7 @@ static float bf16(float x) {   // to the nearest, ties to even
 static void fill_weights(ggml_tensor * t) {
     uint8_t * p = (uint8_t *) t->data;
     for (size_t i = 0; i < ggml_nbytes(t); i += 136) {
-        for (int j = 0; j < 8; ++j)   p[i + j] = rnd(0, 40) == 0 ? rnd(0, 4) : rnd(116, 124);
+        for (int j = 0; j < 8; ++j)   p[i + j] = rnd(0, 80) == 0 ? rnd(0, 4) : rnd(0, 80) == 0 ? rnd(125, 132) : rnd(116, 124);
         for (int j = 8; j < 136; ++j) p[i + j] = (uint8_t) rng();
     }
 }
@@ -43,13 +43,47 @@ static double weight(const ggml_tensor * t, int expert, int row, int col) {
     return std::ldexp(v[c < 16 ? q & 15 : q >> 4], (int) b[r] - 127);
 }
 
+// The weights as the tiles take them, one by one, for every scale that a block can have (255 is no number): v*2^(e - 127), a zero of
+// either sign for 0
+static int test_weights() {
+    const int nb = 40, n = 32*nb, n_rows = 32;
+    const size_t row_size = 17*nb;
+    int n_wrong = 0;
+    static const float v[16] = { 0, .5f, 1, 1.5f, 2, 3, 4, 6, 0, -.5f, -1, -1.5f, -2, -3, -4, -6 };
+    for (int round = 0; round < 40; ++round) {
+        std::vector<uint8_t> a(row_size*n_rows + 4096), out(iqk_amx_experts16_size(n) + 64);
+        for (auto & x : a) x = (uint8_t) rng();
+        // all the scales; those of the usual weights; around 1; those of a block alike
+        for (int g = 0; g < n_rows/8; ++g) for (int ib = 0; ib < nb; ++ib) {
+            const int same = rnd(0, 254);
+            for (int r = 0; r < 8; ++r) a[8*g*row_size + 136*ib + r] = round%4 == 0 ? rnd(0, 254) : round%4 == 1 ? rnd(110, 127) : round%4 == 2 ? rnd(125, 130) : same;
+        }
+        char * o = (char *) (((uintptr_t) out.data() + 63) & ~(uintptr_t) 63);
+        iqk_amx_experts16_weights(n, n_rows, a.data(), row_size, 4096, o);
+        for (int row = 0; row < n_rows; ++row) for (int c = 0; c < n; ++c) {
+            const uint8_t * b = a.data() + row/8*8*row_size + 136*(c/32);
+            const int       k = c%32;
+            const uint8_t   q = b[8 + 32*(k%16/4) + 4*(row%8) + k%4];
+            uint16_t h;
+            memcpy(&h, o + (size_t) 1024*nb*(row/16) + 1024*(c/32) + 2*(32*(k/2) + 2*(row%16) + k%2), 2);
+            uint32_t u = (uint32_t) h << 16;
+            float got, want = std::ldexp(v[k < 16 ? q & 15 : q >> 4], (int) b[row%8] - 127);
+            memcpy(&got, &u, 4);
+            // below the smallest normal number the tiles take it for 0
+            if (std::fabs(want) < 0x1p-126f) want = std::fabs(got) < 0x1p-126f ? got : 0.0f;
+            if (got != want && n_wrong++ < 5) printf("FAILED: a weight is %g, not %g, with the scale 2^%d\n", got, want, (int) b[row%8] - 127);
+        }
+    }
+    return n_wrong;
+}
+
 int main() {
     iqk_amx_experts16_enable(8);
     if (!iqk_amx_experts16()) {
         printf("no AMX here: nothing to test\n");
         return 0;
     }
-    int n_cases = 0, n_fail = 0, n_few = 0;
+    int n_cases = 0, n_fail = test_weights(), n_few = 0;
     double worst = 0, e16 = 0, e8 = 0, all = 0;
     struct { int n, n_rows, n_tok, n_used; } sizes[] = { { 320, 96, 120, 3 }, { 1024, 48, 64, 2 }, { 96, 288, 200, 4 }, { 32, 16, 40, 1 }, { 5120, 16, 90, 2 }, { 544, 80, 33, 3 }, { 2304, 32, 131, 3 },
         // more tokens than stay in the L2 cache: the columns in several passes, and more tokens than can wait for the next one

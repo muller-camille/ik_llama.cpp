@@ -754,6 +754,7 @@ extern "C" {
         GGML_OP_FMA,
         GGML_OP_MULTI_ADD_UNARY,
         GGML_OP_HC_PROJ,
+        GGML_OP_ENGRAM_ADD,
 
         GGML_OP_COUNT,
     };
@@ -2930,6 +2931,22 @@ extern "C" {
             struct ggml_tensor  * post,
             struct ggml_tensor  * res,
             struct ggml_tensor  * comb);
+
+    // The n-gram memory of DeepSeek-V4.1 added to the streams of a batch, all its steps for a few tokens at a time. For stream s of
+    // token t, with x: [n_embd, S, T], kv: [n_embd*(S + 1), T], the keys of the S streams and then a value for all of them:
+    //   k = rms_norm(kv[s, t])*wk[s],  q = rms_norm(x[s, t])*wq[s] (wq may be NULL),  a = factor*(k . q)
+    //   result[s, t] = x[s, t] + value[t]*(sigmoid(sgn(a)*sqrt(max(|a|, 1e-6)))*mask[t])      (mask may be NULL)
+    // The same bit for bit as these operations one after the other. Where ggml_engram_add_fits() is true.
+    GGML_API bool ggml_engram_add_fits(const struct ggml_tensor * x, const struct ggml_tensor * kv);
+    GGML_API struct ggml_tensor * ggml_engram_add(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * kv,
+            struct ggml_tensor  * wk,
+            struct ggml_tensor  * wq,
+            struct ggml_tensor  * mask,
+            float                 eps,
+            float                 factor);
 
     // What ggml_hc_pre() takes, without a normalized copy of the streams:
     //   mixes[:, t] = fn * rms_norm(x[:, :, t] taken as one vector of n_embd*S values, eps)

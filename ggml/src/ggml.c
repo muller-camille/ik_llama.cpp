@@ -5036,9 +5036,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "FMA",
     "MULTI_ADD_UNARY_SCALE",
     "HC_PROJ",
+    "ENGRAM_ADD",
 };
 
-static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
+static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -5168,10 +5169,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "c + a*b",
     "c*sum(unary(x,y))",
     "hc_proj(fn,x,pre)",
+    "engram_add(x,kv,wk,wq,mask)",
 
 };
 
-static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
+static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -11634,6 +11636,53 @@ struct ggml_tensor * ggml_hc_post_inplace(
     struct ggml_tensor * result = ggml_view_tensor(ctx, res);
     result->op = GGML_OP_HC_POST;
     memcpy(result->src, node->src, sizeof(result->src));
+    return result;
+}
+
+// The n-gram memory added to the streams of a batch. One after the other its steps are some ten operations that each write as much as
+// the four streams of all the tokens, 335 MB for 4096, more than the caches hold, for the next one to read: over 65 ms of a batch of
+// 3,317 (rhel8-b5504). GGML_ENGRAM_JOIN=0 in the environment: one after the other.
+bool ggml_engram_add_fits(const struct ggml_tensor * x, const struct ggml_tensor * kv) {
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_ENGRAM_JOIN");
+        enabled = !(env && strcmp(env, "0") == 0);
+    }
+    return enabled && x->type == GGML_TYPE_F32 && kv->type == GGML_TYPE_F32 && x->ne[1] >= 1 && x->ne[1] <= 4 && x->ne[3] == 1 && x->ne[0] % 16 == 0 &&
+        x->ne[2] >= 64 && kv->ne[0] == x->ne[0]*(x->ne[1] + 1) && kv->ne[1] == x->ne[2] && kv->ne[2] == 1 && kv->ne[3] == 1 &&
+        ggml_is_contiguous(x) && kv->nb[0] == sizeof(float);
+#else
+    UNUSED(x); UNUSED(kv);
+    return false;
+#endif
+}
+
+struct ggml_tensor * ggml_engram_add(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * kv,
+            struct ggml_tensor  * wk,
+            struct ggml_tensor  * wq,
+            struct ggml_tensor  * mask,
+            float                 eps,
+            float                 factor) {
+    GGML_ASSERT(ggml_engram_add_fits(x, kv));
+    GGML_ASSERT(eps > 0.0f);
+    const int64_t n = x->ne[0]*x->ne[1];
+    GGML_ASSERT(wk->type == GGML_TYPE_F32 && ggml_is_contiguous(wk) && ggml_nelements(wk) == n);
+    GGML_ASSERT(!wq   || (wq->type   == GGML_TYPE_F32 && ggml_is_contiguous(wq)   && ggml_nelements(wq)   == n));
+    GGML_ASSERT(!mask || (mask->type == GGML_TYPE_F32 && ggml_is_contiguous(mask) && ggml_nelements(mask) == x->ne[2]));
+
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, x);
+    result->op     = GGML_OP_ENGRAM_ADD;
+    result->src[0] = x;
+    result->src[1] = kv;
+    result->src[2] = wk;
+    result->src[3] = wq;
+    result->src[4] = mask;
+    memcpy(&result->op_params[0], &eps,    sizeof(eps));
+    memcpy(&result->op_params[1], &factor, sizeof(factor));
     return result;
 }
 
@@ -27998,6 +28047,147 @@ static void ggml_compute_forward_hc_post_f32(
     }
 }
 
+// ggml_compute_forward_engram_add
+
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+// 16 values of 16 rows turned into 16 columns
+static inline void ggml_transpose_16_ps(__m512 * r) {
+    __m512 t[16];
+    for (int i = 0; i < 16; i += 2) {
+        t[i + 0] = _mm512_unpacklo_ps(r[i], r[i + 1]);
+        t[i + 1] = _mm512_unpackhi_ps(r[i], r[i + 1]);
+    }
+    for (int i = 0; i < 16; i += 4) {
+        r[i + 0] = _mm512_castpd_ps(_mm512_unpacklo_pd(_mm512_castps_pd(t[i + 0]), _mm512_castps_pd(t[i + 2])));
+        r[i + 1] = _mm512_castpd_ps(_mm512_unpackhi_pd(_mm512_castps_pd(t[i + 0]), _mm512_castps_pd(t[i + 2])));
+        r[i + 2] = _mm512_castpd_ps(_mm512_unpacklo_pd(_mm512_castps_pd(t[i + 1]), _mm512_castps_pd(t[i + 3])));
+        r[i + 3] = _mm512_castpd_ps(_mm512_unpackhi_pd(_mm512_castps_pd(t[i + 1]), _mm512_castps_pd(t[i + 3])));
+    }
+    for (int k = 0; k < 4; ++k) {
+        t[k +  0] = _mm512_shuffle_f32x4(r[k],     r[4 + k],  0x88);
+        t[k +  4] = _mm512_shuffle_f32x4(r[k],     r[4 + k],  0xdd);
+        t[k +  8] = _mm512_shuffle_f32x4(r[8 + k], r[12 + k], 0x88);
+        t[k + 12] = _mm512_shuffle_f32x4(r[8 + k], r[12 + k], 0xdd);
+    }
+    for (int k = 0; k < 4; ++k) {
+        r[k +  0] = _mm512_shuffle_f32x4(t[k],     t[k + 8],  0x88);
+        r[k +  4] = _mm512_shuffle_f32x4(t[k + 4], t[k + 12], 0x88);
+        r[k +  8] = _mm512_shuffle_f32x4(t[k],     t[k + 8],  0xdd);
+        r[k + 12] = _mm512_shuffle_f32x4(t[k + 4], t[k + 12], 0xdd);
+    }
+}
+
+// The factor of the rms_norm of n values
+static inline float ggml_rms_norm_scale(int64_t n, const float * x, float eps) {
+    const float mean = ggml_vec_sum_sq_f32(n, x)/n;
+    return 1.0f/sqrtf(mean + eps);
+}
+
+enum { GGML_ENGRAM_TOKENS = 4 };   // at a time: with 4 streams each, the sums of 16 rows, which are added up one value after the other
+
+// Tokens [first, last) of dst. Every product and sum is rounded by itself, as in the operations that this one stands for.
+static void ggml_engram_add_tokens(struct ggml_tensor * dst, int64_t first, int64_t last) {
+    const struct ggml_tensor * x = dst->src[0], * kv = dst->src[1], * wk = dst->src[2], * wq = dst->src[3], * mask = dst->src[4];
+    const int64_t n = x->ne[0], S = x->ne[1];
+    float eps, factor;
+    memcpy(&eps,    &dst->op_params[0], sizeof(eps));
+    memcpy(&factor, &dst->op_params[1], sizeof(factor));
+
+    for (int64_t t0 = first; t0 < last; t0 += GGML_ENGRAM_TOKENS) {
+        const int     nt   = (int)MIN(GGML_ENGRAM_TOKENS, last - t0);
+        const int     rows = nt*(int)S;
+        const float * k[16], * q[16];
+        __m512        sk[16], sq[16];
+        for (int r = 0; r < rows; ++r) {
+            const int64_t t = t0 + r/S, s = r%S;
+            k[r]  = (const float *)((const char *)kv->data + t*kv->nb[1]) + s*n;
+            q[r]  = (const float *)((const char *)x->data  + t*x->nb[2] + s*x->nb[1]);
+            sk[r] = _mm512_set1_ps(ggml_rms_norm_scale(n, k[r], eps));
+            sq[r] = _mm512_set1_ps(ggml_rms_norm_scale(n, q[r], eps));
+        }
+        __m512d lo = _mm512_setzero_pd(), hi = _mm512_setzero_pd();   // the sum of row r is value r
+        for (int64_t i = 0; i < n; i += 16) {
+            __m512 p[16];
+            for (int r = 0; r < 16; ++r) {
+                if (r >= rows) { p[r] = _mm512_setzero_ps(); continue; }
+                const int64_t s = r%S;
+                const __m512 a = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(k[r] + i), sk[r]), _mm512_loadu_ps((const float *)wk->data + s*n + i));
+                __m512       b = _mm512_mul_ps(_mm512_loadu_ps(q[r] + i), sq[r]);
+                if (wq) b = _mm512_mul_ps(b, _mm512_loadu_ps((const float *)wq->data + s*n + i));
+                p[r] = _mm512_mul_ps(a, b);
+            }
+            ggml_transpose_16_ps(p);
+            for (int c = 0; c < 16; ++c) {
+                lo = _mm512_add_pd(lo, _mm512_cvtps_pd(_mm512_castps512_ps256(p[c])));
+                hi = _mm512_add_pd(hi, _mm512_cvtps_pd(_mm512_extractf32x8_ps(p[c], 1)));
+            }
+        }
+        double sum[16];
+        _mm512_storeu_pd(sum,     lo);
+        _mm512_storeu_pd(sum + 8, hi);
+        for (int r = 0; r < rows; ++r) {
+            const int64_t t = t0 + r/S, s = r%S;
+            float a = (float)sum[r];
+            if (!isfinite(a)) {
+                fprintf(stderr, "Oops(%s, %s): found %g for stream %d of token %d\n", __func__, dst->name, (double)a, (int)s, (int)t);
+                GGML_ABORT("Fatal error");
+            }
+            float mag, sgn, gate;
+            a = a*factor;
+            ggml_vec_abs_f32(1, &mag, &a);
+            mag = MAX(MIN(mag, INFINITY), 1e-6f);
+            ggml_vec_sqrt_f32(1, &mag, &mag);
+            ggml_vec_sgn_f32(1, &sgn, &a);
+            a = sgn*mag;
+            ggml_vec_sigmoid_f32(1, &gate, &a);
+            if (mask) gate = gate*((const float *)mask->data)[t];
+            const float * v = (const float *)((const char *)kv->data + t*kv->nb[1]) + S*n;
+            float       * y = (float *)((char *)dst->data + t*dst->nb[2] + s*dst->nb[1]);
+            const __m512 vg = _mm512_set1_ps(gate);
+            for (int64_t i = 0; i < n; i += 16) {
+                // not a fused product and sum, which the compiler makes of the usual functions
+                const __m512 z = _mm512_mul_round_ps(_mm512_loadu_ps(v + i), vg, _MM_FROUND_CUR_DIRECTION);
+                _mm512_storeu_ps(y + i, _mm512_add_round_ps(_mm512_loadu_ps(q[r] + i), z, _MM_FROUND_CUR_DIRECTION));
+            }
+        }
+    }
+}
+#endif
+
+static void ggml_compute_forward_engram_add(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    const int64_t T = dst->ne[2], n_units = (T + GGML_ENGRAM_TOKENS - 1)/GGML_ENGRAM_TOKENS;
+    const int ith = params->ith, nth = params->nth;
+    const int64_t first = n_units*ith/nth, last = n_units*(ith + 1)/nth;
+#if GGML_USE_IQK_MULMAT
+    // a thread that is done takes tokens from the others, as in the attention of a batch
+    void * const slots = params->shared->share;
+    if (slots && nth > 1 && iqk_amx_mul_share_on()) {
+        iqk_share_open(slots, ith, 1, 0, (uint32_t)(last - first));
+        uint32_t run, u;
+        while (iqk_share_take(slots, ith, 1, &u) > 0) {
+            ggml_engram_add_tokens(dst, (first + u)*GGML_ENGRAM_TOKENS, MIN(T, (first + u + 1)*GGML_ENGRAM_TOKENS));
+        }
+        for (int k = 1; k < nth; ++k) {
+            const int from = (ith + k)%nth;
+            for (int left; (left = iqk_share_left(slots, from)) > 0; ) {
+                const int n = iqk_share_steal(slots, from, (left + 1)/2, &run, &u);
+                const int64_t a = n_units*from/nth + u;
+                if (n > 0) ggml_engram_add_tokens(dst, a*GGML_ENGRAM_TOKENS, MIN(T, (a + n)*GGML_ENGRAM_TOKENS));
+            }
+        }
+        return;
+    }
+#endif
+    if (first < last) ggml_engram_add_tokens(dst, first*GGML_ENGRAM_TOKENS, MIN(T, last*GGML_ENGRAM_TOKENS));
+#else
+    UNUSED(params); UNUSED(dst);
+    GGML_ABORT("ggml_engram_add() without AVX-512");
+#endif
+}
+
 static void ggml_compute_forward_hc_post(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst) {
@@ -30915,6 +31105,10 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             {
                 ggml_compute_forward_hc_pre(params, tensor);
             } break;
+        case GGML_OP_ENGRAM_ADD:
+            {
+                ggml_compute_forward_engram_add(params, tensor);
+            } break;
         case GGML_OP_HC_POST:
             {
                 // not where thread 0 computes this node alone: it goes on with the next node whatever is returned here
@@ -32038,6 +32232,7 @@ static void ggml_compute_backward(struct ggml_context * ctx, struct ggml_tensor 
         case GGML_OP_HC_PRE:
         case GGML_OP_HC_POST:
         case GGML_OP_HC_PROJ:
+        case GGML_OP_ENGRAM_ADD:
         case GGML_OP_MASK_TO_IDX:
         case GGML_OP_LATENT_ATTN:
         case GGML_OP_DS4_COMP:
@@ -32832,6 +33027,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_HC_PRE:
         case GGML_OP_HC_POST:
         case GGML_OP_HC_PROJ:
+        case GGML_OP_ENGRAM_ADD:
         case GGML_OP_MASK_TO_IDX:
         case GGML_OP_LATENT_ATTN:
         case GGML_OP_DS4_COMP:

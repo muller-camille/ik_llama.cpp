@@ -218,6 +218,15 @@ int tokens_ahead() {
     return set >= 0 ? set : env_ahead;
 }
 
+// See iqk_amx_lots_ahead() in iqk_amx.h
+std::atomic<int> g_lots_ahead{-1};
+
+bool lots_ahead() {
+    static const bool env_on = [] { const char * env = getenv("GGML_AMX_LOTS_AHEAD"); return !(env && env[0] == '0'); }();
+    const int set = g_lots_ahead.load(std::memory_order_relaxed);
+    return set >= 0 ? set != 0 : env_on;
+}
+
 // The first lines of up to 8 rows, before they are read side by side
 inline void ask_for_rows(const char * const * rows, int n, int lines) {
     for (int l = 0; l < lines; ++l) for (int t = 0; t < n; ++t) _mm_prefetch(rows[t] + 64*(size_t)l, _MM_HINT_T0);
@@ -498,6 +507,30 @@ struct alignas(64) TileConfig {
 IQK_AMX_INLINE void ask_for(const char * p, int n) {
     for (int i = 0; i < n; ++i) _mm_prefetch(p + 64*i, _MM_HINT_T0);
 }
+
+// What the next products will read, asked for little by little while the tiles compute: rows of cache lines, into the L2 cache. A value
+// of a token takes 0.13 ns to come from the L3 cache and 0.04 from this one (mul_plan, expert16_order), and the sums that wait there
+// for the next columns 0.3 ns each; the tiles leave the cores nothing to do meanwhile.
+struct AskAhead {
+    const char * row[64];
+    int  lines[64];
+    int  n = 0, at_row = 0, at_line = 0, per_step = 0;
+    long total = 0;
+    void add(const char * p, int n_lines) {
+        if (n == 64 || n_lines <= 0) return;
+        row[n]     = p;
+        lines[n++] = n_lines;
+        total     += n_lines;
+    }
+    // some() is called so many times
+    void spread(long steps) { per_step = steps > 0 ? (int)((total + steps - 1)/steps) : 0; }
+    IQK_AMX_INLINE void some() {
+        for (int k = 0; k < per_step && at_row < n; ++k) {
+            _mm_prefetch(row[at_row] + 64*(size_t)at_line, _MM_HINT_T1);
+            if (++at_line == lines[at_row]) { at_line = 0; ++at_row; }
+        }
+    }
+};
 
 // 8 tiles of 16 rows of 64 bytes
 __attribute__((noinline))
@@ -792,13 +825,20 @@ struct PlannedProduct {
         convert_q8_0_r8(A + (size_t)xb*strideA, strideA, nr, 2*nu, (int)(k0/32), nb, w);
         lap(0);
     }
-    // the weights at hand by 32 tokens from t on
-    void tokens(long t) {
+    // the weights at hand by 32 tokens from t on; next: the first of those that come after them, -1 if that is not known
+    void tokens(long t, long next_t = -1) {
         const int nt = (int)(ny - t < 32 ? ny - t : 32);
         pack_tokens(B + (size_t)t*strideB + 2*k0, strideB, nt, nb, packed);
         lap(1);
         float * ct = C + (size_t)t*stride_C + xb;
         const int step = depth > 0 && nb > depth + depth/2 ? depth : nb;
+        AskAhead ask;
+        if (next_t >= 0 && lots_ahead()) {
+            const int n = (int)(ny - next_t < 32 ? ny - next_t : 32);
+            for (int i = 0; i < n; ++i) ask.add(B + (size_t)(next_t + i)*strideB + 2*k0, nb);
+            if (k0 > 0) for (int i = 0; i < n; ++i) ask.add((const char *)(C + (size_t)(next_t + i)*stride_C + xb), (nr + 15)/16);
+            ask.spread((long)((nb + step - 1)/step)*nu);
+        }
         for (int b0 = 0; b0 < nb; b0 += step) {
             const int  n1    = nb - b0 < step ? nb - b0 : step;
             const bool first = b0 == 0, final = b0 + n1 == nb;
@@ -819,6 +859,7 @@ struct PlannedProduct {
                 // after the last rows come the next blocks of columns of the first ones, or these again for the next tokens
                 const char * next = u + 1 < nu ? w1 + (size_t)nb*1024 : final ? w : w + (size_t)1024*(b0 + n1);
                 product_packed(packed + (size_t)2048*b0, w0, w1, n1, from, from == c ? stride_C : 32, to, to == c ? stride_C : 32, ahead, next);
+                ask.some();
                 if (streamed) {
                     t_streamed += 4096;
                     for (int i = 0; i < 32; ++i) {
@@ -861,7 +902,7 @@ void product_by_plan(long x0, long x1, const int * lots, long n_lots, long nx, l
     for (long xb = x0; xb < x1; xb += rows) {
         for (long k0 = 0; k0 < ne00; k0 += plan.kc) {
             p.weights(xb, (int)(x1 - xb < rows ? x1 - xb : rows), k0);
-            for (long l = 0; l < n_lots; ++l) p.tokens(32L*lots[l]);
+            for (long l = 0; l < n_lots; ++l) p.tokens(32L*lots[l], l + 1 < n_lots ? 32L*lots[l + 1] : -1);
         }
     }
     p.done(32*n_lots);
@@ -1042,8 +1083,9 @@ void iqk_amx_mul_share_run(void * slots, int steal, int n_groups, long Nx, long 
         const long rows = s.rows_of_block(part);
         p.weights(xb, (int)(part.x1 - xb < rows ? part.x1 - xb : rows), k0);
     };
-    const auto tokens = [&] (long lot) {
-        p.tokens(32L*lots[lot]);
+    // end: of the lots that go by the weights at hand; the one after this is most likely the next one here
+    const auto tokens = [&] (long lot, long end) {
+        p.tokens(32L*lots[lot], lot + 1 < end ? 32L*lots[lot + 1] : -1);
         ++n_done;
     };
     if (s.kind == ShareOut::units) {
@@ -1051,7 +1093,7 @@ void iqk_amx_mul_share_run(void * slots, int steal, int n_groups, long Nx, long 
             const long rows = s.rows_of_block(part), per_block = units_of_block(part);
             for (long u = first; u < first + n; ++u) {
                 weights(0, part, part.x0 + u/per_block*rows, 0);
-                for (long l = u%per_block*k_unit_lots, l1 = l + k_unit_lots; l < l1 && l < part.n_lots; ++l) tokens(part.l0 + l);
+                for (long l = u%per_block*k_unit_lots, l1 = l + k_unit_lots; l < l1 && l < part.n_lots; ++l) tokens(part.l0 + l, part.l0 + part.n_lots);
             }
         };
         if (!steal) {
@@ -1081,13 +1123,13 @@ void iqk_amx_mul_share_run(void * slots, int steal, int n_groups, long Nx, long 
         for (int b = 0; b < s.n_blocks(mine); ++b) {
             for (long k0 = 0; k0 < k0_last; k0 += plan.kc) {
                 weights(s.group(ith), mine, mine.x0 + b*rows, k0);
-                for (long l = 0; l < mine.n_lots; ++l) tokens(mine.l0 + l);
+                for (long l = 0; l < mine.n_lots; ++l) tokens(mine.l0 + l, mine.l0 + mine.n_lots);
             }
             // the sums of all the lots are in the results: whoever comes can go on with them
             iqk_share_open(slots, ith, (uint32_t)b + 1, 0, (uint32_t)mine.n_lots);
             weights(s.group(ith), mine, mine.x0 + b*rows, k0_last);
             uint32_t first;
-            while (iqk_share_take(slots, ith, 1, &first) > 0) tokens(mine.l0 + first);
+            while (iqk_share_take(slots, ith, 1, &first) > 0) tokens(mine.l0 + first, mine.l0 + mine.n_lots);
         }
     } else {
         // a thread with the same rows and other tokens needs the weights that this one has at hand
@@ -1098,7 +1140,7 @@ void iqk_amx_mul_share_run(void * slots, int steal, int n_groups, long Nx, long 
                 const MulPart theirs = s.part(from);
                 if (p.prof) p.last = __rdtsc();   // what it waited is no part of the phases
                 weights(s.group(from), theirs, theirs.x0 + block*s.rows_of_block(theirs), k0_last);
-                for (int l = first; l < first + n; ++l) tokens(theirs.l0 + l);
+                for (int l = first; l < first + n; ++l) tokens(theirs.l0 + l, theirs.l0 + first + n);
             });
     }
     if (ready) {
@@ -1174,12 +1216,20 @@ struct UpGateProduct {
         }
         lap(0);
     }
-    // the 32 tokens from t on by the weights at hand, on top of the sums at acc if these are not the first columns
-    void tokens(long t, float * acc) {
+    // the 32 tokens from t on by the weights at hand, on top of the sums at acc if these are not the first columns; next_t, next_acc: the
+    // same of those that come after them, or -1
+    void tokens(long t, float * acc, long next_t = -1, const float * next_acc = nullptr) {
         const int nt = (int)(ny - t < 32 ? ny - t : 32);
         pack_tokens(B + (size_t)t*strideB + 2*k0, strideB, nt, nb, packed);
         lap(1);
         const int step = depth > 0 && nb > depth + depth/2 ? depth : nb;
+        AskAhead ask;
+        if (next_t >= 0 && lots_ahead()) {
+            const int n = (int)(ny - next_t < 32 ? ny - next_t : 32);
+            for (int i = 0; i < n; ++i) ask.add(B + (size_t)(next_t + i)*strideB + 2*k0, nb);
+            if (k0 > 0) ask.add((const char *)next_acc, 2*nu*64);
+            ask.spread((long)((nb + step - 1)/step)*2*nu);
+        }
         for (int b0 = 0; b0 < nb; b0 += step) {
             const int  n1    = nb - b0 < step ? nb - b0 : step;
             const bool final = b0 + n1 == nb;
@@ -1189,6 +1239,7 @@ struct UpGateProduct {
                 float * ac = acc + (size_t)1024*u;
                 const char * next = u + 1 < 2*nu ? w1 + (size_t)nb*1024 : final ? w : w + (size_t)1024*(b0 + n1);
                 product_packed(packed + (size_t)2048*b0, w0, w1, n1, k0 > 0 || b0 > 0 ? ac : nullptr, 32, ac, 32, ahead, next);
+                ask.some();
             }
         }
         lap(2);
@@ -1227,7 +1278,7 @@ void iqk_amx_up_gate16(void * slots, long Nx, long Ny, long ne00, const void * u
             uint32_t l = 0;
             for (long i = 0; shared && k0 == k0_last ? iqk_share_take(slots, ith, 1, &l) > 0 : i < mine.n_lots; ++i) {
                 if (!(shared && k0 == k0_last)) l = (uint32_t)i;
-                p.tokens(32L*lots[mine.l0 + l], p.sums + l*p.size_of_lot());
+                p.tokens(32L*lots[mine.l0 + l], p.sums + l*p.size_of_lot(), l + 1 < mine.n_lots ? 32L*lots[mine.l0 + l + 1] : -1, p.sums + (l + 1)*p.size_of_lot());
                 ++n_done;
             }
         }
@@ -1242,7 +1293,9 @@ void iqk_amx_up_gate16(void * slots, long Nx, long Ny, long ne00, const void * u
                 if (p.prof) p.last = __rdtsc();
                 float * sums = s.n_pass() > 1 ? (float *)iqk_share_noted(slots, from) : p.sums;
                 p.weights(theirs, theirs.x0 + block*s.rows_of_block(theirs), k0_last);
-                for (int l = first; l < first + n; ++l, ++n_done) p.tokens(32L*lots[theirs.l0 + l], sums + l*p.size_of_lot());
+                for (int l = first; l < first + n; ++l, ++n_done) {
+                    p.tokens(32L*lots[theirs.l0 + l], sums + l*p.size_of_lot(), l + 1 < first + n ? 32L*lots[theirs.l0 + l + 1] : -1, sums + (l + 1)*p.size_of_lot());
+                }
             });
     }
     _tile_release();
@@ -2579,6 +2632,9 @@ void iqk_amx_experts16_weights(int n, int n_rows, const void * A, long strideA, 
         0, 0x3f00, 0x3f80, 0x3fc0, 0x4000, 0x4040, 0x4080, 0x40c0, 0, 0xbf00, 0xbf80, 0xbfc0, 0xc000, 0xc040, 0xc080, 0xc0c0,
         0, 0x3f00, 0x3f80, 0x3fc0, 0x4000, 0x4040, 0x4080, 0x40c0, 0, 0xbf00, 0xbf80, 0xbfc0, 0xc000, 0xc040, 0xc080, 0xc0c0 };
     const __m512i table = _mm512_load_si512((const __m512i *)values);
+    // For scales up to 1, those of nearly all the blocks: a zero as -0, from which a saturated sum with a scale that is not positive
+    // leaves -0. A product with it adds nothing to a sum, whatever its sign. This spares the comparison of every value with zero.
+    const __m512i table_down = _mm512_mask_mov_epi16(table, _mm512_testn_epi16_mask(table, table), _mm512_set1_epi16((short)0x8000));
     const __m512i m4    = _mm512_set1_epi8(0xf);
     // of 16 rows of 4 columns, a byte each, the first two columns and the last two, as 16-bit numbers
     const __m512i first = _mm512_broadcast_i32x4(_mm_setr_epi8(0, -1, 1, -1, 4, -1, 5, -1, 8, -1,  9, -1, 12, -1, 13, -1));
@@ -2594,9 +2650,12 @@ void iqk_amx_experts16_weights(int n, int n_rows, const void * A, long strideA, 
         const block_mxfp4_r8 * x1 = (const block_mxfp4_r8 *)((const char *)A + (size_t)(r + 8)*strideA);
         for (int ib = 0; ib < nb; ++ib) {
             if (prefetch > 0) {
+                // past the last of these columns come the first ones of the next 16 rows
+                const int    far  = ib + prefetch/(int)sizeof(block_mxfp4_r8);
+                const size_t next = far < nb ? 0 : (size_t)16*strideA - (size_t)nb*sizeof(block_mxfp4_r8);
                 for (int l = 0; l < 192; l += 64) {   // a block is 136 bytes
-                    _mm_prefetch((const char *)(x0 + ib) + prefetch + l, _MM_HINT_T0);
-                    _mm_prefetch((const char *)(x1 + ib) + prefetch + l, _MM_HINT_T0);
+                    _mm_prefetch((const char *)(x0 + far) + next + l, _MM_HINT_T0);
+                    _mm_prefetch((const char *)(x1 + far) + next + l, _MM_HINT_T0);
                 }
             }
             const __m128i e8 = _mm_unpacklo_epi64(_mm_loadl_epi64((const __m128i *)x0[ib].e), _mm_loadl_epi64((const __m128i *)x1[ib].e));
@@ -2605,12 +2664,18 @@ void iqk_amx_experts16_weights(int n, int n_rows, const void * A, long strideA, 
             const bool usual = _mm512_cmpge_epu32_mask(e, _mm512_set1_epi32(2)) == 0xffff && _mm512_cmple_epu32_mask(e, _mm512_set1_epi32(252)) == 0xffff;
             const __m512i shift = _mm512_slli_epi32(_mm512_sub_epi32(e, _mm512_set1_epi32(127)), 7);
             const __m512i scale = _mm512_or_si512(_mm512_slli_epi32(shift, 16), _mm512_and_si512(shift, _mm512_set1_epi32(0xffff)));   // for both columns
+            const bool down = usual && _mm512_cmple_epu32_mask(e, _mm512_set1_epi32(127)) == 0xffff;
             for (int j = 0; j < 4; ++j) {
                 const __m512i bits = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)x0[ib].qs + j)),
                                                         _mm256_loadu_si256((const __m256i *)x1[ib].qs + j), 1);
                 const __m512i half[2] = { _mm512_and_si512(bits, m4), _mm512_and_si512(_mm512_srli_epi16(bits, 4), m4) };
                 for (int h = 0; h < 2; ++h) {
                     const __m512i pair[2] = { _mm512_shuffle_epi8(half[h], first), _mm512_shuffle_epi8(half[h], last) };
+                    if (down) {
+                        _mm512_storeu_si512((__m512i *)(o + 512*h + 128*j),      _mm512_adds_epi16(_mm512_permutexvar_epi16(pair[0], table_down), scale));
+                        _mm512_storeu_si512((__m512i *)(o + 512*h + 128*j + 64), _mm512_adds_epi16(_mm512_permutexvar_epi16(pair[1], table_down), scale));
+                        continue;
+                    }
                     for (int k = 0; k < 2; ++k) {
                         const __m512i v = _mm512_permutexvar_epi16(pair[k], table);
                         const __m512i y = _mm512_mask_add_epi16(v, _mm512_test_epi16_mask(v, v), v, scale);
@@ -2659,12 +2724,18 @@ void iqk_amx_experts16_tokens(int n, int n_tok, const char * const * rows, void 
     }
 }
 
-void iqk_amx_experts16_product(int n, int n_units, const void * const * weights, int n_tok, const void * tokens, int depth, float * const * out, int add) {
+void iqk_amx_experts16_product(int n, int n_units, const void * const * weights, int n_tok, const void * tokens, int depth, float * const * out, int add, const struct iqk_amx_next * next_lot) {
     const int    nb = n/32, step = depth > 0 && nb > depth + depth/2 ? depth : nb;
     const size_t panel = 1024*(size_t)nb;
     const char * a = (const char *)tokens;
     const int    n0 = n_tok < 16 ? n_tok : 16, n1 = n_tok - n0, tiles = tiles_ahead();
     experts16_tiles(n0, n1);
+    AskAhead ask;
+    if (next_lot && lots_ahead()) {
+        for (int i = 0; i < next_lot->n_rows; ++i) ask.add(next_lot->rows[i], nb);
+        ask.add((const char *)next_lot->sums, (int)(next_lot->n_sums/16));
+        ask.spread((long)((nb + step - 1)/step)*(n1 > 0 ? n_units : (n_units + 1)/2));
+    }
     for (int b0 = 0; b0 < nb; b0 += step) {
         const int    n_blocks = nb - b0 < step ? nb - b0 : step;
         const char * ab = a + 2048*(size_t)b0;
@@ -2674,12 +2745,14 @@ void iqk_amx_experts16_product(int n, int n_units, const void * const * weights,
                 const char * next = u + 1 < n_units ? (const char *)weights[u + 1] + 1024*(size_t)b0
                     : (const char *)weights[0] + 1024*(size_t)(b0 + n_blocks < nb ? b0 + n_blocks : 0);
                 experts16_two_lots(ab, w, w + panel, n_blocks, out[u], add || b0 > 0, tiles, next);
+                ask.some();
             }
         } else {
             for (int u = 0; u < n_units; u += 2) {
                 const bool two = u + 1 < n_units;
                 experts16_one_lot(ab, (const char *)weights[u] + 1024*(size_t)b0, two ? (const char *)weights[u + 1] + 1024*(size_t)b0 : nullptr,
                         panel, n_blocks, out[u], two ? out[u + 1] : nullptr, add || b0 > 0, tiles);
+                ask.some();
             }
         }
     }
@@ -2833,6 +2906,10 @@ void iqk_amx_stream_end(void) {
 }
 
 #pragma GCC pop_options
+
+void iqk_amx_lots_ahead(int on) {
+    g_lots_ahead.store(on, std::memory_order_relaxed);
+}
 
 void iqk_amx_tokens_ahead(int lines) {
     g_tokens_ahead = lines;
@@ -3133,7 +3210,7 @@ long iqk_amx_experts16_size(int n) { return (long)64*n; }
 void iqk_amx_experts16_weights(int, int, const void *, long, int, void *) {}
 void iqk_amx_to_bf16(const float *, void *, long) {}
 void iqk_amx_experts16_tokens(int, int, const char * const *, void *) {}
-void iqk_amx_experts16_product(int, int, const void * const *, int, const void *, int, float * const *, int) {}
+void iqk_amx_experts16_product(int, int, const void * const *, int, const void *, int, float * const *, int, const struct iqk_amx_next *) {}
 int  iqk_amx_experts16_passes(void) { return 0; }
 void iqk_amx_experts16_passes_enable(int) {}
 void iqk_amx_experts16_count(int, int) {}
@@ -3158,6 +3235,7 @@ void   iqk_amx_mul_blocks(long, int) {}
 void   iqk_amx_large_pages(int) {}
 void   iqk_amx_tiles_ahead(int) {}
 void   iqk_amx_tokens_ahead(int) {}
+void   iqk_amx_lots_ahead(int) {}
 void   iqk_amx_stream(int) {}
 void   iqk_amx_result_bytes(size_t) {}
 int    iqk_amx_streams(void) { return 0; }
