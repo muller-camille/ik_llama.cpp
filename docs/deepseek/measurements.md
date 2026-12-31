@@ -555,6 +555,8 @@ A batch of 2048 tokens takes 2,638 ms instead of 3,396:
 
 `llama-amx-bench` of this release did not place its threads on the two sockets, so its figures are only good for large differences, and its reading of the memory (276 GB/s, however it is read) says nothing: half of what a thread read was on the other socket, while the server reads weights at 440 to 460 GB/s. By it, `attn_q_b` takes 39% less time with its results written past the caches (`GGML_AMX_STREAM=1`), and the experts in bf16 8 and 20%; layers 0 and 1 take 4.8 ms through AMX instead of 16.9; asking for the tiles ahead does nothing that can be told from noise.
 
+**`GGML_AMX_STREAM=1` on the model**, the same day, with `GGML_AMX_EXPERTS_BF16=1` in both passes: the long text read at 947.5 tokens/s instead of 946.6, 29.83 tokens/s generated after it instead of 29.93, `attn_q_b` 163 ms per batch in both, the same fingerprint `d20cf6dbd10d`. The short text gives `37f9babf3536` with the experts in bf16 as well. The option acts only on results that start on a cache line, which in this release was a matter of chance, and nothing said how many did: this measurement does not tell what it gives where it acts.
+
 ## Where the time goes
 
 ```

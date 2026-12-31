@@ -22,6 +22,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct ggml_tensor;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -56,7 +58,8 @@ IQK_API void iqk_amx_tiles_ahead(int blocks);
 // Results written past the caches. A store into a line that is in no cache reads it from the memory first; what a batch of 2048 tokens
 // gives, up to 268 MB for a matrix, is in none, and every byte of these lines is written. GGML_AMX_STREAM=1 in the environment: the
 // large results of a batch are written without this read, those of 64 MB or more, which do not stay in the caches either way.
-// Off until it is measured. iqk_amx_stream: for the tests and llama-amx-bench: 0, 1, 2 = whatever their size, -1 = as the environment says.
+// Only where a result starts on a cache line, which in the server was a matter of chance up to rhel8-b5497 (ggml_backend_cpu_malloc).
+// Off until it is measured again. iqk_amx_stream: for the tests and llama-amx-bench: 0, 1, 2 = whatever their size, -1 = as the environment says.
 IQK_API void iqk_amx_stream(int mode);
 // the calling thread is about to compute a part of a result of so many bytes
 IQK_API void iqk_amx_result_bytes(size_t bytes);
@@ -64,6 +67,8 @@ IQK_API int  iqk_amx_streams(void);
 // n values, a multiple of 16, to a place on a cache line: past the caches if stream is set. Then, after the last ones, iqk_amx_stream_end
 IQK_API void iqk_amx_store_row(const float * from, float * to, int n, int stream);
 IQK_API void iqk_amx_stream_end(void);
+// how many bytes were written so since the start, by all the threads: the profile tells it, for the option not to be on and do nothing
+IQK_API long long iqk_amx_streamed(void);
 
 // Working memory of the calling thread, on a page boundary: what was in it is lost at the next call of any function here
 IQK_API char * iqk_amx_buffer(size_t size);
@@ -74,6 +79,8 @@ IQK_API void iqk_amx_buffers_pages(long * bytes, long * large);
 // The calling thread is one of nth, and thread i of them is on NUMA node i%n_nodes. A product for which these nth threads
 // form a grid gives the threads of a node the tokens which that node prepared: thread i those from i*ceil(n_tok/nth) on.
 IQK_API void iqk_amx_thread_nodes(int nth, int n_nodes);
+// the nodes that nth threads are spread over, thread i on node i % n, as the calling thread was told; 1 if it was told nothing
+IQK_API int  iqk_amx_nodes(int nth);
 // the place of thread ith among the nth when those of the first node come first, then those of the next one
 IQK_API int  iqk_amx_thread_rank(int ith, int nth);
 // the tokens in units of `unit`, those which the first node prepared first: order[0 .. ceil(n_tok/unit))
@@ -176,6 +183,9 @@ IQK_API void iqk_amx_indexer_ahead(int ahead);
 // for llama-amx-bench (iqk_indexer_512.cpp): 1 = the first product of every row comes first, 0 = all three; -1 = as
 // GGML_INDEXER_ROUGH says, 1 if it says nothing. The rows chosen are the same.
 IQK_API void iqk_indexer512_rough(int on);
+// For the tests: the rows [first, end) of the keys that thread ith of nth computes for an INDEXER_TOPK node with fewer tokens than
+// threads. False if the node goes another way.
+IQK_API bool iqk_indexer512_rows_of(const struct ggml_tensor * dst, int ith, int nth, int * first, int * end);
 
 // the tiles of this thread: 8 of 16 rows of 64 bytes
 IQK_API void iqk_amx_tiles_begin(void);
@@ -224,7 +234,7 @@ IQK_API void iqk_amx_experts16_product(int n, int n_units, const void * const * 
 enum { IQK_AMX_ATTN_PHASES = 0, IQK_AMX_EXPERT_PHASES = 7, IQK_AMX_SHARED_PHASES = 11, IQK_AMX_MUL_PHASES = 15,
        IQK_AMX_INDEXER_PHASES = 18, IQK_AMX_INDEXER_FEW_PHASES = 21,
        // not through the tiles, but told in the same way: the attention of a few tokens (fa_grid_run in iqk_flash_attn.cpp)
-       IQK_FA_LISTED_PHASES = 24, IQK_FA_SEEN_PHASES = 29, IQK_AMX_N_PHASES = 34 };
+       IQK_FA_LISTED_PHASES = 27, IQK_FA_SEEN_PHASES = 32, IQK_AMX_N_PHASES = 37 };
 IQK_API int  iqk_amx_phases_on(void);
 IQK_API void iqk_amx_phases_add(int first, const uint64_t * ticks, int n, long n_tok);
 IQK_API void iqk_amx_phases_report(void);

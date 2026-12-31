@@ -619,6 +619,27 @@ ggml_backend_buffer_t ggml_backend_reg_alloc_buffer(size_t i, size_t size) {
 
 static const size_t TENSOR_ALIGNMENT = 32; // required for mmap as gguf only guarantees 32-byte alignment
 
+// What is allocated here starts on a cache line, and so does every tensor in it. malloc() gives a large buffer 16 bytes after the start of
+// a page: aligned to 32, it started 32 bytes off a line, and its tensors were on a line or not depending on the sizes of those before
+// them. Off a line, each load and store of 64 bytes, a row of a tile among them, goes to two lines, the first and last values of a
+// thread's share are on a line with those of its neighbour, and nothing is written past the caches (GGML_AMX_STREAM).
+// GGML_ALIGNED_BUFFERS=0: as up to rhel8-b5497.
+static size_t ggml_backend_cpu_alignment(void) {
+    static const size_t alignment = [] { const char * e = getenv("GGML_ALIGNED_BUFFERS"); return e && e[0] == '0' ? TENSOR_ALIGNMENT : (size_t) 64; }();
+    return alignment;
+}
+
+// to be given back with free()
+static void * ggml_backend_cpu_malloc(size_t size) {
+#if !defined(_WIN32)
+    void * data = NULL;
+    if (ggml_backend_cpu_alignment() > TENSOR_ALIGNMENT) {
+        return posix_memalign(&data, ggml_backend_cpu_alignment(), size) == 0 ? data : NULL;
+    }
+#endif
+    return malloc(size);
+}
+
 GGML_CALL static const char * ggml_backend_cpu_buffer_name(ggml_backend_buffer_t buffer) {
     return "CPU";
 
@@ -707,7 +728,7 @@ GGML_CALL static const char * ggml_backend_cpu_buffer_type_get_name(ggml_backend
 
 GGML_CALL static ggml_backend_buffer_t ggml_backend_cpu_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     size += TENSOR_ALIGNMENT;   // malloc may return an address that is not aligned
-    void * data = malloc(size); // TODO: use GGML_ALIGNED_MALLOC (move to ggml-impl.h)
+    void * data = ggml_backend_cpu_malloc(size);
     if (data == NULL) {
         fprintf(stderr, "%s: failed to allocate buffer of size %zu\n", __func__, size);
         return NULL;
@@ -728,7 +749,11 @@ GGML_CALL static ggml_backend_buffer_t ggml_backend_cpu_buffer_type_alloc_buffer
 }
 
 GGML_CALL static size_t ggml_backend_cpu_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
+#if !defined(_WIN32)
+    return ggml_backend_cpu_alignment();
+#else
     return TENSOR_ALIGNMENT;
+#endif
 
     GGML_UNUSED(buft);
 }
@@ -859,7 +884,7 @@ GGML_CALL static ggml_backend_graph_plan_t ggml_backend_cpu_graph_plan_create(gg
     cpu_plan->cgraph = *cgraph; // FIXME: deep copy
 
     if (cpu_plan->cplan.work_size > 0) {
-        cpu_plan->cplan.work_data = (uint8_t *)malloc(cpu_plan->cplan.work_size);
+        cpu_plan->cplan.work_data = (uint8_t *)ggml_backend_cpu_malloc(cpu_plan->cplan.work_size);
         if (cpu_plan->cplan.work_data == NULL) {
             free(cpu_plan);
             return NULL;
@@ -899,7 +924,7 @@ GGML_CALL static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t 
 
     if (cpu_ctx->work_size < cplan.work_size) {
         free(cpu_ctx->work_data);
-        cpu_ctx->work_data = malloc(cplan.work_size);
+        cpu_ctx->work_data = ggml_backend_cpu_malloc(cplan.work_size);
         if (cpu_ctx->work_data == NULL) {
             cpu_ctx->work_size = 0;
             return GGML_STATUS_ALLOC_FAILED;

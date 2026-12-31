@@ -129,10 +129,24 @@ struct iqk_fa_two_parts {
     long         stride1;
 };
 
+// How far each thread of a graph is with the attention node at hand, for the others to wait for what they need of it and not for
+// all of it (see "The plan" in iqk_flash_attn.cpp): one slot of IQK_PROGRESS_SLOT_SIZE bytes per thread, all zero before the
+// graph, holding a 64-bit value that only grows. node: larger than for the nodes before it in the graph, and not 0.
+#define IQK_PROGRESS_SLOT_SIZE 128
+struct iqk_fa_progress {
+    void   * slots;
+    uint32_t node;
+};
+// -1: as GGML_FA_PLAN says (0: without the plan, n > 1: as if the threads were spread over n NUMA nodes); for the tests
+IQK_API void iqk_fa_plan_enable(int mode);
+// how many nodes went by the plan since the start, counted by thread 0
+IQK_API long iqk_fa_plan_nodes(void);
+
 // The rows of the cache that thread ith of nth will read in an attention node with few query rows, for it to ask for them in
 // advance: iqk_fa_ahead_init() finds them (false: nothing is known), when the mask and the lists of the node are computed, and
 // iqk_fa_ahead_next() gives them one by one, row_size bytes each; NULL after the last one.
-#define IQK_FA_AHEAD_PIECES 8
+#define IQK_FA_AHEAD_PIECES 16
+#define IQK_FA_AHEAD_VISITS 32
 struct iqk_fa_ahead {
     size_t row_size;
     int    t, i;                                                                   // the next one
@@ -140,10 +154,10 @@ struct iqk_fa_ahead {
     struct { const char * k; long stride; int n; } piece[IQK_FA_AHEAD_PIECES];
     const char * lists;                                                            // or those of the lists, NULL: pieces
     size_t stride_l;
-    int    n_idx, n_lists;
+    int    n_idx, n_visits;
+    struct { int list, lo, hi; } visit[IQK_FA_AHEAD_VISITS];                       // the rows of a list between two rows
     const char * mask;
     size_t stride_m;
-    int    lo, hi;
     struct iqk_fa_two_parts parts;
 };
 IQK_API bool iqk_fa_ahead_init(struct iqk_fa_ahead * out, const struct ggml_tensor * node, const struct iqk_fa_two_parts * two, int ith, int nth);
@@ -183,7 +197,8 @@ IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float max_bias,
                             const struct iqk_fa_two_parts * two_parts,
                             // not NULL, only where iqk_fa_through_tiles() is true: what is done to the rows of a token before
                             // and after (iqk_amx.h)
-                            const struct iqk_fa_rows * rows);
+                            const struct iqk_fa_rows * rows,
+                            const struct iqk_fa_progress * progress);  // NULL: the threads wait at the barrier
 
 // Whether iqk_flash_attn_noalibi() computes this attention through the tiles of AMX, each token by itself from its query rows to
 // its result. The same for all the threads.

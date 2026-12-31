@@ -3276,6 +3276,9 @@ struct ggml_compute_state_shared {
     // (see ggml_mul_mat_share_init), NULL: every thread keeps to its own rows
     void * share;
 
+    // how far each thread is with the attention node at hand (struct iqk_fa_progress), NULL: they wait at the barrier
+    void * progress;
+
     // Written by thread 0 only and read by all the others: on a cache line of its own.
     char pad0[64];
     atomic_int serial_node;        // thread 0 has reached this node: the serial nodes before it are computed
@@ -3310,6 +3313,9 @@ struct ggml_compute_params {
     void * wdata;
 
     struct ggml_compute_state_shared * shared;
+
+    // the node at hand and 1, larger from node to node (see struct iqk_fa_progress)
+    uint32_t node;
 };
 
 //
@@ -25862,6 +25868,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         two_parts.k1      = k_cat->src[1]->data;
         two_parts.stride1 = (long)k_cat->src[1]->nb[2];
     }
+    const struct iqk_fa_progress progress = { params->shared->progress, params->node };
     for (int attempt = 0; attempt < (k_cat != NULL ? 2 : 1); ++attempt) {
         const bool through = k_cat != NULL && attempt == 0;
         if (use_iqk_fa && iqk_flash_attn_noalibi(q->type, mask ? mask->type : GGML_TYPE_F16, max_bias,
@@ -25874,7 +25881,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
                     q->data, k->data, v->data, mask ? mask->data : NULL, sinks ? sinks->data : NULL,
                     scale, softcap, (float *)dst->data,
                     params->wdata, (barrier_t)ggml_barrier, (void *)params->shared, ith, nth, dst->op_params[4],
-                    dst->src[5], through ? &two_parts : NULL, rows)) return;
+                    dst->src[5], through ? &two_parts : NULL, rows, progress.slots && progress.node ? &progress : NULL)) return;
         if (through) {
             ggml_compute_forward_concat_now(params, k_cat);
             ggml_barrier(params->shared);
@@ -33619,6 +33626,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         /*.wsize =*/ cplan->work_size,
         /*.wdata =*/ cplan->work_data,
         /*.shared=*/ state->shared,
+        /*.node  =*/ 0,
     };
 
 #if IK_PRINT_TIMING
@@ -33691,6 +33699,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #if IK_PRINT_TIMING
         int64_t tim1 = ggml_time_us();
 #endif
+        params.node = (uint32_t)node_n + 1;
         node_n = ggml_compute_forward(&params, node, cgraph, node_n);
 #if IK_PRINT_TIMING
         int64_t tim2 = ggml_time_us();
@@ -33788,6 +33797,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         /*.serial_nodes            =*/ ggml_serial_nodes_enabled(),
         /*.results16               =*/ NULL,
         /*.share                   =*/ NULL,
+        /*.progress                =*/ NULL,
         /*.pad0                    =*/ { 0 },
         /*.serial_node             =*/ 0,
         /*.pad1                    =*/ { 0 },
@@ -33804,14 +33814,16 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         state_shared.prof_t0 = ggml_prof_ns();
     }
 
-    // one cache line per thread and shared matrix, no range in any of them
+    // one cache line per thread and shared matrix, no range in any of them, and two per thread for how far it is
     void * share_buf = NULL;
 #if GGML_USE_IQK_MULMAT
-    if (n_threads > 1 && ggml_share_rows_enabled()) {
-        const size_t share_size = (size_t)GGML_SHARE_MAX_MATS*n_threads*IQK_SHARE_SLOT_SIZE;
-        share_buf = calloc(1, share_size + 64);
+    if (n_threads > 1) {
+        const size_t progress_size = (size_t)n_threads*IQK_PROGRESS_SLOT_SIZE;
+        const size_t share_size = ggml_share_rows_enabled() ? (size_t)GGML_SHARE_MAX_MATS*n_threads*IQK_SHARE_SLOT_SIZE : 0;
+        share_buf = calloc(1, progress_size + share_size + 128);
         if (share_buf) {
-            state_shared.share = (void *)(((uintptr_t)share_buf + 63) & ~(uintptr_t)63);
+            state_shared.progress = (void *)(((uintptr_t)share_buf + 127) & ~(uintptr_t)127);
+            state_shared.share    = share_size > 0 ? (char *)state_shared.progress + progress_size : NULL;
         }
     }
 #endif

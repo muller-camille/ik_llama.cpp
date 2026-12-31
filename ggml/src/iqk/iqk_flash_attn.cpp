@@ -23,6 +23,12 @@
 #include <cstdlib>
 #include <cmath>
 #include <unordered_set>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+#if !defined(_WIN32)
+#include <sched.h>
+#endif
 
 uint64_t *& iqk_fa_kernel_ticks() {
     static thread_local uint64_t * ticks = nullptr;
@@ -168,6 +174,15 @@ inline uint32_t fa_draw(const void * q) {
 // with one row group there are no parts: counted with the nodes that ask in advance
 inline bool fa_parts_ahead(int R, uint32_t draw) {
     return R == 1 || (fa_env_row_groups() < 0 ? (draw >> 8 & 1) == 0 : fa_env_parts_ahead());
+}
+
+// GGML_FA_PLAN: 0, a thread has the same heads for every token, on one range of rows, and waits for all the others before it
+// puts parts together, as up to rhel8-b5497; n > 1, as if the threads were spread over n NUMA nodes (for the tests).
+std::atomic<int> fa_plan_forced{-1};
+inline int fa_plan_mode() {
+    static const int mode = [] { const char * e = getenv("GGML_FA_PLAN"); return e && e[0] ? std::max(0, atoi(e)) : 1; }();
+    const int forced = fa_plan_forced.load(std::memory_order_relaxed);
+    return forced >= 0 ? forced : mode;
 }
 
 // The heads a thread can have (R at its largest), and from that the queries of one kernel call and the
@@ -329,10 +344,34 @@ struct fa_grid_args {
     int ith, nth;
     bool parts_ahead = true;   // ask for the next part while one is added
     bool rows_ahead  = true;   // and, where rows are gathered from the two parts of K, for the next rows
+    size_t mask_stride = 0;    // between the masks of two query rows
 };
 
 // Hands out the rows of query row t, with their mask, and tells whether there are any.
 typedef bool (*fa_own_rows_t)(void * ctx, int t, fa_piece & piece);
+
+// For the profile, the ticks of a thread by phase: the rows found or gathered, the scores and the softmax, the sums, the
+// wait, and the parts put together. The kernels tell the second and the third apart; what is around their loops counts
+// with the scores.
+struct fa_laps {
+    const bool on = iqk_amx_phases_on() != 0;
+    const int  kind;
+    uint64_t   ticks[5] = {}, last = on ? iqk_fa_clock() : 0, inside = 0;
+    explicit fa_laps(int kind) : kind(kind) { if (on) iqk_fa_kernel_ticks() = ticks + 1; }
+    ~fa_laps() {
+        if (!on) return;
+        iqk_fa_kernel_ticks() = nullptr;
+        iqk_amx_phases_add(kind, ticks, 5, 1);
+    }
+    void lap(int phase) {
+        if (!on) return;
+        const uint64_t t = iqk_fa_clock(), kernels = ticks[1] + ticks[2];
+        // what the kernels have added since the last call is part of the time since then
+        ticks[phase] += t - last - (kernels - inside);
+        last   = t;
+        inside = ticks[1] + ticks[2];
+    }
+};
 
 // The thread computes the heads of its head group, for every query row, on the rows of its row group. Either
 // these are the same for every query row: the pieces it is given, and mask_stride is the distance between the
@@ -356,28 +395,7 @@ bool fa_grid_run(const fa_grid_args & a, const fa_piece * piece, int n_pieces, s
     auto parts = a.work + size_t(a.ith)*a.size_thread;
     auto left  = (float *)(parts + offset_left);
 
-    // For the profile, the ticks of this thread by phase: the rows found or gathered, the scores and the softmax, the sums, the
-    // wait, and the parts put together. The kernels tell the second and the third apart; what is around their loops counts
-    // with the scores.
-    struct laps {
-        const bool on = iqk_amx_phases_on() != 0;
-        const int  kind;
-        uint64_t   ticks[5] = {}, last = on ? iqk_fa_clock() : 0, inside = 0;
-        explicit laps(int kind) : kind(kind) { if (on) iqk_fa_kernel_ticks() = ticks + 1; }
-        ~laps() {
-            if (!on) return;
-            iqk_fa_kernel_ticks() = nullptr;
-            iqk_amx_phases_add(kind, ticks, 5, 1);
-        }
-        void lap(int phase) {
-            if (!on) return;
-            const uint64_t t = iqk_fa_clock(), kernels = ticks[1] + ticks[2];
-            // what the kernels have added since the last call is part of the time since then
-            ticks[phase] += t - last - (kernels - inside);
-            last   = t;
-            inside = ticks[1] + ticks[2];
-        }
-    } prof(own_rows ? IQK_FA_LISTED_PHASES : IQK_FA_SEEN_PHASES);
+    fa_laps prof(own_rows ? IQK_FA_LISTED_PHASES : IQK_FA_SEEN_PHASES);
 
     for (int c = 0; c < n_call; ++c) {
         const int h = by_token ? h_first : h_first + c;
@@ -533,6 +551,33 @@ inline size_t fa_listed_gather_size(int n_idx, size_t row_size_k, size_t row_siz
 inline bool fa_listed_in_view(int row, const uint16_t * m, int lo, int hi) {
     return row >= lo && row < hi && !(m && m[row] == 0xfc00);
 }
+// Those of the n rows of a list with lo <= row < hi, 0 <= lo, that the mask lets through, in the order of the list: into out, which
+// has room for n + 16. Returns how many.
+static int fa_listed_select(const int32_t * id, int n, const uint16_t * m, int lo, int hi, int32_t * out) {
+    int k = 0, i = 0;
+#ifdef __AVX512F__
+    const __m512i vlo = _mm512_set1_epi32(lo), vhi = _mm512_set1_epi32(hi);
+    for (; i + 16 <= n; i += 16) {
+        const __m512i   v  = _mm512_loadu_si512((const void *)(id + i));
+        const __mmask16 in = _mm512_mask_cmplt_epi32_mask(_mm512_cmpge_epi32_mask(v, vlo), v, vhi);
+        _mm512_storeu_si512((void *)(out + k), _mm512_maskz_compress_epi32(in, v));
+        k += __builtin_popcount((unsigned)in);
+    }
+#endif
+    for (; i < n; ++i) if (id[i] >= lo && id[i] < hi) out[k++] = id[i];
+    if (m) {
+        int seen = 0;
+        for (int j = 0; j < k; ++j) { const int row = out[j]; out[seen] = row; seen += m[row] != 0xfc00; }
+        k = seen;
+    }
+    return k;
+}
+// room for the rows of a list, one per thread and use
+static int32_t * fa_listed_scratch(int which, int n) {
+    static thread_local std::vector<int32_t> buf[2];
+    if (buf[which].size() < size_t(n) + 16) buf[which].resize(size_t(n) + 16);
+    return buf[which].data();
+}
 
 // The rows of query row t in the range of the thread, in the order of the list, up to a whole block of 32 rows.
 static bool fa_listed_own_rows(void * ctx, int t, fa_piece & piece) {
@@ -544,34 +589,32 @@ static bool fa_listed_own_rows(void * ctx, int t, fa_piece & piece) {
     auto local_k = L.buf;
     auto local_v = own_v ? local_k + size_t(L.cap)*L.row_size_k : local_k;
     auto local_m = (uint16_t *)(local_k + size_t(L.cap)*(L.row_size_k + (own_v ? L.row_size_v : 0)));
+    auto own = fa_listed_scratch(0, L.n_idx);
+    const int n_own = fa_listed_select(id, L.n_idx, m, L.lo, L.hi, own);
+    if (n_own == 0) return false;
     // Rows that were not just copied next to each other come from the memory, one cache miss after the other unless several are
     // on their way at a time: L.ahead of those of the range are, from the first one on.
     int asked = 0;
     auto ask = [&] () {
-        while (asked < L.n_idx) {
-            const int next = id[asked++];
-            if (!fa_listed_in_view(next, m, L.lo, L.hi)) continue;
-            auto pk = L.rows->row_k(next);
-            for (size_t o = 0; o < L.row_size_k; o += 64) FA_PREFETCH(pk + o);
-            if (own_v) {
-                auto pv = L.rows->row_v(next);
-                for (size_t o = 0; o < L.row_size_v; o += 64) FA_PREFETCH(pv + o);
-            }
-            return;
+        if (asked >= n_own) return;
+        const int next = own[asked++];
+        auto pk = L.rows->row_k(next);
+        for (size_t o = 0; o < L.row_size_k; o += 64) FA_PREFETCH(pk + o);
+        if (own_v) {
+            auto pv = L.rows->row_v(next);
+            for (size_t o = 0; o < L.row_size_v; o += 64) FA_PREFETCH(pv + o);
         }
     };
     for (int n = 0; n < L.ahead; ++n) ask();
     int j = 0;
-    for (int i = 0; i < L.n_idx; ++i) {
-        const int row = id[i];
-        if (!fa_listed_in_view(row, m, L.lo, L.hi)) continue;
+    for (; j < n_own; ++j) {
+        const int row = own[j];
         if (L.ahead) ask();
         std::memcpy(local_k + size_t(j)*L.row_size_k, L.rows->row_k(row), L.row_size_k);
         if (own_v) std::memcpy(local_v + size_t(j)*L.row_size_v, L.rows->row_v(row), L.row_size_v);
         // a mask may hold other values than 0 for a row in view
-        local_m[j++] = m ? m[row] : 0;
+        local_m[j] = m ? m[row] : 0;
     }
-    if (j == 0) return false;
     // up to a whole block: rows of zeros that the query does not see
     const int nk = 32*((j + 31)/32);
     if (j < nk) {
@@ -585,36 +628,28 @@ static bool fa_listed_own_rows(void * ctx, int t, fa_piece & piece) {
 
 // How many rows the first list has in view.
 int fa_listed_count(const ggml_tensor * indexer, const char * mask, int nek1) {
-    auto id = (const int32_t *)indexer->data;
-    int n = 0;
-    for (int i = 0; i < int(indexer->ne[0]); ++i) n += fa_listed_in_view(id[i], (const uint16_t *)mask, 0, nek1);
-    return n;
+    const int n_idx = int(indexer->ne[0]);
+    return fa_listed_select((const int32_t *)indexer->data, n_idx, (const uint16_t *)mask, 0, nek1, fa_listed_scratch(1, n_idx));
 }
 
 // The ranges: the rows of the first list in view, R parts of them. They need not be in rising order for the
-// ranges to cover the cache without overlap, only for the parts to be alike.
-void fa_listed_range(int R, int r, const ggml_tensor * indexer, int n_first, int nek1, const char * mask, int & lo, int & hi) {
-    lo = 0; hi = nek1;
-    if (R > 1) {
-        auto id = (const int32_t *)indexer->data;
-        int count = 0, cut = 1, at = 0;
-        for (int i = 0; i < int(indexer->ne[0]) && cut <= r + 1 && cut < R; ++i) {
-            if (!fa_listed_in_view(id[i], (const uint16_t *)mask, 0, nek1)) continue;
-            while (cut < R && cut <= r + 1 && count == int(int64_t(n_first)*cut/R)) {
-                at = std::max(at, id[i]);
-                if (cut == r) lo = at;
-                if (cut == r + 1) hi = at;
-                ++cut;
-            }
-            ++count;
-        }
+// ranges to cover the cache without overlap, only for the parts to be alike. Range r is bound[r] <= row < bound[r + 1].
+void fa_listed_bounds(int R, const ggml_tensor * indexer, int n_first, int nek1, const char * mask, int * bound) {
+    auto rows = fa_listed_scratch(1, int(indexer->ne[0]));
+    const int n = R > 1 ? fa_listed_select((const int32_t *)indexer->data, int(indexer->ne[0]), (const uint16_t *)mask, 0, nek1, rows) : 0;
+    bound[0] = 0;
+    for (int cut = 1; cut < R; ++cut) {
+        const int i = int(int64_t(n_first)*cut/R);
+        bound[cut] = i < n ? std::max(bound[cut - 1], rows[i]) : nek1;
     }
+    bound[R] = nek1;
 }
 
 bool iqk_fa_listed_rows(const fa_grid_args & a, const ggml_tensor * indexer, int n_first, int nek1,
         const fa_rows & rows, size_t row_size_k, size_t row_size_v, const char * mask, int stride_m) {
-    int lo, hi;
-    fa_listed_range(a.R, a.ith%a.R, indexer, n_first, nek1, mask, lo, hi);
+    int bound[k_fa_seen_max_groups + 1];
+    fa_listed_bounds(a.R, indexer, n_first, nek1, mask, bound);
+    const int lo = bound[a.ith%a.R], hi = bound[a.ith%a.R + 1];
     const int n_idx = int(indexer->ne[0]);
     // the rows start on a cache line
     auto buf = a.work + size_t(a.ith)*a.size_thread + fa_seen_thread_size(a.Dv, a.neq1, a.neq2, a.nth);
@@ -623,6 +658,278 @@ bool iqk_fa_listed_rows(const fa_grid_args & a, const ggml_tensor * indexer, int
     fa_listed L = { (const char *)indexer->data, size_t(indexer->nb[1]), n_idx, mask, size_t(stride_m), &rows,
         row_size_k, row_size_v, lo, hi, rows.two != nullptr && a.rows_ahead ? std::max(1, fa_env_rows_ahead()) : 0, buf, fa_listed_rows_cap(n_idx) };
     return fa_grid_run(a, nullptr, 0, 0, fa_listed_own_rows, &L);
+}
+
+// --- The plan: which thread computes what, so that they end together ----------------------------------------------
+//
+// With the grid above a thread has the same heads for every query row, on one range of rows, and all the threads meet before the
+// parts are put together. With lists, after 318,961 tokens and with 3 query rows, a thread then waited 41 of the 191 us of a
+// node, and putting the parts together took 25 (rhel8-b5497): the ranges hold as many rows of the first list each, not of the
+// others, and half the parts came from the other socket.
+//
+// The parts stay what they are, for each query row and head one per range of rows, put together in the order of the ranges: the
+// results are the same to the last bit. What changes is who computes them, and when they are put together:
+//   - each NUMA node has its share of the heads, for all the query rows and ranges: what a thread puts together was computed on
+//     its own socket;
+//   - in a node, the parts are on a line, range by range, in it query row by query row, in it head by head, and each thread has
+//     a stretch of the line that should take as long as the others': a kernel call covers more heads, and a thread gathers the
+//     rows of one or two lists instead of all of them;
+//   - a thread says how far it is on its stretch (iqk_fa_progress), and a query row and head is put together as soon as its R
+//     parts are there, by a thread that computed one of them.
+// Every thread finds the same plan. What it goes by is an estimate: a wrong one costs time and nothing else.
+constexpr int    k_fa_plan_max_threads = 64;    // of a node
+constexpr double k_fa_us_per_row_kb    = 0.13;  // a row that the thread did not read a moment ago
+constexpr double k_fa_us_per_part      = 1.0;   // what a part costs once it is computed, to put it together
+constexpr double k_fa_call_heads       = 1.5;   // a call for up to 8 heads takes as long as so many more
+constexpr double k_fa_list_repeats     = 0.5;   // of the rows of a list, those that the one before it does not name
+
+struct fa_plan {
+    int R, neq1, H, h0;       // ranges of rows, query rows, the heads of the node and the first of them
+    int n, n_nodes, node, me; // threads of a node, nodes, the node of this thread and its place among the threads of the node
+    int cut[k_fa_plan_max_threads + 1];   // where the stretches begin; part (r, t, h0 + h) is at (r*neq1 + t)*H + h
+    int bound[k_fa_seen_max_groups + 1];  // with lists: the ranges
+    int owner(int pos) const { return int(std::upper_bound(cut, cut + n + 1, pos) - cut) - 1; }
+};
+
+// The time of a thread, in us: a head of query row t on range r, and reading the rows for them, without and with those of the
+// query row before
+struct fa_plan_costs { double head, first, next; };
+
+inline double fa_plan_heads_us(double head, int n) {
+    return head*(n + k_fa_call_heads*((n + 7)/8))/(1 + k_fa_call_heads/8) + n*k_fa_us_per_part;
+}
+
+// Gives every thread as much as it does in `limit` us; false if that is not all of it
+static bool fa_plan_fill(fa_plan & p, const fa_plan_costs * c, double limit) {
+    const int n_seg = p.R*p.neq1;
+    int seg = 0, h = 0;
+    for (int i = 0; i < p.n; ++i) {
+        p.cut[i] = seg*p.H + h;
+        double room = limit;
+        for (int had = -2; seg < n_seg; ) {
+            const double read = had == seg - 1 && seg%p.neq1 != 0 ? c[seg].next : c[seg].first;
+            int n = room > read ? int(std::min(double(p.H - h), (room - read)/(c[seg].head + k_fa_us_per_part))) : 0;
+            while (n > 0 && fa_plan_heads_us(c[seg].head, n) > room - read) --n;
+            if (n == 0) {
+                if (had != -2) break;
+                n = 1;   // at least something
+            }
+            room -= read + fa_plan_heads_us(c[seg].head, n);
+            h   += n;
+            had  = seg;
+            if (h < p.H) break;
+            h = 0;
+            ++seg;
+        }
+    }
+    p.cut[p.n] = seg*p.H + h;
+    return seg == n_seg;
+}
+
+// The plan of a node in R ranges of rows, with K and V in f16: there a head gets the same bits whatever the heads computed with it are, a
+// quantized cache has other kernels for other numbers of heads. False: the grid without a plan.
+static bool fa_plan_make(fa_plan & p, int type_k, int type_v, int R, bool listed, int n_first, int n_blocks, const ggml_tensor * indexer, const char * mask, int stride_m,
+        size_t row_bytes, bool k_is_v, int Dk, int Dv, int neq1, int neq2, int nek1, int ith, int nth) {
+    const int mode = fa_plan_mode();
+    if (R < 2 || mode == 0 || type_k != GGML_TYPE_F16 || type_v != GGML_TYPE_F16) return false;
+    int n_nodes = mode > 1 ? mode : iqk_amx_nodes(nth);
+    if (nth%n_nodes != 0 || neq2%n_nodes != 0) n_nodes = 1;
+    p.R = R; p.neq1 = neq1; p.n_nodes = n_nodes;
+    p.n    = nth/n_nodes;
+    p.H    = neq2/n_nodes;
+    p.node = ith%n_nodes;
+    p.me   = ith/n_nodes;
+    p.h0   = p.node*p.H;
+    if (p.n > k_fa_plan_max_threads || R*neq1*p.H < p.n) return false;
+
+    fa_plan_costs c[k_fa_seen_max_groups*k_fa_seen_max_q];
+    const double head_us = (Dk + Dv)/k_fa_products_per_us, row_us = k_fa_us_per_row_kb*row_bytes*(k_is_v ? 1 : 2)/1024;
+    if (!listed) {
+        for (int r = 0; r < R; ++r) {
+            const int rows = 32*(int(int64_t(n_blocks)*(r + 1)/R) - int(int64_t(n_blocks)*r/R));
+            for (int t = 0; t < neq1; ++t) c[r*neq1 + t] = { rows*head_us, rows*row_us, 0 };
+        }
+    } else {
+        fa_listed_bounds(R, indexer, n_first, nek1, mask, p.bound);
+        const int n_idx = int(indexer->ne[0]);
+        auto rows = fa_listed_scratch(1, n_idx);
+        for (int t = 0; t < neq1; ++t) {
+            const int n = fa_listed_select((const int32_t *)((const char *)indexer->data + size_t(t)*indexer->nb[1]), n_idx,
+                    mask ? (const uint16_t *)(mask + size_t(t)*stride_m) : nullptr, 0, nek1, rows);
+            int from[k_fa_seen_max_groups + 1] = { n };   // the rows from bound[r] on
+            for (int r = 1; r < R; ++r) for (int i = 0; i < n; ++i) from[r] += rows[i] >= p.bound[r];
+            for (int r = 0; r < R; ++r) {
+                const int own = from[r] - from[r + 1];
+                c[r*neq1 + t] = { 32*((own + 31)/32)*head_us, own*row_us, k_fa_list_repeats*own*row_us };
+            }
+        }
+    }
+    double all = 0, read = 0;
+    const int n_seg = R*neq1;
+    for (int s = 0; s < n_seg; ++s) {
+        read += c[s].first;
+        all  += fa_plan_heads_us(c[s].head, p.H) + c[s].first;
+    }
+    // about as many reads more as there are threads, one at each cut; from there in steps of 2% to the least that will do
+    double limit = std::max(1e-3, (all + (p.n - 1)*read/n_seg)/p.n);
+    if (fa_plan_fill(p, c, limit)) {
+        do limit /= 1.02; while (limit > 1e-4 && fa_plan_fill(p, c, limit));
+        limit *= 1.02;
+        // the same product may round to another plan, or to none
+        while (!fa_plan_fill(p, c, limit)) limit *= 1.02;
+    } else {
+        do limit *= 1.02; while (!fa_plan_fill(p, c, limit));
+    }
+    return true;
+}
+
+std::atomic<long> fa_plan_nodes_done{0};
+
+// Hands out the rows of range r for query row t, with the mask of these rows. Returns how many pieces they are.
+typedef int (*fa_plan_rows_t)(void * ctx, int r, int t, fa_piece * piece);
+
+// Every query row and head of the node, by the threads of the node. a.size_thread is what fa_seen_thread_size() and
+// fa_listed_gather_size() give: here all the parts come first in the work buffer, then what each thread has for itself.
+bool fa_plan_run(const fa_grid_args & a, const fa_plan & p, const iqk_fa_progress & progress, bool listed, fa_plan_rows_t rows_of, void * ctx,
+        char * own) {
+    const int R = p.R, Dv = a.Dv, neq1 = p.neq1, H = p.H;
+    const int stride = Dv + 16;                 // of a part: the sum, then M and S
+    const int most   = fa_seen_heads_cap(a.neq2, a.nth);   // heads of a call
+    auto parts = (float *)((uintptr_t(a.work) + 63) & ~uintptr_t(63));
+    auto part  = [&] (int r, int t, int h) { return parts + ((size_t(r)*neq1 + t)*a.neq2 + p.h0 + h)*stride; };
+    auto slot  = [&] (int place) {
+        return (std::atomic<uint64_t> *)((char *)progress.slots + size_t(place*p.n_nodes + p.node)*IQK_PROGRESS_SLOT_SIZE);
+    };
+    const uint64_t node = uint64_t(progress.node) << 32;
+
+    fa_laps prof(listed ? IQK_FA_LISTED_PHASES : IQK_FA_SEEN_PHASES);
+    fa_piece piece[k_fa_seen_max_pieces];
+    int np = 0, have = -1;
+    const int end = p.cut[p.me + 1];
+    for (int pos = p.cut[p.me]; pos < end; ) {
+        const int seg = pos/H, h = pos%H, r = seg/neq1, t = seg%neq1;
+        const int nq  = std::min(std::min(H - h, end - pos), most);
+        const int rows_are = listed ? seg : r;   // without lists the rows are the same for every query row
+        if (rows_are != have) {
+            np   = rows_of(ctx, r, t, piece);
+            have = rows_are;
+        }
+        prof.lap(0);
+        auto qc = (const float *)(a.q + size_t(t)*a.stride_q + size_t(p.h0 + h)*a.nbq2);
+        const size_t mask_off = listed ? 0 : size_t(t)*a.mask_stride;
+        auto acc = part(r, t, h);
+        if (np == 1) {
+            // straight to its place, M and S next to it
+            auto M = (float *)own, S = M + nq;
+            if (!iqk_flash_attn_impl(a.int_type_k, a.int_type_v, a.Dk, Dv, nq, piece[0].nk, int(a.nbq2), piece[0].stride_k, piece[0].stride_v, 0, stride,
+                        qc, piece[0].k, piece[0].v, piece[0].mask + mask_off, nullptr, 0, a.scale, a.softcap, acc, M, S)) GGML_ABORT("no kernel for this attention");
+            for (int j = 0; j < nq; ++j) { acc[size_t(j)*stride + Dv] = M[j]; acc[size_t(j)*stride + Dv + 1] = S[j]; }
+            prof.lap(1);
+        } else {
+            const size_t size_part = fa_seen_part_size(Dv, nq);
+            for (int i = 0; i < np; ++i) {
+                auto P = (float *)(own + i*size_part);
+                if (!iqk_flash_attn_impl(a.int_type_k, a.int_type_v, a.Dk, Dv, nq, piece[i].nk, int(a.nbq2), piece[i].stride_k, piece[i].stride_v, 0, Dv,
+                            qc, piece[i].k, piece[i].v, piece[i].mask + mask_off, nullptr, 0, a.scale, a.softcap,
+                            P, P + size_t(Dv)*nq, P + size_t(Dv + 1)*nq)) GGML_ABORT("no kernel for this attention");
+            }
+            prof.lap(1);
+            for (int j = 0; j < nq; ++j, acc += stride) {
+                float M = -INFINITY, S = 0;
+                for (int i = 0; i < np; ++i) {
+                    auto P = (const float *)(own + i*size_part);
+                    accumulate_qkv(Dv, M, S, P[size_t(Dv)*nq + j], P[size_t(Dv + 1)*nq + j], acc, P + size_t(j)*Dv);
+                }
+                acc[Dv] = M; acc[Dv + 1] = S;
+            }
+            prof.lap(4);
+        }
+        pos += nq;
+        slot(p.me)->store(node | uint32_t(pos), std::memory_order_release);
+    }
+
+    // The query rows and heads u = t*H + h of which this thread has part u%R, those that are ready first
+    static thread_local std::vector<int> todo;
+    todo.clear();
+    for (int pos = p.cut[p.me]; pos < end; ++pos) {
+        const int u = pos%(neq1*H);
+        if (u%R == pos/(neq1*H)) todo.push_back(u);
+    }
+    uint64_t seen[k_fa_plan_max_threads] = {};
+    auto ready = [&] (int pos) {
+        const int o = p.owner(pos);
+        if (seen[o] < (node | uint32_t(pos + 1))) seen[o] = slot(o)->load(std::memory_order_acquire);
+        return seen[o] >= (node | uint32_t(pos + 1));
+    };
+    for (int idle = 0; !todo.empty(); ) {
+        size_t left = 0;
+        for (const int u : todo) {
+            bool all = true;
+            for (int r = 0; r < R && all; ++r) all = ready(r*neq1*H + u);
+            if (!all) { todo[left++] = u; continue; }
+            prof.lap(3);
+            const int t = u/H, h = u%H;
+            auto acc = a.qkv + (size_t(t)*a.ne1 + p.h0 + h)*a.nb1/sizeof(float);
+            float M = -INFINITY, S = 0;
+            for (int r = 0; r < R; ++r) {
+                // a part lies in the cache of the core that wrote it: the next one is asked for while this one is added
+                if (a.parts_ahead && r + 1 < R) {
+                    const float * next = part(r + 1, t, h);
+                    for (int i = 0; i < stride; i += 16) FA_PREFETCH(next + i);
+                }
+                auto P = part(r, t, h);
+                accumulate_qkv(Dv, M, S, P[Dv], P[Dv + 1], acc, P);
+            }
+            finish_qkv(Dv, M, S, a.sinks ? a.sinks + p.h0 + h : nullptr, acc);
+            prof.lap(4);
+        }
+        if (left < todo.size()) {
+            todo.resize(left);
+            idle = 0;
+        } else if (++idle < 2000) {   // the others are rarely more than some tens of microseconds behind
+#if defined(__x86_64__) || defined(_M_X64)
+            _mm_pause();
+#endif
+        } else {
+#if !defined(_WIN32)
+            sched_yield();
+#endif
+        }
+    }
+    prof.lap(3);
+    if (a.ith == 0) fa_plan_nodes_done.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+// What a thread has for itself in the work buffer: the pieces that are not in one run, then the rows it gathers
+inline char * fa_plan_own(const fa_grid_args & a, size_t size_gather) {
+    const size_t all_parts = size_t(a.nth)*fa_seen_part_size(a.Dv, fa_seen_heads_cap(a.neq2, a.nth)*a.neq1);
+    return (char *)((uintptr_t(a.work) + 63) & ~uintptr_t(63)) + all_parts + size_t(a.ith)*(fa_seen_pieces_size(a.Dv, a.neq1, a.neq2, a.nth) + size_gather);
+}
+
+bool iqk_fa_seen_rows(const fa_grid_args & a, const fa_plan & p, const iqk_fa_progress & progress, int n_runs, const int * first, const int * last,
+        const fa_rows & rows, const char * mask) {
+    struct ctx_t { int R, n_runs; const int * first, * last; const fa_rows & rows; const char * mask; } ctx = { a.R, n_runs, first, last, rows, mask };
+    return fa_plan_run(a, p, progress, false, [] (void * c, int r, int, fa_piece * piece) {
+        const auto & x = *(const ctx_t *)c;
+        return fa_seen_pieces(x.R, r, x.n_runs, x.first, x.last, x.rows, x.mask, piece);
+    }, &ctx, fa_plan_own(a, 0));
+}
+
+bool iqk_fa_listed_rows(const fa_grid_args & a, const fa_plan & p, const iqk_fa_progress & progress, const ggml_tensor * indexer,
+        const fa_rows & rows, size_t row_size_k, size_t row_size_v, const char * mask, int stride_m) {
+    const int n_idx = int(indexer->ne[0]);
+    auto own = fa_plan_own(a, fa_listed_gather_size(n_idx, row_size_k, row_size_v));
+    auto buf = own + fa_seen_pieces_size(a.Dv, a.neq1, a.neq2, a.nth);
+    buf += (64 - (uintptr_t(buf) & 63)) & 63;
+    struct ctx_t { fa_listed L; const int * bound; } ctx = { { (const char *)indexer->data, size_t(indexer->nb[1]), n_idx, mask, size_t(stride_m), &rows,
+        row_size_k, row_size_v, 0, 0, rows.two != nullptr && a.rows_ahead ? std::max(1, fa_env_rows_ahead()) : 0, buf, fa_listed_rows_cap(n_idx) }, p.bound };
+    return fa_plan_run(a, p, progress, true, [] (void * c, int r, int t, fa_piece * piece) {
+        auto & x = *(ctx_t *)c;
+        x.L.lo = x.bound[r];
+        x.L.hi = x.bound[r + 1];
+        return fa_listed_own_rows(&x.L, t, piece[0]) ? 1 : 0;
+    }, &ctx, own);
 }
 
 // What the profile says about the ways above.
@@ -914,6 +1221,9 @@ static bool fa_kernel_available(int type_k, int type_v, int Dk, int Dv) {
     return ok;
 }
 
+extern "C" IQK_API void iqk_fa_plan_enable(int mode) { fa_plan_forced = mode; }
+extern "C" IQK_API long iqk_fa_plan_nodes(void) { return fa_plan_nodes_done.load(std::memory_order_relaxed); }
+
 // The way a node with one K/V head and few query rows takes, and its rows: found by every thread, and by those that ask for the
 // rows in advance.
 struct fa_way {
@@ -921,6 +1231,7 @@ struct fa_way {
     bool listed = false;   // the rows of the lists are gathered, or the runs of blocks are read where they are
     int  n_first = 0;      // rows of the first list in view
     int  n_runs = 0, first[k_fa_seen_max_runs], last[k_fa_seen_max_runs];
+    int  n_blocks() const { int n = 0; for (int i = 0; i < n_runs; ++i) n += last[i] - first[i]; return n; }
 };
 
 static fa_way fa_grid_way(const ggml_tensor * indexer, const char * mask, int stride_m, const iqk_fa_two_parts * two_parts, size_t row_size_k,
@@ -965,18 +1276,27 @@ extern "C" IQK_API bool iqk_fa_ahead_init(struct iqk_fa_ahead * out, const struc
     const char * k0 = (const char *)k->data;
     *out = {};
     out->row_size = row;
+    fa_plan plan;
+    const bool planned = nth > 1 && fa_plan_make(plan, k->type, v->type, w.R, w.listed, w.n_first, w.n_blocks(), indexer, m, stride_m, row, true, Dk, Dk, neq1, q->ne[2], nek1, ith, nth);
+    // the segments of the line, range by range and in it query row by query row, that the thread has a part of
+    const int seg0 = planned ? plan.cut[plan.me]/plan.H : 0, seg1 = planned ? (plan.cut[plan.me + 1] + plan.H - 1)/plan.H : 0;
     if (!w.listed) {
         const fa_rows rows = { two ? nullptr : k0, two ? nullptr : k0, int(k->nb[1]), int(k->nb[1]), two };
-        fa_piece piece[k_fa_seen_max_pieces];
-        static_assert(k_fa_seen_max_pieces <= IQK_FA_AHEAD_PIECES, "IQK_FA_AHEAD_PIECES");
-        out->n_pieces = fa_seen_pieces(w.R, ith%w.R, w.n_runs, w.first, w.last, rows, m, piece);
-        for (int i = 0; i < out->n_pieces; ++i) out->piece[i] = { piece[i].k, piece[i].stride_k, piece[i].nk };
+        auto add = [&] (int r) {
+            fa_piece piece[k_fa_seen_max_pieces];
+            const int n = fa_seen_pieces(w.R, r, w.n_runs, w.first, w.last, rows, m, piece);
+            for (int i = 0; i < n && out->n_pieces < IQK_FA_AHEAD_PIECES; ++i) out->piece[out->n_pieces++] = { piece[i].k, piece[i].stride_k, piece[i].nk };
+        };
+        if (planned) {
+            for (int s = seg0; s < seg1; ++s) if (s == seg0 || s%neq1 == 0) add(s/neq1);
+        } else {
+            add(ith%w.R);
+        }
         return out->n_pieces > 0;
     }
     out->lists    = (const char *)indexer->data;
     out->stride_l = indexer->nb[1];
     out->n_idx    = int(indexer->ne[0]);
-    out->n_lists  = neq1;
     out->mask     = m;
     out->stride_m = stride_m;
     if (two) {
@@ -984,8 +1304,16 @@ extern "C" IQK_API bool iqk_fa_ahead_init(struct iqk_fa_ahead * out, const struc
     } else {
         out->parts = { k0, long(k->nb[1]), INT32_MAX, nullptr, 0 };
     }
-    fa_listed_range(w.R, ith%w.R, indexer, w.n_first, nek1, m, out->lo, out->hi);
-    return true;
+    if (planned) {
+        for (int s = seg0; s < seg1 && out->n_visits < IQK_FA_AHEAD_VISITS; ++s) {
+            out->visit[out->n_visits++] = { s%neq1, plan.bound[s/neq1], plan.bound[s/neq1 + 1] };
+        }
+    } else {
+        int bound[k_fa_seen_max_groups + 1];
+        fa_listed_bounds(w.R, indexer, w.n_first, nek1, m, bound);
+        for (int t = 0; t < neq1; ++t) out->visit[out->n_visits++] = { t, bound[ith%w.R], bound[ith%w.R + 1] };
+    }
+    return out->n_visits > 0;
 }
 
 extern "C" IQK_API const char * iqk_fa_ahead_next(struct iqk_fa_ahead * s) {
@@ -996,12 +1324,13 @@ extern "C" IQK_API const char * iqk_fa_ahead_next(struct iqk_fa_ahead * s) {
         }
         return nullptr;
     }
-    for (; s->t < s->n_lists; ++s->t, s->i = 0) {
-        auto id = (const int32_t *)(s->lists + size_t(s->t)*s->stride_l);
-        auto m  = s->mask ? (const uint16_t *)(s->mask + size_t(s->t)*s->stride_m) : nullptr;
+    for (; s->t < s->n_visits; ++s->t, s->i = 0) {
+        const auto & v = s->visit[s->t];
+        auto id = (const int32_t *)(s->lists + size_t(v.list)*s->stride_l);
+        auto m  = s->mask ? (const uint16_t *)(s->mask + size_t(v.list)*s->stride_m) : nullptr;
         while (s->i < s->n_idx) {
             const int row = id[s->i++];
-            if (!fa_listed_in_view(row, m, s->lo, s->hi)) continue;
+            if (!fa_listed_in_view(row, m, v.lo, v.hi)) continue;
             return row < s->parts.n0 ? (const char *)s->parts.k0 + size_t(row)*s->parts.stride0
                                      : (const char *)s->parts.k1 + size_t(row - s->parts.n0)*s->parts.stride1;
         }
@@ -1054,7 +1383,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                             float       * qkv,      // v*softmax(scale*(k*q))
                             [[maybe_unused]] void * work_buffer_in, [[maybe_unused]] barrier_t barrier, [[maybe_unused]] void * barrier_data,
                             int ith, int nth, int n_swa, [[maybe_unused]] ggml_tensor * indexer,
-                            const iqk_fa_two_parts * two_parts, const struct iqk_fa_rows * rows_fn) {
+                            const iqk_fa_two_parts * two_parts, const struct iqk_fa_rows * rows_fn, const struct iqk_fa_progress * progress) {
 
     if (type_q != 0 || type_mask != 1 || max_bias > 0) return false;
 
@@ -1097,7 +1426,13 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
             a.rows_ahead  = fa_env_row_groups() < 0 ? a.parts_ahead : fa_env_rows_ahead() > 0;
             if (w.listed) a.size_thread += fa_listed_gather_size(int(indexer->ne[0]), row_size_k, row_size_v);
             const uint64_t t0 = ith == 0 ? fa_now_ns() : 0;
-            const bool ok = w.listed ?
+            a.mask_stride = stride_m;
+            fa_plan plan;
+            const bool planned = progress && progress->slots && fa_plan_make(plan, int_type_k_in, int_type_v, w.R, w.listed, w.n_first, w.n_blocks(), indexer, (const char *)mask, stride_m,
+                    row_size_k, rows.k_is_v(), Dk, Dv, neq1, neq2, nek1, ith, nth);
+            const bool ok = planned ? w.listed ?
+                iqk_fa_listed_rows(a, plan, *progress, indexer, rows, row_size_k, row_size_v, (const char *)mask, stride_m) :
+                iqk_fa_seen_rows(a, plan, *progress, w.n_runs, w.first, w.last, rows, (const char *)mask) : w.listed ?
                 iqk_fa_listed_rows(a, indexer, w.n_first, nek1, rows, row_size_k, row_size_v, (const char *)mask, stride_m) :
                 iqk_fa_seen_rows(a, w.n_runs, w.first, w.last, rows, (const char *)mask, stride_m);
             if (ith == 0) {
@@ -1646,7 +1981,8 @@ bool iqk_flash_attn_noalibi([[maybe_unused]] int type_q, [[maybe_unused]] int ty
                             [[maybe_unused]] float       * qkv,      // v*softmax(scale*(k*q))
                             [[maybe_unused]] void * work_buffer, [[maybe_unused]] barrier_t barrier, [[maybe_unused]] void * barrier_data,
                             [[maybe_unused]] int ith, [[maybe_unused]] int nth, [[maybe_unused]] int n_swa, [[maybe_unused]] ggml_tensor * indexer,
-                            [[maybe_unused]] const iqk_fa_two_parts * two_parts, [[maybe_unused]] const struct iqk_fa_rows * rows) {
+                            [[maybe_unused]] const iqk_fa_two_parts * two_parts, [[maybe_unused]] const struct iqk_fa_rows * rows,
+                            [[maybe_unused]] const struct iqk_fa_progress * progress) {
     return false;
 }
 
@@ -1657,6 +1993,8 @@ bool iqk_fa_through_tiles(const struct ggml_tensor *) {
 extern "C" IQK_API void iqk_fa_report(void) {}
 extern "C" IQK_API long long iqk_fa_batch_rows(int) { return 0; }
 extern "C" IQK_API void iqk_fa_skip_enable(int) {}
+extern "C" IQK_API void iqk_fa_plan_enable(int) {}
+extern "C" IQK_API long iqk_fa_plan_nodes(void) { return 0; }
 extern "C" IQK_API bool iqk_fa_ahead_init(struct iqk_fa_ahead *, const struct ggml_tensor *, const struct iqk_fa_two_parts *, int, int) { return false; }
 extern "C" IQK_API const char * iqk_fa_ahead_next(struct iqk_fa_ahead *) { return nullptr; }
 

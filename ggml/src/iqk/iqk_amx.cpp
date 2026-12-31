@@ -206,11 +206,21 @@ int tiles_ahead() {
 constexpr size_t k_stream_from = (size_t)64 << 20;
 std::atomic<int> g_stream{-1};
 thread_local size_t t_result_bytes = 0;
+std::atomic<long long> g_streamed{0};
+thread_local long long t_streamed = 0;   // of this thread, until it is done with its part
 
-bool streams() {
+int stream_mode() {
     static const int env_mode = [] { const char * env = getenv("GGML_AMX_STREAM"); return env ? atoi(env) : 0; }();
-    const int set = g_stream.load(std::memory_order_relaxed), mode = set >= 0 ? set : env_mode;
+    const int set = g_stream.load(std::memory_order_relaxed);
+    return set >= 0 ? set : env_mode;
+}
+bool streams() {
+    const int mode = stream_mode();
     return mode > 0 && (mode > 1 || t_result_bytes >= k_stream_from);
+}
+void count_streamed() {
+    g_streamed.fetch_add(t_streamed, std::memory_order_relaxed);
+    t_streamed = 0;
 }
 
 constexpr int k_expert_tokens = 16;   // tokens of an expert from which on it goes through the tiles
@@ -306,9 +316,10 @@ const char * const k_phase_names[IQK_AMX_N_PHASES] = {
     "weights as tiles", "tokens as tiles", "products", "activation and result",
     "weights as tiles", "tokens packed", "products",
     "keys as tiles", "products and sums", "rows chosen",
-    "keys as tiles", "products and sums", "rows chosen, and the wait for the other threads",
-    "rows of the lists gathered", "scores and softmax", "sums", "wait for the other groups of rows", "parts put together",
-    "rows in view found", "scores and softmax", "sums", "wait for the other groups of rows", "parts put together" };
+    "keys as tiles", "products and sums", "wait for the scores of the other threads", "scores counted, rows written",
+    "undecided rows computed again", "wait for the counts of the other threads",
+    "rows of the lists gathered", "scores and softmax", "sums", "wait for the parts of the others", "parts put together",
+    "rows in view found", "scores and softmax", "sums", "wait for the parts of the others", "parts put together" };
 struct PhaseKind { int first, end; const char * what, * unit; bool tiles = true; const char * more = ""; };
 const PhaseKind k_phase_kinds[] = {
     { IQK_AMX_ATTN_PHASES,   IQK_AMX_EXPERT_PHASES, "attention of a batch",              "us, a token in a layer" },
@@ -771,6 +782,7 @@ void product_by_plan(long x0, long x1, const int * lots, long n_lots, long ny, l
                         const char * next = u + 1 < nu ? w1 + (size_t)nb*1024 : final ? w : w + (size_t)1024*(b0 + n1);
                         product_packed(packed + (size_t)2048*b0, w0, w1, n1, from, from == c ? stride_C : 32, to, to == c ? stride_C : 32, ahead, next);
                         if (streamed) {
+                            t_streamed += 4096;
                             for (int i = 0; i < 32; ++i) {
                                 _mm512_stream_ps(c + (size_t)i*stride_C, _mm512_load_ps(ac + 32*i));
                                 _mm512_stream_ps(c + (size_t)i*stride_C + 16, _mm512_load_ps(ac + 32*i + 16));
@@ -785,6 +797,7 @@ void product_by_plan(long x0, long x1, const int * lots, long n_lots, long ny, l
         }
     }
     if (past_caches) _mm_sfence();
+    if (past_caches) count_streamed();
     if (prof) iqk_amx_phases_add(IQK_AMX_MUL_PHASES, ticks, 3, 32*n_lots);
 }
 
@@ -1284,7 +1297,11 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
         cur = 1 - cur;
     }
     _tile_release();
-    if (past_caches) _mm_sfence();
+    if (past_caches) {
+        _mm_sfence();
+        t_streamed += (long long)n_tok*nq*D*2;
+        count_streamed();
+    }
     count_rows(n_listed, n_converted);
     if (prof) iqk_amx_phases_add(IQK_AMX_ATTN_PHASES, ticks, 7, n_tok);
 }
@@ -2077,6 +2094,7 @@ void iqk_amx_experts16_product(int n, int n_units, const void * const * weights,
 void iqk_amx_store_row(const float * from, float * to, int n, int stream) {
     if (stream && ((uintptr_t)to & 63) == 0) {
         for (int i = 0; i < n; i += 16) _mm512_stream_ps(to + i, _mm512_loadu_ps(from + i));
+        t_streamed += n*sizeof(float);
     } else {
         for (int i = 0; i < n; i += 16) _mm512_storeu_ps(to + i, _mm512_loadu_ps(from + i));
     }
@@ -2084,6 +2102,7 @@ void iqk_amx_store_row(const float * from, float * to, int n, int stream) {
 
 void iqk_amx_stream_end(void) {
     _mm_sfence();
+    count_streamed();
 }
 
 #pragma GCC pop_options
@@ -2098,6 +2117,10 @@ void iqk_amx_result_bytes(size_t bytes) {
 
 int iqk_amx_streams(void) {
     return streams();
+}
+
+long long iqk_amx_streamed(void) {
+    return g_streamed.load(std::memory_order_relaxed);
 }
 
 long iqk_amx_experts16_size(int n) {
@@ -2155,6 +2178,9 @@ void iqk_amx_phases_report(void) {
         }
         fprintf(stderr, "ggml_profile: %10.3f  100.0%%  all\n", us*all/tokens);
     }
+    if (stream_mode() > 0) {
+        fprintf(stderr, "ggml_profile:\nggml_profile: results of the batches written past the caches (GGML_AMX_STREAM): %.1f GB\n", 1e-9*iqk_amx_streamed());
+    }
 }
 
 long iqk_amx_experts_weights_size(int n, int n_rows) {
@@ -2176,6 +2202,10 @@ void iqk_amx_enable(int on) {
 void iqk_amx_thread_nodes(int nth, int n_nodes) {
     t_nodes.nth     = nth;
     t_nodes.n_nodes = n_nodes;
+}
+
+int iqk_amx_nodes(int nth) {
+    return nodes_of(nth);
 }
 
 int iqk_amx_thread_rank(int ith, int nth) {
@@ -2313,6 +2343,7 @@ int  iqk_amx_wanted(int, long, long, long) { return 0; }
 void iqk_amx_enable(int) {}
 void iqk_amx_mul_mode(int) {}
 void iqk_amx_thread_nodes(int, int) {}
+int  iqk_amx_nodes(int) { return 1; }
 int  iqk_amx_thread_rank(int ith, int) { return ith; }
 void iqk_amx_token_order(long, int, int, int *) {}
 void iqk_amx_from_float(const float *, void *, int64_t) {}
@@ -2357,6 +2388,7 @@ void   iqk_amx_result_bytes(size_t) {}
 int    iqk_amx_streams(void) { return 0; }
 void   iqk_amx_store_row(const float * from, float * to, int n, int) { memcpy(to, from, n*sizeof(float)); }
 void   iqk_amx_stream_end(void) {}
+long long iqk_amx_streamed(void) { return 0; }
 int    iqk_amx_results16(void) { return 0; }
 void   iqk_amx_results16_enable(int) {}
 char * iqk_amx_buffer(size_t) { return nullptr; }

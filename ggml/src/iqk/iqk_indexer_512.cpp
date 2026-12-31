@@ -31,6 +31,10 @@
 // product alone comes first: it is off by 0.3% of the largest score that the row could have, and that rules most rows out. In a
 // batch those that are left get the three products, then the few that are still undecided the exact score; with few tokens they
 // get the exact score at once. GGML_INDEXER_ROUGH=0: the three products for every row, as up to rhel8-b5489.
+//
+// With fewer tokens than threads, the rows are cut among the threads so that each has as much to compute (see idx512_share): where
+// the tokens keep only some blocks of rows, those are not spread evenly over the cache, and with as many rows for every thread all
+// of them waited for the one with the most. GGML_INDEXER_SHARES=0: as many rows for every thread, as up to rhel8-b5497.
 
 #include "iqk_indexer_512.h"
 #include "iqk_amx.h"
@@ -49,6 +53,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace {
 
@@ -88,6 +93,11 @@ inline bool idx512_rough_enabled() {
     static const bool on = [] { const char * e = getenv("GGML_INDEXER_ROUGH"); return !(e && e[0] == '0'); }();
     const int forced = idx512_rough_forced.load(std::memory_order_relaxed);
     return forced < 0 ? on : forced != 0;
+}
+
+inline bool idx512_shares_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_INDEXER_SHARES"); return !(e && e[0] == '0'); }();
+    return on;
 }
 
 // With the tiles: the score of a row of norm n is within e*n + a of that of the AVX-512 kernel. For a rough score n is not the
@@ -225,7 +235,7 @@ bool idx512_make_plan(const struct ggml_tensor * dst, int nth, idx512_plan & p) 
     p.off_group = off; off += idx512_pad(sizeof(float)*(p.n_b + 16));
     p.off_kept  = off; off += idx512_pad(sizeof(uint32_t)*((p.n_b + 31)/32));
     p.off_score = off; off += p.batch ? idx512_pad(sizeof(float)*p.tile*p.n_kv) : 0;
-    p.off_bk    = off; off += idx512_pad(sizeof(uint32_t)*(p.amx && p.par ? p.n_tok : p.tile)*p.bk_words);
+    p.off_bk    = off; off += idx512_pad(sizeof(uint32_t)*(p.batch ? p.tile : p.n_tok)*p.bk_words);
     p.off_cut   = off; off += p.par ? idx512_pad(sizeof(idx512_cut)*p.n_tok) : 0;
     if (p.amx) {
         const size_t nt = p.par ? p.n_tok : p.tile;
@@ -396,6 +406,85 @@ inline uint32_t idx512_kept_rows(const idx512_plan & p, const uint32_t * bits, i
         rows |= kept((ik + r)/block) << r;
     }
     return rows;
+}
+
+// The units of rows [u0, u1) of thread ith, for tokens that all the threads compute together: every thread gets as much to do, by an
+// estimate that every thread makes alike. A unit has its keys to be converted if a token looks at it, then the products of each
+// token that does, and whatever the tokens look at, their scores are gone through a few times to choose among them. bits: the
+// blocks that each token keeps, idx512_block_bits() for all of them, if they do not look at all the rows.
+struct idx512_share_words {
+    const idx512_plan & p;
+    const uint32_t * bits;
+    int per_block;         // units of a block, or 1 with several blocks in a unit
+    int in_unit;           // blocks in a unit, or 1
+    uint32_t first;        // the bit of the first block of every unit in a word
+    // units of a word of the bitmap: with 32 blocks of b rows, b
+    int units() const { return p.bk_block; }
+    uint32_t looked_at(int t, int w) const {
+        uint32_t x = bits[(size_t) t*p.bk_words + w];
+        for (int s = 1; s < in_unit; s *= 2) x |= x >> s;
+        return x & first;
+    }
+};
+constexpr int64_t k_share_keys = 16, k_share_token = 7, k_share_row = 1;   // measured per unit: about 2, 0.8 and 0.15 us (rhel8-b5497)
+
+void idx512_share(const idx512_plan & p, const struct ggml_tensor * m, const uint32_t * bits, int ith, int nth, int & u0, int & u1) {
+    const int n_unit = p.n_kv/k_unit;
+    u0 = (int)((int64_t) n_unit*ith/nth);
+    u1 = (int)((int64_t) n_unit*(ith + 1)/nth);
+    if (!idx512_shares_enabled() || m->type != GGML_TYPE_I32) return;
+    const int64_t row = k_share_row*p.n_tok;
+    if (!p.bk) {
+        // the rows up to the last one in view
+        int n_visible = 0;
+        for (int t = 0; t < p.n_tok; ++t) n_visible = std::max(n_visible, *(const int32_t *)((const char *) m->data + (size_t) t*m->nb[1]));
+        const int64_t seen = std::min<int64_t>(n_unit, ((int64_t) std::max(0, n_visible) + k_unit - 1)/k_unit);
+        const int64_t full = k_share_keys + k_share_token*p.n_tok + row, all = seen*full + (n_unit - seen)*row;
+        auto cut = [&](int i) {
+            const int64_t want = all*i/nth;
+            return (int) (want <= seen*full ? (want + full - 1)/full : seen + (want - seen*full + row - 1)/row);
+        };
+        u0 = cut(ith);
+        u1 = cut(ith + 1);
+        return;
+    }
+    const int b = p.bk_block;
+    if ((b & (b - 1)) != 0) return;   // blocks that do not go with the units
+    const idx512_share_words s = { p, bits, std::max(1, b/k_unit), std::max(1, k_unit/b),
+        b >= k_unit ? 0xffffffffu : b == 16 ? 0x55555555u : b == 8 ? 0x11111111u : b == 4 ? 0x01010101u : b == 2 ? 0x00010001u : 1u };
+    auto word = [&](int w) {
+        uint32_t any = 0;
+        int64_t  tokens = 0;
+        for (int t = 0; t < p.n_tok; ++t) {
+            const uint32_t x = s.looked_at(t, w);
+            any    |= x;
+            tokens += __builtin_popcount(x);
+        }
+        return s.per_block*(k_share_keys*__builtin_popcount(any) + k_share_token*tokens) + row*std::min(s.units(), n_unit - w*s.units());
+    };
+    const int n_word = (n_unit + s.units() - 1)/s.units();
+    int64_t all = 0;
+    for (int w = 0; w < n_word; ++w) all += word(w);
+    // the first unit with so much before it
+    const int64_t want[2] = { all*ith/nth, all*(ith + 1)/nth };
+    int * const out[2] = { &u0, &u1 };
+    int64_t before = 0;
+    int k = 0;
+    for (int w = 0; w < n_word && k < 2; ++w) {
+        const int64_t here = word(w);
+        while (k < 2 && want[k] <= before + here) {
+            int u = w*s.units();
+            for (int64_t sum = before; sum < want[k]; ++u) {
+                const int bit = u % s.units()/s.per_block*s.in_unit;
+                int looking = 0;
+                for (int t = 0; t < p.n_tok; ++t) looking += s.looked_at(t, w) >> bit & 1;
+                sum += (looking ? k_share_keys : 0) + k_share_token*looking + row;
+            }
+            *out[k++] = std::min(u, n_unit);   // the last block may have fewer rows than the others
+        }
+        before += here;
+    }
+    for (; k < 2; ++k) *out[k] = n_unit;
 }
 
 // The mask of the rows ik .. ik+31 of token iq into s. False when it hides them all: their scores are -inf
@@ -741,6 +830,26 @@ inline int idx512_list(int n, const float * score, const float * norm, float cut
     return n_out;
 }
 
+// The n scores that are at least cut, with their places i0 + j: ls and lr have room for cap + 32. Returns how many there are, or
+// cap + 1 if they are more than cap.
+inline int idx512_at_least(int n, int i0, const float * score, float cut, int cap, float * ls, int32_t * lr) {
+    const __m512 c = _mm512_set1_ps(cut);
+    __m512i idx = _mm512_add_epi32(_mm512_set1_epi32(i0), _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15));
+    int n_out = 0;
+    for (int j = 0; j < n; j += 16) {
+        const __m512 s = _mm512_loadu_ps(score + j);   // n is a multiple of 32
+        const __mmask16 in = _mm512_cmp_ps_mask(s, c, _CMP_GE_OQ);
+        if (in) {
+            _mm512_storeu_ps(ls + n_out, _mm512_maskz_compress_ps(in, s));
+            _mm512_storeu_si512((void *)(lr + n_out), _mm512_maskz_compress_epi32(in, idx));
+            n_out += __builtin_popcount((unsigned) in);
+            if (n_out > cap) return cap + 1;
+        }
+        idx = _mm512_add_epi32(idx, _mm512_set1_epi32(16));
+    }
+    return n_out;
+}
+
 // A score that a little more than n_top of the n are likely to reach, from 4096 of them; -infinity for no idea
 inline float idx512_guess(int n, int n_top, const float * score, float * sample, uint32_t * keys) {
     constexpr int m = 4096;
@@ -985,9 +1094,28 @@ struct idx512_par {
     void      * barrier_data;
     int         ith, nth;
     int         turn;      // the buffer of the next exchange: the same one for every thread
+    uint64_t  * ticks;     // for the profile, or NULL: of the clock, by phase
+    uint64_t    last;
 
     uint32_t * next(const idx512_plan & p) { return cnt + (size_t) (turn++ & 1)*k_cnt*p.n_tok*nth; }
-    void       wait() { barrier(barrier_data); }
+    void lap(int phase) {
+        if (!ticks) return;
+        const uint64_t now = __builtin_ia32_rdtsc();
+        ticks[phase] += now - last;
+        last = now;
+    }
+    void wait() {
+        lap(3);
+        barrier(barrier_data);
+        lap(5);
+    }
+};
+
+// The values of a token that can still be among the highest, and their places: what the last rounds go through
+struct idx512_short {
+    int             n;     // -1: all the values of the thread
+    const float   * x;
+    const int32_t * at;
 };
 
 // The cut of every token for the n_top highest of its n values (n > n_top), the threads sharing the values:
@@ -1001,14 +1129,18 @@ struct idx512_par {
 // are none), and the places are known once the last of the 8 is done. If the counts of round0 say that the cut is
 // not where thr puts it, every thread sees it and all of them start again from the first round: whatever thr was,
 // there are n_top places.
+//
+// few[iq], if few is not NULL and that is not -1 values: what has to be counted for token iq instead of all of the thread's. What
+// is left out is under a value that n_top values reach, so the counts from there on are what they were, and the others at least n_top.
 void idx512_par_cut(const idx512_plan & p, idx512_par & t, const float * xs, size_t x_stride, int n_top, int i0, int i1,
-        idx512_cut * cut, int round0, int round1) {
+        idx512_cut * cut, int round0, int round1, const idx512_short * few = nullptr) {
     const int ith = t.ith, nth = t.nth;
     for (int round = round0; round < round1; ++round) {
         const int shift = 28 - 4*round;
         uint32_t * buf = t.next(p);
         for (int iq = 0; iq < p.n_tok; ++iq) {
-            idx512_count_digits(xs + (size_t) iq*x_stride + i0, i1 - i0, cut[iq].thr, shift,
+            const bool all = !few || few[iq].n < 0;
+            idx512_count_digits(all ? xs + (size_t) iq*x_stride + i0 : few[iq].x, all ? i1 - i0 : few[iq].n, cut[iq].thr, shift,
                     buf + ((size_t) iq*nth + ith)*k_cnt);
         }
         t.wait();
@@ -1077,6 +1209,35 @@ inline void idx512_par_write(const float * x, int i0, int i1, const idx512_cut &
     }
 }
 
+// The same for n values x and nothing to be told: value j is at at[j], or at i0 + j if at is NULL
+inline void idx512_par_write(const float * x, int n, int i0, const int32_t * at, const idx512_cut & cut, int32_t * out) {
+    int pos_over = cut.over_before;
+    int pos_eq   = cut.n_over + cut.eq_before;
+    int eq_left  = cut.n_at - cut.eq_before;
+    const __m512i thr = _mm512_set1_epi32((int) cut.thr);
+    __m512i idx = _mm512_add_epi32(_mm512_set1_epi32(i0), _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15));
+    for (int j = 0; j < n; j += 16) {
+        const __mmask16 valid = n - j >= 16 ? (__mmask16) 0xffff : (__mmask16) ((1u << (n - j)) - 1);
+        const __m512i key  = idx512_key(_mm512_maskz_loadu_ps(valid, x + j));
+        const __mmask16 over = _mm512_mask_cmpgt_epu32_mask(valid, key, thr);
+        __mmask16 at_it = eq_left > 0 ? _mm512_mask_cmpeq_epi32_mask(valid, key, thr) : (__mmask16) 0;
+        if (over | at_it) {
+            const __m512i place = at ? _mm512_maskz_loadu_epi32(valid, at + j) : idx;
+            // the places next to these belong to the other threads
+            _mm512_mask_compressstoreu_epi32(out + pos_over, over, place);
+            pos_over += __builtin_popcount((unsigned) over);
+            if (at_it) {
+                // the first ones at the cut, eq_left > 0 of them; for the threads before this one there may have been enough
+                while (__builtin_popcount((unsigned) at_it) > eq_left) at_it &= (__mmask16) ~(0x80000000u >> __builtin_clz((unsigned) at_it));
+                _mm512_mask_compressstoreu_epi32(out + pos_eq, at_it, place);
+                pos_eq  += __builtin_popcount((unsigned) at_it);
+                eq_left -= __builtin_popcount((unsigned) at_it);
+            }
+        }
+        idx = _mm512_add_epi32(idx, _mm512_set1_epi32(16));
+    }
+}
+
 // The scores of the tiles of every token, exact where they decide which are the n_top highest of its n values:
 // L and U (see "The rows to compute again") are agreed on by the threads, after a cut in k_rough_rounds rounds, and
 // each thread mends the values it has. mend(iq, L, U) does that. Returns the round the exact cut can start at, with
@@ -1105,7 +1266,9 @@ int idx512_par_mend(const idx512_plan & p, idx512_par & t, const float * xs, siz
             U = std::max(U, lim[1]);
         }
         // fewer values in view than wanted: L is -infinity, and every one of them is taken as it is
+        t.lap(3);
         if (L > -INFINITY) mend(iq, L, U);
+        t.lap(4);
         // the four-bit digits that the keys of L and U, zeros of either sign apart, have in common
         const uint32_t kl = L == 0 ? idx512_key1(-0.0f) : idx512_key1(L), ku = U == 0 ? idx512_key1(0.0f) : idx512_key1(U);
         cut[iq].thr = kl;
@@ -1126,11 +1289,15 @@ void idx512_par_finish(const idx512_plan & p, struct ggml_tensor * dst, float * 
     auto tmp  = (int32_t    *)(slice + p.off_tmp);
     auto keys = (uint32_t   *)(slice + p.off_keys);
     auto ids_of = [dst](int iq) { return (int32_t *)((char *) dst->data + (size_t) iq*dst->nb[1]); };
-    auto no_mark = [](int, bool) {};
 
-    // the cut for the n_top highest rows of every token
-    auto cut_rows = [&](int n_top) {
+    // the n_top highest rows of every token, to out(token)
+    auto choose_rows = [&](int n_top, auto && out) {
         int round0 = 0;
+        // for up to 32 tokens, the rows that can still be among the highest: far fewer than the thread has
+        constexpr int k_max_few = 32;
+        idx512_short few[k_max_few];
+        for (auto & f : few) f = { -1, nullptr, nullptr };
+        int n_few = 0;
         if (c) {
             round0 = idx512_par_mend(p, t, scores, p.n_kv, c->norm, c, n_top, r0, r1, cut, [&](int iq, float L, float U) {
                 float * x = scores + (size_t) iq*p.n_kv + r0;
@@ -1139,18 +1306,31 @@ void idx512_par_finish(const idx512_plan & p, struct ggml_tensor * dst, float * 
                 for (int j = 0; j < n; ++j) tmp[j] += r0;
                 c[iq].have_qt = false;   // one place for the queries of all the tokens
                 idx512_mend_rows(p, c[iq], tmp, n, [&](int j, float v) { x[tmp[j] - r0] = v; });
+                // n_top rows or more have a score of L at least, and so has every row that is taken
+                if (iq < k_max_few && n_few < p.n_list) {
+                    auto ls = (float   *)(slice + p.off_ls) + n_few;
+                    auto lr = (int32_t *)(slice + p.off_lr) + n_few;
+                    const int cap = p.n_list - n_few, n_in = idx512_at_least(r1 - r0, r0, x, L, cap, ls, lr);
+                    if (n_in <= cap) {
+                        few[iq] = { n_in, ls, lr };
+                        n_few  += n_in;
+                    }
+                }
             });
         } else {
             for (int iq = 0; iq < p.n_tok; ++iq) cut[iq].thr = 0;
         }
-        idx512_par_cut(p, t, scores, p.n_kv, n_top, r0, r1, cut, round0, 8);
+        idx512_par_cut(p, t, scores, p.n_kv, n_top, r0, r1, cut, round0, 8, p.n_tok <= k_max_few ? few : nullptr);
+        for (int iq = 0; iq < p.n_tok; ++iq) {
+            const idx512_short f = iq < k_max_few && p.n_tok <= k_max_few ? few[iq] : idx512_short{ -1, nullptr, nullptr };
+            if (f.n >= 0) idx512_par_write(f.x, f.n, 0, f.at, cut[iq], out(iq));
+            else          idx512_par_write(scores + (size_t) iq*p.n_kv + r0, r1 - r0, r0, nullptr, cut[iq], out(iq));
+        }
+        t.lap(3);
     };
 
     if (p.group_size == 0) {
-        cut_rows(p.n_top);
-        for (int iq = 0; iq < p.n_tok; ++iq) {
-            idx512_par_write(scores + (size_t) iq*p.n_kv, r0, r1, cut[iq], ids_of(iq), no_mark);
-        }
+        choose_rows(p.n_top, ids_of);
         return;
     }
 
@@ -1220,14 +1400,13 @@ void idx512_par_finish(const idx512_plan & p, struct ggml_tensor * dst, float * 
         }
         return;
     }
-    cut_rows(p.n_top_out);
-    for (int iq = 0; iq < p.n_tok; ++iq) {
-        idx512_par_write(scores + (size_t) iq*p.n_kv, r0, r1, cut[iq], rows_of(iq), no_mark);
-    }
+    choose_rows(p.n_top_out, rows_of);
 }
 
 // The scores of the units [u0, u1) of rows for a token, all from the AVX-512 kernel, into score[0 .. n_kv)
-void idx512_score_token(const idx512_plan & p, const struct ggml_tensor * dst, int iq, int u0, int u1, float * score, char * slice) {
+// kept_blocks: idx512_block_bits() of the token, or NULL
+void idx512_score_token(const idx512_plan & p, const struct ggml_tensor * dst, int iq, int u0, int u1, float * score, char * slice,
+        const uint32_t * kept_blocks = nullptr) {
     auto k = dst->src[0];
     auto q = dst->src[1];
     auto w = dst->src[2];
@@ -1235,10 +1414,11 @@ void idx512_score_token(const idx512_plan & p, const struct ggml_tensor * dst, i
     auto qt   = (float *)(slice + p.off_qt);
     auto wt   = (float *)(slice + p.off_w);
     auto kf   = (float *)(slice + p.off_kf);
-    auto bits = (uint32_t *)(slice + p.off_bk);
+    const uint32_t * bits = kept_blocks;
     bool have_token = false;
-    if (p.bk && u1 > u0) {
-        idx512_block_bits(p, iq, bits);
+    if (p.bk && !kept_blocks && u1 > u0) {
+        idx512_block_bits(p, iq, (uint32_t *)(slice + p.off_bk));
+        bits = (const uint32_t *)(slice + p.off_bk);
     }
     for (int u = u0; u < u1; ++u) {
         const int ik = u*k_unit;
@@ -1259,9 +1439,10 @@ void idx512_score_token(const idx512_plan & p, const struct ggml_tensor * dst, i
 // The scores of the units [u0, u1) of rows from the tiles, for the nt tokens tok[]: scores + t*n_kv for tok[t].
 // c[t] is made ready for the finish. False if the scores of a token are not to be used, c[t].tok.usable then says
 // which: what the bound rests on does not hold for the values of the token, or for a key.
-// ticks: of the clock, for the profile: the keys, then the products and sums.
+// ticks: of the clock, for the profile: the keys, then the products and sums. have_blocks: the blocks that the tokens keep are
+// already in the slice.
 bool idx512_amx_score(const idx512_plan & p, const struct ggml_tensor * dst, const int * tok, int nt, int u0, int u1,
-        float * scores, char * slice, idx512_mend * c, uint64_t * ticks) {
+        float * scores, char * slice, idx512_mend * c, uint64_t * ticks, bool have_blocks = false) {
     auto k = dst->src[0];
     auto q = dst->src[1];
     auto w = dst->src[2];
@@ -1295,7 +1476,7 @@ bool idx512_amx_score(const idx512_plan & p, const struct ggml_tensor * dst, con
         std::memcpy(aw(t), c[t].w, sizeof(float)*p.n_head);
     }
     // the rows of the blocks that a token does not keep are out of its view
-    if (p.bk) {
+    if (p.bk && !have_blocks) {
         for (int t = 0; t < nt; ++t) idx512_block_bits(p, tok[t], bits + (size_t) t*p.bk_words);
     }
     float max_norm = 0;
@@ -1459,35 +1640,40 @@ void iqk_indexer512(struct ggml_tensor * dst, void * work_buffer, barrier_t barr
 
     // fewer tokens than threads: this thread takes a part of the rows, for every token
     auto scores = (float *) work_buffer;
-    const int n_unit = p.n_kv/k_unit;
-    const int u0 = (int)((int64_t) n_unit*ith/nth);
-    const int u1 = (int)((int64_t) n_unit*(ith + 1)/nth);
-    idx512_par shared = { (uint32_t *)((char *) work_buffer + p.off_sh_cnt), barrier, barrier_data, ith, nth, 0 };
+    auto blocks = (uint32_t *)(slice + p.off_bk);
+    if (p.bk) {
+        for (int iq = 0; iq < p.n_tok; ++iq) idx512_block_bits(p, iq, blocks + (size_t) iq*p.bk_words);
+    }
+    int u0, u1;
+    idx512_share(p, m, blocks, ith, nth, u0, u1);
+    idx512_par shared = { (uint32_t *)((char *) work_buffer + p.off_sh_cnt), barrier, barrier_data, ith, nth, 0, nullptr, 0 };
     if (p.amx) {
         // every token at once: a row of keys is read once for all of them
         auto tok = (int *)(slice + p.off_tok);
         auto c   = (idx512_mend *)(slice + p.off_mend);
         for (int iq = 0; iq < p.n_tok; ++iq) tok[iq] = iq;
-        uint64_t ticks[3] = {};
-        const bool ok = idx512_amx_score(p, dst, tok, p.n_tok, u0, u1, scores, slice, c, ticks);
-        const uint64_t t0 = iqk_amx_phases_on() ? __builtin_ia32_rdtsc() : 0;
+        uint64_t ticks[6] = {};
+        const bool ok = idx512_amx_score(p, dst, tok, p.n_tok, u0, u1, scores, slice, c, ticks, true);
+        const bool prof = iqk_amx_phases_on();
+        if (prof) {
+            shared.ticks = ticks;
+            shared.last  = __builtin_ia32_rdtsc();
+        }
         uint32_t * oks = shared.next(p);
         oks[(size_t) ith*k_cnt] = ok;
         barrier(barrier_data);
+        shared.lap(2);
         bool all = true;
         for (int j = 0; j < nth; ++j) all = all && oks[(size_t) j*k_cnt];
         if (all) {
             idx512_par_finish(p, dst, scores, work_buffer, slice, u0*k_unit, u1*k_unit, shared, c);
-            if (t0) {
-                ticks[2] = __builtin_ia32_rdtsc() - t0;
-                iqk_amx_phases_add(IQK_AMX_INDEXER_FEW_PHASES, ticks, 3, p.n_tok);
-            }
+            if (prof) iqk_amx_phases_add(IQK_AMX_INDEXER_FEW_PHASES, ticks, 6, p.n_tok);
             return;
         }
         // the values of a token or of a key are not for the tiles: all of it again without them
     }
     for (int iq = 0; iq < p.n_tok; ++iq) {
-        idx512_score_token(p, dst, iq, u0, u1, scores + (size_t) iq*p.n_kv, slice);
+        idx512_score_token(p, dst, iq, u0, u1, scores + (size_t) iq*p.n_kv, slice, p.bk ? blocks + (size_t) iq*p.bk_words : nullptr);
     }
     barrier(barrier_data);
     if (p.par) {
@@ -1499,6 +1685,17 @@ void iqk_indexer512(struct ggml_tensor * dst, void * work_buffer, barrier_t barr
     for (int iq = ith; iq < p.n_tok; iq += nth) {
         idx512_finish(p, dst, iq, scores + (size_t) iq*p.n_kv, slice);
     }
+}
+
+extern "C" IQK_API bool iqk_indexer512_rows_of(const struct ggml_tensor * dst, int ith, int nth, int * first, int * end) {
+    idx512_plan p;
+    if (!idx512_make_plan(dst, nth, p) || p.batch) return false;
+    std::vector<uint32_t> bits((size_t) p.n_tok*p.bk_words);
+    if (p.bk) for (int iq = 0; iq < p.n_tok; ++iq) idx512_block_bits(p, iq, bits.data() + (size_t) iq*p.bk_words);
+    idx512_share(p, dst->src[3], bits.data(), ith, nth, *first, *end);
+    *first *= k_unit;
+    *end   *= k_unit;
+    return true;
 }
 
 extern "C" IQK_API void iqk_indexer512_rough(int on) {
@@ -1514,6 +1711,10 @@ void iqk_indexer512_report(void) {
 }
 
 #else
+
+extern "C" IQK_API bool iqk_indexer512_rows_of(const struct ggml_tensor *, int, int, int *, int *) {
+    return false;
+}
 
 extern "C" IQK_API void iqk_indexer512_rough(int) {
 }

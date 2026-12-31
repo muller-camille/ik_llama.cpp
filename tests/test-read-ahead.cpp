@@ -150,7 +150,9 @@ static void test_experts() {
 
 // the rows that a query sees, by the mask or by a list
 static void test_attention() {
-    for (int kind = 0; kind < 3; ++kind) for (int n_tok : { 1, 2, 3, 5, 7 }) for (int nth : { 2, 8, 32 }) {
+    // by the plan of the threads (iqk_fa_plan_enable), and without it, where the threads of a head group have the rows between them
+    for (int plan : { 0, 1, 2 }) for (int kind = 0; kind < 3; ++kind) for (int n_tok : { 1, 2, 3, 5, 7 }) for (int nth : { 2, 8, 32 }) {
+        iqk_fa_plan_enable(plan);
         const int D = 512, n_kv = 2048, n_raw = 256, n_idx = 640, H = 64;
         ggml_init_params ip = { (size_t) 64 << 20, nullptr, false };
         ggml_context * ctx = ggml_init(ip);
@@ -196,13 +198,18 @@ static void test_attention() {
         }
         size_t rows = 0;
         for (auto & g : groups) {
-            ok = ok && g.second*(int) groups.size() == nth;
+            ok = ok && (plan || g.second*(int) groups.size() == nth);
             std::set<int> s(g.first.begin(), g.first.end());
             rows += s.size();
         }
         if (kind == 0) for (int r : got) ok = ok && want.count(r);
-        ok = ok && got == want && (kind == 0 || rows == want.size());   // no row in two groups
+        ok = ok && got == want && (kind == 0 || plan || rows == want.size());   // no row in two groups
+        // by the plan, one more list or range at most for each thread than all the lists and ranges there are, on each node
+        size_t asked_for = 0;
+        for (auto & g : groups) asked_for += g.first.size()*g.second;
+        ok = ok && asked_for <= (size_t) nth*n_tok*640;
         check(ok, kind ? "rows of lists" : "rows by the mask", n_tok, nth, (int) got.size() - (int) want.size());
+        iqk_fa_plan_enable(-1);
         ggml_free(ctx);
     }
 }

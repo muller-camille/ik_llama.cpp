@@ -252,6 +252,14 @@ llama_test(test-expert-runs NAME test-expert-runs-ahead)
 set_tests_properties(test-expert-runs-ahead PROPERTIES ENVIRONMENT "GGML_NUMA_BARRIER=2")
 
 # what the threads that wait ask for in advance, the largest logit by all the threads, how sure the drafter is
+# what the CPU backend allocates starts on a cache line, and large results can be written past the caches there
+llama_build(test-buffer-align.cpp)
+llama_test(test-buffer-align)
+
+# the attention of a few tokens by the plan of the threads, against the grid it replaces, bit by bit
+llama_build(test-flash-attn-plan.cpp)
+llama_test(test-flash-attn-plan)
+
 llama_build(test-read-ahead.cpp)
 llama_test(test-read-ahead)
 
