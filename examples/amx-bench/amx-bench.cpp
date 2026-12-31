@@ -11,6 +11,7 @@
 #include "ggml.h"
 #include "../../ggml/src/iqk/iqk_amx.h"
 #include "../../ggml/src/iqk/iqk_hc_proj.h"
+#include "../../ggml/src/iqk/iqk_mul_mat.h"
 
 #include <algorithm>
 #include <chrono>
@@ -176,6 +177,7 @@ static void at_hand(bool large_pages, int ahead) {
     iqk_amx_enable(1);
     iqk_amx_large_pages(large_pages);
     iqk_amx_tiles_ahead(ahead);
+    iqk_amx_stream(0);
 }
 
 static void add_at_hand(std::vector<way> & ways, const std::function<void()> & usual, bool same = true, const std::string & what = "") {
@@ -185,6 +187,7 @@ static void add_at_hand(std::vector<way> & ways, const std::function<void()> & u
         ways.push_back({ what + "tiles asked for " + std::to_string(ahead) + " ahead (GGML_AMX_TILES_AHEAD=" + std::to_string(ahead) + ")",
             [=] { at_hand(true, ahead); usual(); }, same });
     }
+    ways.push_back({ what + "results written past the caches (GGML_AMX_STREAM=1)", [=] { at_hand(true, 0); iqk_amx_stream(2); usual(); }, same });
 }
 
 // routed: the experts that the tokens pick, which can also take bf16 values; not the shared expert
@@ -211,6 +214,7 @@ static void usual_ways() {
     iqk_amx_enable(-1);
     iqk_amx_large_pages(-1);
     iqk_amx_tiles_ahead(-1);
+    iqk_amx_stream(-1);
     iqk_amx_experts16_enable(-1);
     iqk_amx_expert_kernel(-1);
     iqk_amx_mul_mode(-1);
@@ -382,6 +386,44 @@ static void attention() {
     usual_ways();
     iqk_amx_attn_enable(-1);
     iqk_amx_results16_enable(-1);
+    ggml_free(ctx);
+}
+
+// The attention of layers 0 and 1 of DeepSeek-V4.1, on the 128 rows of the sliding window alone
+static void window() {
+    const int D = 512, H = check ? 8 : 64, n_tok = check ? 200 : 2048, n_win = 128, n_rows = check ? 512 : 2560;
+    arena mem;
+    ggml_context * ctx = new_context();
+    ggml_tensor * x = tensor(ctx, mem, GGML_TYPE_F32, D, H, n_tok), * k = tensor(ctx, mem, GGML_TYPE_F16, D, 1, n_rows);
+    ggml_tensor * mask = tensor(ctx, mem, GGML_TYPE_F16, n_rows, GGML_PAD(n_tok, GGML_KQ_MASK_PAD)), * idx = tensor(ctx, mem, GGML_TYPE_I32, 256, mask->ne[1]);
+    fill(x, 1);
+    fill(k, 2);
+    for (int64_t t = 0; t < mask->ne[1]; ++t) {
+        auto m = (uint16_t *) mask->data + t*n_rows;
+        auto l = (int32_t *) idx->data + t*256;
+        const int last = n_rows - 100 - n_tok + (int) t;
+        for (int i = 0; i < n_rows; ++i) m[i] = t < n_tok && i <= last && i > last - n_win ? 0 : 0xfc00;
+        for (int i = 0; i < 256; ++i) l[i] = t < n_tok && i < n_win && last - n_win + 1 + i >= 0 ? last - n_win + 1 + i : -1;
+    }
+    const auto view = [] (ggml_tensor * t) { t->data = (char *) t->view_src->data + t->view_offs; return t; };
+    void * result = mem.take((size_t) D*H*n_tok*sizeof(float));
+    ggml_tensor * node = nullptr;
+    std::vector<ggml_cgraph *> graphs[2];
+    for (int listed = 0; listed < 2; ++listed) {
+        ggml_tensor * kp = view(ggml_permute(ctx, k, 0, 2, 1, 3));
+        node = ggml_flash_attn_ext(ctx, view(ggml_permute(ctx, x, 0, 2, 1, 3)), kp, kp, mask, 0.05f, 0.0f, 0.0f);
+        if (listed) node->src[5] = idx;
+        graphs[listed].push_back(graph_of(ctx, node, result));
+    }
+    iqk_amx_attn_enable(1);
+    compare("attention of layers 0 and 1, 128 rows a token", graphs[0], {
+        { "as in use, the masked rows left out 32 at a time",                [] { at_hand(true, 0); iqk_fa_skip_enable(1); } },
+        { "in blocks of 128, as up to rhel8-b5496 (GGML_FA_SKIP_MASKED=128)", [] { at_hand(true, 0); iqk_fa_skip_enable(128); } },
+        { "through AMX, other results (GGML_AMX_WINDOW=1)",                  [] { at_hand(true, 0); iqk_fa_skip_enable(1); }, false, graphs[1] },
+    }, node);
+    usual_ways();
+    iqk_fa_skip_enable(-1);
+    iqk_amx_attn_enable(-1);
     ggml_free(ctx);
 }
 
@@ -632,6 +674,7 @@ int main(int argc, char ** argv) {
     matrix("attn_output_b, 5120 rows of 8192",     8192,  5120, 1);
     matrix("ffn_down_shexp, 5120 rows of 2304",    2304,  5120, 1);
     attention();
+    window();
     streams();
     indexer();
     long bytes = 0, large = 0;

@@ -200,6 +200,14 @@ llama_test(test-results16)
 llama_build(test-draft-rows.cpp)
 llama_test(test-draft-rows)
 
+# the choice of the experts in one node
+llama_build(test-moe-choice.cpp)
+llama_test(test-moe-choice)
+
+# the attention of a batch on a sliding window through AMX, on request
+llama_build(test-amx-window.cpp)
+llama_test(test-amx-window)
+
 llama_build(test-amx-attn.cpp)
 llama_test(test-amx-attn)
 

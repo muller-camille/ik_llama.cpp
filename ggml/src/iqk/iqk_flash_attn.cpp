@@ -29,9 +29,16 @@ uint64_t *& iqk_fa_kernel_ticks() {
     return ticks;
 }
 
+static std::atomic<int> fa_skip_forced{-1};
+int iqk_fa_skip_mode() {
+    static const int mode = [] { const char * e = getenv("GGML_FA_SKIP_MASKED"); const int m = e && *e ? atoi(e) : 1; return m <= 0 ? 0 : m == 1 ? 1 : 128; }();
+    const int forced = fa_skip_forced.load(std::memory_order_relaxed);
+    return forced >= 0 ? forced : mode;
+}
+extern "C" IQK_API void iqk_fa_skip_enable(int mode) { fa_skip_forced = mode; }
+
 bool iqk_fa_skip_masked() {
-    static const bool on = [] { const char * e = getenv("GGML_FA_SKIP_MASKED"); return !(e && e[0] == '0'); }();
-    return on;
+    return iqk_fa_skip_mode() != 0;
 }
 
 static std::atomic<int64_t> fa_rows_all{0}, fa_rows_done{0};
@@ -1649,6 +1656,7 @@ bool iqk_fa_through_tiles(const struct ggml_tensor *) {
 
 extern "C" IQK_API void iqk_fa_report(void) {}
 extern "C" IQK_API long long iqk_fa_batch_rows(int) { return 0; }
+extern "C" IQK_API void iqk_fa_skip_enable(int) {}
 extern "C" IQK_API bool iqk_fa_ahead_init(struct iqk_fa_ahead *, const struct ggml_tensor *, const struct iqk_fa_two_parts *, int, int) { return false; }
 extern "C" IQK_API const char * iqk_fa_ahead_next(struct iqk_fa_ahead *) { return nullptr; }
 

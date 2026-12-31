@@ -29889,6 +29889,177 @@ static void ggml_compute_forward_cross_entropy_loss_back(
 
 /////////////////////////////////
 
+// How DeepSeek-V4 chooses the experts of a token: sqrt(softplus()) of the 384 scores, a bias added, the 6 largest, and what the function
+// gave for these divided by its sum. For the few tokens of a draft this was six nodes, after most of which all the threads met, 0.54 ms
+// of a step of 61 (rhel8-b5489) without the smallest ones. Here a thread does it all for a token, and they meet once. The function
+// takes an exponential and a logarithm of the C library, value by value: it is estimated for all of them first, 16 at a time, and
+// computed for those that can be among the largest. What the steps in between give is not written: the graph says that nothing else
+// reads it (GGML_TENSOR_FLAG_MOE_CHOICE, on the first node). The same experts and weights bit for bit. GGML_MOE_CHOICE=0 in the
+// environment: node by node, as before.
+struct ggml_moe_choice {
+    const struct ggml_tensor * scores, * bias, * sort, * weights;   // sort: the ids, k of them in a row are read; weights: the last node
+    int k, last;
+    bool wait;      // the ids or the weights lie where the scores are read: they are written when all the threads have read theirs
+};
+enum { GGML_MOE_CHOICE_MAX_K = 16, GGML_MOE_CHOICE_MAX_TOKENS = 128, GGML_MOE_CHOICE_MAX_EXPERTS = 1024 };    // tokens: for a thread
+
+static int g_moe_choice = -1;
+void ggml_moe_choice_enable(int on) { g_moe_choice = on; }
+
+static bool ggml_moe_choice_enabled(void) {
+    static int env_on = -1;
+    if (env_on < 0) {
+        const char * env = getenv("GGML_MOE_CHOICE");
+        env_on = !(env && strcmp(env, "0") == 0);
+    }
+    return g_moe_choice >= 0 ? g_moe_choice != 0 : env_on != 0;
+}
+
+static bool ggml_ranges_overlap(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+    const char * pa = (const char *)a->data, * pb = (const char *)b->data;
+    return pa < pb + ggml_nbytes(b) && pb < pa + ggml_nbytes(a);
+}
+
+// the nodes of the choice that starts at node i; false if they are not all there, one after the other
+static bool ggml_moe_choice_find(const struct ggml_cgraph * cgraph, int i, int nth, struct ggml_moe_choice * c) {
+    const struct ggml_tensor * p = cgraph->nodes[i];
+    if (!(p->flags & GGML_TENSOR_FLAG_MOE_CHOICE) || p->op != GGML_OP_UNARY || ggml_get_unary_op(p) != GGML_UNARY_OP_SQRT_SOFTPLUS || !ggml_moe_choice_enabled()) return false;
+    const struct ggml_tensor * node[5];   // add, sort, get_rows, sum_rows, div
+    for (int n = 0; n < 5; ++n) {
+        i = ggml_next_computed(cgraph, i);
+        if (i >= cgraph->n_nodes) return false;
+        node[n] = cgraph->nodes[i];
+    }
+    const struct ggml_tensor * x = p->src[0], * add = node[0], * sort = node[1], * get = node[2], * sum = node[3], * div = node[4];
+    const int64_t n = x->ne[0], rows = x->ne[1], k = get->ne[1];
+    if (add->op != GGML_OP_ADD || add->src[0] != p || sort->op != GGML_OP_ARGSORT || sort->src[0] != add || ggml_get_op_params_i32(sort, 0) != GGML_SORT_ORDER_DESC ||
+        get->op != GGML_OP_GET_ROWS || get->src[0]->data != p->data || get->src[1]->data != sort->data || sum->op != GGML_OP_SUM_ROWS || sum->op_params[0] != 0 ||
+        sum->src[0]->data != get->data || div->op != GGML_OP_DIV || div->src[0] != sum->src[0] || div->src[1] != sum || cgraph->nodes[i - 1] != sum) return false;
+    const struct ggml_tensor * bias = add->src[1], * ids = get->src[1];
+    if (n > GGML_MOE_CHOICE_MAX_EXPERTS || k < 1 || k > GGML_MOE_CHOICE_MAX_K || rows > (int64_t)nth*GGML_MOE_CHOICE_MAX_TOKENS || k > ggml_get_op_params_i32(sort, 1) || x->type != GGML_TYPE_F32 || x->ne[2] != 1 || x->ne[3] != 1 || !ggml_is_contiguous(x) ||
+        bias->type != GGML_TYPE_F32 || ggml_nelements(bias) != n || !ggml_is_contiguous(bias) || ids->ne[0] != k || ids->ne[1] != rows || ids->nb[1] != sort->nb[1] ||
+        get->ne[0] != 1 || div->type != GGML_TYPE_F32 || ggml_nelements(div) != k*rows || !ggml_is_contiguous(div) || sum->ne[0] != 1 || ggml_nelements(sum) != rows) return false;
+    if (ggml_ranges_overlap(sort, div) || ggml_ranges_overlap(sort, bias) || ggml_ranges_overlap(div, bias)) return false;
+    *c = (struct ggml_moe_choice) { x, bias, sort, div, (int)k, i, ggml_ranges_overlap(sort, x) || ggml_ranges_overlap(div, x) };
+    return true;
+}
+
+// The k largest values so far, in falling order, the higher id first where two are the same, as iqk_argsort() has them. Every id that is
+// added is higher than those before it.
+struct ggml_moe_best {
+    float   v[GGML_MOE_CHOICE_MAX_K];
+    int32_t id[GGML_MOE_CHOICE_MAX_K];
+    int     n;
+};
+
+static inline void ggml_moe_best_add(struct ggml_moe_best * b, int k, float v, int id) {
+    if (!(v >= -INFINITY) || (b->n == k && !(v >= b->v[k - 1]))) return;
+    int at = b->n < k ? b->n++ : k - 1;
+    for (; at > 0 && v >= b->v[at - 1]; --at) { b->v[at] = b->v[at - 1]; b->id[at] = b->id[at - 1]; }
+    b->v[at]  = v;
+    b->id[at] = id;
+}
+
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+// ggml_compute_sqrt_softplus_f32() to within 0.0005 (test-moe-choice), and what is asked for to be on the safe side
+#define GGML_MOE_ESTIMATE_OFF 0.001f
+static inline __m512 ggml_v_sqrt_softplus_estimate(__m512 x) {
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 y = _mm512_add_ps(one, ggml_v_expf(_mm512_min_ps(x, _mm512_set1_ps(21.0f))));
+    // log(y) = e*log(2) + log(m), m from 0.75 to 1.5, and log(m) = 2*atanh((m - 1)/(m + 1))
+    const __m512 m = _mm512_getmant_ps(y, _MM_MANT_NORM_p75_1p5, _MM_MANT_SIGN_src);
+    const __m512 e = _mm512_getexp_ps(_mm512_div_ps(y, m));
+    const __m512 s = _mm512_div_ps(_mm512_sub_ps(m, one), _mm512_add_ps(m, one)), s2 = _mm512_mul_ps(s, s);
+    __m512 p = _mm512_fmadd_ps(s2, _mm512_set1_ps(2.0f/7), _mm512_set1_ps(2.0f/5));
+    p = _mm512_fmadd_ps(p, s2, _mm512_set1_ps(2.0f/3));
+    p = _mm512_fmadd_ps(p, s2, _mm512_set1_ps(2.0f));
+    const __m512 log_y = _mm512_fmadd_ps(e, _mm512_set1_ps(0.69314718f), _mm512_mul_ps(p, s));
+    return _mm512_sqrt_ps(_mm512_mask_mov_ps(log_y, _mm512_cmp_ps_mask(x, _mm512_set1_ps(20.0f), _CMP_GT_OQ), x));
+}
+#endif
+
+// for the test: the largest difference between the estimate and the function over n values
+float ggml_moe_estimate_error(const float * x, int n) {
+    float most = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    for (int i = 0; i + 16 <= n; i += 16) {
+        float y[16];
+        _mm512_storeu_ps(y, ggml_v_sqrt_softplus_estimate(_mm512_loadu_ps(x + i)));
+        for (int l = 0; l < 16; ++l) {
+            const float off = fabsf(y[l] - ggml_compute_sqrt_softplus_f32(x[i + l]));
+            if (!(off <= most)) most = off;
+        }
+    }
+#else
+    UNUSED(x); UNUSED(n);
+#endif
+    return most;
+}
+
+static void ggml_compute_forward_moe_choice(const struct ggml_compute_params * params, const struct ggml_moe_choice * c) {
+    const int n = (int)c->scores->ne[0], k = c->k;
+    const int64_t rows = c->scores->ne[1];
+    const float * bias = (const float *)c->bias->data;
+    int32_t id_of[GGML_MOE_CHOICE_MAX_TOKENS + 1][GGML_MOE_CHOICE_MAX_K];
+    float   weight_of[GGML_MOE_CHOICE_MAX_TOKENS + 1][GGML_MOE_CHOICE_MAX_K];
+    // few tokens: thread i takes token i, so that those of both processors have some; else runs of them
+    const bool few = rows <= params->nth;
+    const int64_t first = few ? params->ith : rows*params->ith/params->nth, last = few ? MIN(rows, params->ith + 1) : rows*(params->ith + 1)/params->nth;
+    for (int64_t t = first; t < last; ++t) {
+        const float * x = (const float *)((const char *)c->scores->data + t*c->scores->nb[1]);
+        struct ggml_moe_best best = { { 0 }, { 0 }, 0 };
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+        // k values are estimated at best.v[k - 1] or more, so the least of the k largest is not further below this than the estimate is
+        // off, and the estimates of those that can be among them are not further below it than twice that
+        float about[GGML_MOE_CHOICE_MAX_EXPERTS + 16];
+        for (int j = 0; j < n; j += 16) {
+            const __mmask16 there = (__mmask16)(n - j >= 16 ? 0xffff : (1u << (n - j)) - 1);
+            const __m512 v = _mm512_add_ps(ggml_v_sqrt_softplus_estimate(_mm512_maskz_loadu_ps(there, x + j)), _mm512_maskz_loadu_ps(there, bias + j));
+            _mm512_storeu_ps(about + j, v);
+            uint32_t some = _mm512_mask_cmp_ps_mask(there, v, _mm512_set1_ps(best.n < k ? -INFINITY : best.v[k - 1]), _CMP_GE_OQ);
+            for (; some; some &= some - 1) {
+                const int l = __builtin_ctz(some);
+                ggml_moe_best_add(&best, k, about[j + l], j + l);
+            }
+        }
+        const __m512 least = _mm512_set1_ps(best.n < k ? -INFINITY : best.v[k - 1] - 2*GGML_MOE_ESTIMATE_OFF);
+        best.n = 0;
+        for (int j = 0; j < n; j += 16) {
+            const __mmask16 there = (__mmask16)(n - j >= 16 ? 0xffff : (1u << (n - j)) - 1);
+            uint32_t some = _mm512_mask_cmp_ps_mask(there, _mm512_loadu_ps(about + j), least, _CMP_GE_OQ);
+            for (; some; some &= some - 1) {
+                const int at = j + __builtin_ctz(some);
+                ggml_moe_best_add(&best, k, ggml_compute_sqrt_softplus_f32(x[at]) + bias[at], at);
+            }
+        }
+#else
+        for (int j = 0; j < n; ++j) ggml_moe_best_add(&best, k, ggml_compute_sqrt_softplus_f32(x[j]) + bias[j], j);
+#endif
+        for (int j = 0; best.n < k; ++j) best.id[best.n++] = j;    // scores that are not numbers: any expert will do
+        // as iqk_sumrows_div(), which computes the sum and the division together
+        float p[GGML_MOE_CHOICE_MAX_K], sum = 0;
+        for (int j = 0; j < k; ++j) p[j] = ggml_compute_sqrt_softplus_f32(x[best.id[j]]);
+        for (int j = 0; j < k; ++j) sum += p[j];
+        const float norm = sum > 0 ? 1/sum : 0.0f;
+        for (int j = 0; j < k; ++j) {
+            id_of[t - first][j]     = best.id[j];
+            weight_of[t - first][j] = p[j]*norm;
+        }
+    }
+    if (c->wait) ggml_barrier(params->shared);
+    for (int64_t t = first; t < last; ++t) {
+        memcpy((char *)c->sort->data + t*c->sort->nb[1], id_of[t - first], k*sizeof(int32_t));
+        memcpy((float *)c->weights->data + t*k, weight_of[t - first], k*sizeof(float));
+    }
+}
+
+int ggml_graph_n_moe_choices(const struct ggml_cgraph * cgraph, int nth) {
+    int n = 0;
+    struct ggml_moe_choice c;
+    for (int i = 0; i < cgraph->n_nodes; ++i) n += ggml_moe_choice_find(cgraph, i, nth, &c);
+    return n;
+}
+
 static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor,
         const struct ggml_cgraph * cgraph, int i) {
 
@@ -29903,6 +30074,13 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
 #endif
 
     const bool fusion = true;
+
+#if GGML_USE_IQK_MULMAT
+    if (tensor->op == GGML_OP_MUL_MAT || tensor->op == GGML_OP_MUL_MAT_ID || tensor->op == GGML_OP_MOE_FUSED_UP_GATE || tensor->op == GGML_OP_FUSED_UP_GATE ||
+        tensor->op == GGML_OP_FLASH_ATTN_EXT || tensor->op == GGML_OP_ROPE) {
+        iqk_amx_result_bytes(ggml_nbytes(tensor));     // a rope: the attention that is computed with it gives as many
+    }
+#endif
 
     switch (tensor->op) {
         case GGML_OP_REDUCE:
@@ -30418,7 +30596,11 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
         case GGML_OP_UNARY:
             {
                 const enum ggml_unary_op unary_op = ggml_get_unary_op(tensor);
-                if (fusion && unary_op == GGML_UNARY_OP_SIGMOID && i + 5 < cgraph->n_nodes &&
+                struct ggml_moe_choice choice;
+                if (params->nth == params->shared->n_threads && ggml_moe_choice_find(cgraph, i, params->nth, &choice)) {
+                    ggml_compute_forward_moe_choice(params, &choice);
+                    i = choice.last;
+                } else if (fusion && unary_op == GGML_UNARY_OP_SIGMOID && i + 5 < cgraph->n_nodes &&
                     cgraph->nodes[i+1]->op == GGML_OP_RESHAPE &&
                     cgraph->nodes[i+2]->op == GGML_OP_ADD &&
                     cgraph->nodes[i+3]->op == GGML_OP_ARGSORT &&

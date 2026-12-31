@@ -114,6 +114,9 @@ IQK_API void iqk_fa_report(void);
 // Of the attention kernels called with 8 query rows or more: query rows times cache rows, all of them or (done != 0) those
 // that were gone through. The others are in blocks of rows that no query row of the group at hand sees.
 IQK_API long long iqk_fa_batch_rows(int done);
+// for the tests and llama-amx-bench: which masked rows the kernels of the attention leave out, 0 = none, 1 = in parts of 32 rows for 8
+// query rows, 128 = blocks that a whole group does not see, as up to rhel8-b5496; -1 = as GGML_FA_SKIP_MASKED says. The same results.
+IQK_API void iqk_fa_skip_enable(int mode);
 
 typedef void (*barrier_t) (void *);
 

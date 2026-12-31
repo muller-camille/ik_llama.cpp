@@ -53,6 +53,18 @@ IQK_API void iqk_amx_mul_blocks(long w_bytes, int depth);
 IQK_API void iqk_amx_large_pages(int on);
 IQK_API void iqk_amx_tiles_ahead(int blocks);
 
+// Results written past the caches. A store into a line that is in no cache reads it from the memory first; what a batch of 2048 tokens
+// gives, up to 268 MB for a matrix, is in none, and every byte of these lines is written. GGML_AMX_STREAM=1 in the environment: the
+// large results of a batch are written without this read, those of 64 MB or more, which do not stay in the caches either way.
+// Off until it is measured. iqk_amx_stream: for the tests and llama-amx-bench: 0, 1, 2 = whatever their size, -1 = as the environment says.
+IQK_API void iqk_amx_stream(int mode);
+// the calling thread is about to compute a part of a result of so many bytes
+IQK_API void iqk_amx_result_bytes(size_t bytes);
+IQK_API int  iqk_amx_streams(void);
+// n values, a multiple of 16, to a place on a cache line: past the caches if stream is set. Then, after the last ones, iqk_amx_stream_end
+IQK_API void iqk_amx_store_row(const float * from, float * to, int n, int stream);
+IQK_API void iqk_amx_stream_end(void);
+
 // Working memory of the calling thread, on a page boundary: what was in it is lost at the next call of any function here
 IQK_API char * iqk_amx_buffer(size_t size);
 

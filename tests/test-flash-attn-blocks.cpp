@@ -101,18 +101,30 @@ int main() {
             }
             const auto ref = run(1);
             const long long all2 = iqk_fa_batch_rows(0), done2 = iqk_fa_batch_rows(1);
+            // whole blocks of 128 rows for 64 query rows, and nothing left out at all
             std::copy(kept.begin(), kept.end(), m);
+            iqk_fa_skip_enable(128);
+            const auto y128 = run(1);
+            iqk_fa_skip_enable(0);
+            const auto y0 = run(1);
+            iqk_fa_skip_enable(-1);
 
-            // Blocks of 128 rows that nobody sees, in f16: NaN in the place of their rows. A group that sees nothing at
-            // all goes through the first block, for its results to be set to zero: that one is left as it is then.
+            // Parts of 32 rows that nobody sees, in f16: NaN in the place of their rows, where the kernels take parts (AVX-512), else
+            // blocks of 128. A group that sees nothing at all may go through the first block, for its results to be set to zero:
+            // that one is left as it is then.
             bool nan_ok = true;
             if (s.type == GGML_TYPE_F16 && layout != NOTHING) {
                 std::vector<char> copy[2];
                 for (int i = 0; i < 2; ++i) copy[i].assign((char *) kv[i]->data, (char *) kv[i]->data + ggml_nbytes(kv[i]));
-                for (int b = layout == SOME_SEE_NOTHING ? 128 : 0; b + 128 <= n_kv; b += 128) {
-                    if (std::count(seen.begin() + b, seen.begin() + b + 128, 1) > 0) continue;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512BW__) && defined(__AVX512DQ__)
+                const int n_part = 32;
+#else
+                const int n_part = 128;
+#endif
+                for (int b = layout == SOME_SEE_NOTHING ? 128 : 0; b + n_part <= n_kv; b += n_part) {
+                    if (std::count(seen.begin() + b, seen.begin() + b + n_part, 1) > 0) continue;
                     for (auto * t : kv) for (int h = 0; h < s.n_head_kv; ++h) {
-                        memset((char *) t->data + h*t->nb[2] + b*t->nb[1], 0x7f, 128*t->nb[1]);
+                        memset((char *) t->data + h*t->nb[2] + b*t->nb[1], 0x7f, n_part*t->nb[1]);
                     }
                 }
                 const auto y = run(1);
@@ -127,11 +139,12 @@ int main() {
                 memcpy(&u, &x, 4);
                 hash = (hash ^ u)*0x100000001b3ull;
             }
-            const bool same  = memcmp(y1.data(), ref.data(), ref.size()*sizeof(float)) == 0;
+            const bool same  = memcmp(y1.data(), ref.data(), ref.size()*sizeof(float)) == 0 && memcmp(y1.data(), y128.data(), y1.size()*sizeof(float)) == 0 &&
+                memcmp(y1.data(), y0.data(), y1.size()*sizeof(float)) == 0;
             const bool same3 = memcmp(y3.data(), ref.data(), ref.size()*sizeof(float)) == 0;
             const double part = all1 > all0 ? double(done1 - done0)/(all1 - all0) : 1, part_ref = all2 > all1 ? double(done2 - done1)/(all2 - all1) : 1;
-            // 1100 tokens on a window of 128 rows: a group of 64 sees 191 rows, in two or three blocks of 128
-            const bool part_ok = part_ref == 1 && (layout != ALL || part == 1) && !(layout == WINDOW && n_kv == 2560 && n_q == 1100 && part > 0.15);
+            // 1100 tokens on a window of 128 rows: 8 of them see 135 rows, in 5 or 6 parts of 32
+            const bool part_ok = part_ref == 1 && (layout != ALL || part == 1) && !(layout == WINDOW && n_kv == 2560 && n_q == 1100 && part > 0.07);
             ++n_cases;
             if (!same || !same3 || !finite || !nan_ok || !part_ok) {
                 ++n_bad;

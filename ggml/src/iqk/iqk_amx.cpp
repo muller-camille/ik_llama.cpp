@@ -202,6 +202,17 @@ int tiles_ahead() {
     return set >= 0 ? set : env_ahead;
 }
 
+// See iqk_amx_stream() in iqk_amx.h
+constexpr size_t k_stream_from = (size_t)64 << 20;
+std::atomic<int> g_stream{-1};
+thread_local size_t t_result_bytes = 0;
+
+bool streams() {
+    static const int env_mode = [] { const char * env = getenv("GGML_AMX_STREAM"); return env ? atoi(env) : 0; }();
+    const int set = g_stream.load(std::memory_order_relaxed), mode = set >= 0 ? set : env_mode;
+    return mode > 0 && (mode > 1 || t_result_bytes >= k_stream_from);
+}
+
 constexpr int k_expert_tokens = 16;   // tokens of an expert from which on it goes through the tiles
 
 // The least number of tokens of an expert for the tiles, 0 = never. GGML_AMX_EXPERTS=0 turns them off, a number above 1
@@ -632,6 +643,14 @@ void to_bf16(const float * x, uint16_t * y, int64_t n) {
     }
 }
 
+// The same past the caches: n a multiple of 32, y on a cache line
+__attribute__((noinline))
+void to_bf16_streamed(const float * x, uint16_t * y, int64_t n) {
+    for (int64_t i = 0; i < n; i += 32) {
+        _mm512_stream_si512((__m512i *)(y + i), (__m512i)_mm512_cvtne2ps_pbh(_mm512_loadu_ps(x + i + 16), _mm512_loadu_ps(x + i)));
+    }
+}
+
 // Rows [x0, x1) of the matrix by tokens [t0, t1). x0 is a multiple of 32, and so is t0.
 void product(long x0, long x1, long t0, long t1, long ne00, const char * A, long strideA,
              const char * B, long strideB, float * C, long stride_C) {
@@ -707,6 +726,7 @@ void product_by_plan(long x0, long x1, const int * lots, long n_lots, long ny, l
     float * acc   = (float *)(packed + (size_t)2048*nb_max);
 
     const int  ahead = tiles_ahead();
+    const bool past_caches = streams() && ((uintptr_t)(C + x0) | (uintptr_t)stride_C*sizeof(float)) % 64 == 0;
     const bool prof = iqk_amx_phases_on();
     uint64_t ticks[3] = {}, last = prof ? __rdtsc() : 0;
     const auto lap = [&] (int phase) {
@@ -745,11 +765,17 @@ void product_by_plan(long x0, long x1, const int * lots, long n_lots, long ny, l
                             memset(ac, 0, 4096);
                             for (int i = 0; i < nt; ++i) memcpy(ac + 32*i, c + (size_t)i*stride_C, nx*sizeof(float));
                         }
-                        float * to = final && whole ? c : ac;
+                        const bool streamed = past_caches && final && whole && k0 + plan.kc >= ne00;
+                        float * to = final && whole && !streamed ? c : ac;
                         // after the last rows come the next blocks of columns of the first ones, or these again for the next tokens
                         const char * next = u + 1 < nu ? w1 + (size_t)nb*1024 : final ? w : w + (size_t)1024*(b0 + n1);
                         product_packed(packed + (size_t)2048*b0, w0, w1, n1, from, from == c ? stride_C : 32, to, to == c ? stride_C : 32, ahead, next);
-                        if (final && !whole) {
+                        if (streamed) {
+                            for (int i = 0; i < 32; ++i) {
+                                _mm512_stream_ps(c + (size_t)i*stride_C, _mm512_load_ps(ac + 32*i));
+                                _mm512_stream_ps(c + (size_t)i*stride_C + 16, _mm512_load_ps(ac + 32*i + 16));
+                            }
+                        } else if (final && !whole) {
                             for (int i = 0; i < nt; ++i) memcpy(c + (size_t)i*stride_C, ac + 32*i, nx*sizeof(float));
                         }
                     }
@@ -758,6 +784,7 @@ void product_by_plan(long x0, long x1, const int * lots, long n_lots, long ny, l
             }
         }
     }
+    if (past_caches) _mm_sfence();
     if (prof) iqk_amx_phases_add(IQK_AMX_MUL_PHASES, ticks, 3, 32*n_lots);
 }
 
@@ -1172,12 +1199,17 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
     int  cur    = 0;
     bool listed = n_tok > 0 && plan(0, plans[1], plans[0]);
     lap(0);
+    const bool past_caches = bf16 && streams() && D%32 == 0 && ((uintptr_t)out | (uintptr_t)token_out | (uintptr_t)(stride_out/2)) % 64 == 0;
     // what is left to do with the result of token t
     const auto finish = [&] (int t, float * r, long stride) {
         if (rows_fn && rows_fn->after) rows_fn->after(rows_fn->ctx_after, first_token + t, r, stride, nq);
         if (!bf16) return;
         char * to = (char *)out + (size_t)t*token_out;
-        for (int j = 0; j < nq; ++j) to_bf16((const float *)((const char *)r + (size_t)j*stride), (uint16_t *)(to + (size_t)j*(stride_out/2)), D);
+        for (int j = 0; j < nq; ++j) {
+            const float * from = (const float *)((const char *)r + (size_t)j*stride);
+            uint16_t * row = (uint16_t *)(to + (size_t)j*(stride_out/2));
+            if (past_caches) to_bf16_streamed(from, row, D); else to_bf16(from, row, D);
+        }
     };
     for (int t = 0; t < n_tok; ++t) {
         AttnRows & now = plans[cur], & next = plans[1 - cur];
@@ -1252,6 +1284,7 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
         cur = 1 - cur;
     }
     _tile_release();
+    if (past_caches) _mm_sfence();
     count_rows(n_listed, n_converted);
     if (prof) iqk_amx_phases_add(IQK_AMX_ATTN_PHASES, ticks, 7, n_tok);
 }
@@ -2041,7 +2074,31 @@ void iqk_amx_experts16_product(int n, int n_units, const void * const * weights,
     _tile_release();
 }
 
+void iqk_amx_store_row(const float * from, float * to, int n, int stream) {
+    if (stream && ((uintptr_t)to & 63) == 0) {
+        for (int i = 0; i < n; i += 16) _mm512_stream_ps(to + i, _mm512_loadu_ps(from + i));
+    } else {
+        for (int i = 0; i < n; i += 16) _mm512_storeu_ps(to + i, _mm512_loadu_ps(from + i));
+    }
+}
+
+void iqk_amx_stream_end(void) {
+    _mm_sfence();
+}
+
 #pragma GCC pop_options
+
+void iqk_amx_stream(int mode) {
+    g_stream = mode;
+}
+
+void iqk_amx_result_bytes(size_t bytes) {
+    t_result_bytes = bytes;
+}
+
+int iqk_amx_streams(void) {
+    return streams();
+}
 
 long iqk_amx_experts16_size(int n) {
     return (long)64*n;
@@ -2295,6 +2352,11 @@ const char * iqk_amx_expert_kernel(int k) { return k < 0 ? "" : nullptr; }
 void   iqk_amx_mul_blocks(long, int) {}
 void   iqk_amx_large_pages(int) {}
 void   iqk_amx_tiles_ahead(int) {}
+void   iqk_amx_stream(int) {}
+void   iqk_amx_result_bytes(size_t) {}
+int    iqk_amx_streams(void) { return 0; }
+void   iqk_amx_store_row(const float * from, float * to, int n, int) { memcpy(to, from, n*sizeof(float)); }
+void   iqk_amx_stream_end(void) {}
 int    iqk_amx_results16(void) { return 0; }
 void   iqk_amx_results16_enable(int) {}
 char * iqk_amx_buffer(size_t) { return nullptr; }

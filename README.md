@@ -84,6 +84,10 @@ What it takes: a machine with two sockets and about 780 GiB of free memory for t
 | `GGML_AMX_LARGE_PAGES` | on | `0`: what the threads keep at hand for Intel AMX in a prompt batch is in memory pages of 4 kB, as up to `rhel8-b5495`, instead of 2 MB; the same text (not yet measured) |
 | `GGML_AMX_TILES_AHEAD` | `0` | `1` to `16`: how many blocks of 32 columns ahead Intel AMX asks for its data in a prompt batch; `llama-amx-bench` compares `1`, `2` and `4`; the same text (not yet measured) |
 | `GGML_RESULTS_BF16` | on | with `GGML_AMX_ATTN=1`. `0`: the results of the attention of a prompt batch are written in 32 bits, as up to `rhel8-b5495`, instead of the 16 that the next matrix reads; the same text (not yet measured) |
+| `GGML_AMX_WINDOW` | off | with `GGML_AMX_ATTN=1`. `1`: layers 0 and 1 of a prompt batch go through Intel AMX too. The answer to a request is then another text, whose quality has not been compared (not yet measured) |
+| `GGML_AMX_STREAM` | off | `1`: the largest results of a prompt batch are written straight to the memory, without reading it first; `llama-amx-bench` says whether that helps; the same text (not yet measured) |
+| `GGML_FA_SKIP_MASKED` | `1` | `128`: in a prompt batch, layers 0 and 1 leave out the rows that no token sees in blocks of 128, as up to `rhel8-b5496`, instead of 32; `0`: they go through all of them; the same text (not yet measured) |
+| `GGML_MOE_CHOICE` | on | `0`: the experts are chosen in six steps of all the threads, as up to `rhel8-b5496`, instead of one; the same text (not yet measured) |
 | `GGML_EXPERT_PIECES` | by the work | a number: the rows of every expert of a prompt batch are cut into so many pieces, `32` as up to `rhel8-b5485` with 32 threads, instead of fewer, larger ones; the same text |
 | `GGML_AMX_MUL` | `2` | `0`: the threads share the matrix products of a prompt batch by rows only, as up to `rhel8-b5485`, instead of by rows and tokens; `1`: without the blocks of columns; the same text |
 | `GGML_AMX_EXPERT_KERNEL`, `GGML_AMX_INDEXER_AHEAD` | `5`, `0` | other ways to compute the experts and the indexer of a prompt batch, as `llama-amx-bench` numbers them from 0; the same text |

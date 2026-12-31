@@ -1830,6 +1830,11 @@ llm_expert_gating_func_type   gating_op,
             GGML_ABORT("fatal error");
     }
     cb(probs, "ffn_moe_probs", il);
+    if (gating_op == LLM_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS && exp_probs_b != nullptr && selected_experts == nullptr && norm_w &&
+            (llm_arch_is_dsv4(lctx.model.arch) || lctx.model.hparams.dflash_dsv4)) {
+        // probs, their sum with the bias, and the weights before they are divided are read right here only
+        probs->flags |= GGML_TENSOR_FLAG_MOE_CHOICE;
+    }
 
     // add experts selection bias - introduced in DeepSeek V3
     // leave probs unbiased as it's later used to get expert weights

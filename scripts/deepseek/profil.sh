@@ -91,6 +91,14 @@
 #                distance à essayer est la plus rapide de llama-amx-bench ; même texte
 #              - GGML_AMX_LARGE_PAGES=0 : ce que les threads gardent sous la main pour AMX dans des pages de 4 ko au lieu de
 #                2 Mo, comme jusqu'à rhel8-b5495 ; même texte
+#              - GGML_FA_SKIP_MASKED=128 : les couches 0 et 1 d'un lot laissent de côté les lignes que personne ne voit par
+#                blocs de 128, comme jusqu'à rhel8-b5496, au lieu de 32 (FLASH_ATTN_EXT, à la lecture) ; même texte
+#              - hors de la liste : GGML_AMX_WINDOW=1, avec GGML_AMX_ATTN=1, fait passer ces deux couches par AMX ; le texte
+#                n'est plus le même, l'empreinte non plus
+#              - hors de la liste : GGML_AMX_STREAM=1 écrit les plus gros résultats d'un lot directement en mémoire, si
+#                llama-amx-bench dit que c'est plus rapide ; même texte
+#              - GGML_MOE_CHOICE=0 : les experts sont choisis en six étapes, comme jusqu'à rhel8-b5496 (lignes UNARY
+#                ffn_moe_probs, ARGSORT et SUM_ROWS, à la génération) ; même texte
 #              - GGML_RESULTS_BF16=0, avec GGML_AMX_ATTN=1 : les résultats de l'attention d'un lot écrits en 32 bits, comme
 #                jusqu'à rhel8-b5495 (FLASH_ATTN_EXT, attn_output_a, CONT et attn_output_b, à la lecture) ; même texte
 #              - LLAMA_LOGITS_IN_PLACE=0 et LLAMA_DRAFT_ROWS=0 : le travail d'un seul thread entre les graphes d'un pas du

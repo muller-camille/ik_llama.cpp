@@ -1226,6 +1226,7 @@ void expert_amx(int typeA, int n, int Ny, int first_x, int nrc_x, int first_y, i
     // from the number of tokens at which the usual kernels go over to Q8_0_R16, the values have no offset
     const int offset = !shared && MulMat::is_dequant_better(GGML_TYPE_MXFP4_R8, Ny) == GGML_TYPE_MXFP4_R8;
     const int pf     = iqk_prefetch_distance();
+    const int stream = iqk_amx_streams();
 
     const expert_order order(n, nrc_x, last_y - first_y, Agate ? 2 : 1);
     const size_t w_size = iqk_amx_experts_weights_size(n, k_rows), t_size = iqk_amx_experts_tokens_size(n);
@@ -1285,11 +1286,12 @@ void expert_amx(int typeA, int n, int Ny, int first_x, int nrc_x, int first_y, i
         iqk_amx_experts_product(n, nx, ny, w_up + kx*w_size, y, offset, out);
         lap(2);
         for (int k = 0; k < ny; ++k) {
-            float * result = info.dst_row(iy + k) + ix;
+            alignas(64) float result[k_rows];
             for (int g = 0; g < nx/16; ++g) memcpy(result + 16*g, out + 256*g + 16*k, 16*sizeof(float));
             if (Agate) {
                 MulMat::finish_up(op, nx, result, act + k_rows*k, up_b ? up_b + first_x + ix : nullptr, limit, situ_beta_linear);
             }
+            iqk_amx_store_row(result, info.dst_row(iy + k) + ix, nx, stream);
         }
         lap(3);
     };
@@ -1313,6 +1315,7 @@ void expert_amx(int typeA, int n, int Ny, int first_x, int nrc_x, int first_y, i
             }
         }
     }
+    if (stream) iqk_amx_stream_end();
     if (prof) iqk_amx_phases_add(shared ? IQK_AMX_SHARED_PHASES : IQK_AMX_EXPERT_PHASES, ticks, 4, last_y - first_y);
 }
 
@@ -1324,6 +1327,7 @@ void expert_amx16(int depth, int n, int Ny, int first_x, int nrc_x, const char *
     constexpr size_t k_l2 = 3u << 19;       // 1.5 MB of the 2 MB, for the weights and the tokens at hand
     if (nrc_x <= 0) return;
     const int    pf      = iqk_prefetch_distance();
+    const int    stream  = iqk_amx_streams();
     const int    n_mat   = Agate ? 2 : 1;
     const size_t size    = iqk_amx_experts16_size(n);    // of 32 rows, or of 32 tokens
     const int    n_parts = (nrc_x + k_rows - 1)/k_rows, n_lots = (Ny + k_tok - 1)/k_tok;
@@ -1383,9 +1387,10 @@ void expert_amx16(int depth, int n, int Ny, int first_x, int nrc_x, const char *
             const float * up = to[n_mat*k + n_mat - 1];
             for (int t = 0; t < nt; ++t) {
                 if (Agate) MulMat::finish_gate(op, nx, to[2*k] + k_rows*t, act + k_rows*t, gate_b ? gate_b + first_x + ix : nullptr, limit, situ_beta);
-                float * result = info.dst_row(k_tok*l + t) + ix;
+                alignas(64) float result[k_rows];
                 memcpy(result, up + k_rows*t, nx*sizeof(float));
                 if (Agate) MulMat::finish_up(op, nx, result, act + k_rows*t, up_b ? up_b + first_x + ix : nullptr, limit, situ_beta_linear);
+                iqk_amx_store_row(result, info.dst_row(k_tok*l + t) + ix, nx, stream);
             }
         }
         lap(3);
@@ -1410,6 +1415,7 @@ void expert_amx16(int depth, int n, int Ny, int first_x, int nrc_x, const char *
             }
         }
     }
+    if (stream) iqk_amx_stream_end();
     if (prof) iqk_amx_phases_add(IQK_AMX_EXPERT_PHASES, ticks, 4, Ny);
 }
 

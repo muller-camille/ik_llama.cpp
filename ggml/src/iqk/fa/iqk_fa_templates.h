@@ -13,6 +13,7 @@
 
 #if defined IQK_IMPLEMENT && defined GGML_IQK_FLASH_ATTENTION
 
+#include <algorithm>
 #include <cstring>
 #include <type_traits>
 #include <vector>
@@ -37,45 +38,76 @@ namespace {
 // adds nothing to their sums: the kernels leave it out, with the same result bit for bit, as the blocks they do go
 // through stay the same and come in the same order. In a batch of tokens with a sliding window that is most of the
 // blocks: with DeepSeek-V4.1 and 2048 tokens, a group of 64 sees 191 of 2560 rows. Only -inf counts as masked here.
+//
+// These 191 rows are in two or three blocks of 128, 333 rows on average, and a token sees 128 of them. So a block has parts
+// of 32 rows, and the group has parts of 8 query rows: for each of these the parts of the block that it sees. What a kernel
+// leaves out of a block are products that the mask would drop and rows that would be added with a weight of zero.
+// GGML_FA_SKIP_MASKED=128 in the environment: whole blocks, as before.
 template <int k_step>
 struct SeenBlocks {
+    constexpr static int k_rows = 32, k_queries = 8, n_parts = k_step/k_rows, k_max_groups = 8;    // no more than 64 query rows
+    static_assert(k_step%k_rows == 0 && n_parts <= 8);
+    constexpr static uint8_t k_all = uint8_t((1u << n_parts) - 1);
+
     SeenBlocks(int nq1, int nk1) : n_blocks(nk1/k_step), nq1(nq1), seen(storage(n_blocks)) {}
     ~SeenBlocks() { if (nq1 >= 8) iqk_fa_count_rows(int64_t(nq1)*n_blocks*k_step, n_rows_done); }
 
     // for the next group of nq query rows. The mask is read one query row after the other, the way it is in memory.
     inline void find(const char * mask, int nq, int stride_m) {
-        int n_seen = n_blocks;
-        if (iqk_fa_skip_masked() && n_blocks > 1) {
-            std::memset(seen, 0, n_blocks);
-            n_seen = 0;
-            for (int j = 0; j < nq && n_seen < n_blocks; ++j) {
-                auto m = (const uint16_t *)(mask + size_t(j)*stride_m);
-                for (int k1 = 0; k1 < n_blocks; ++k1) {
-                    if (seen[k1]) continue;
+        const int mode = iqk_fa_skip_mode();
+        if (mode == 0 || (n_blocks == 1 && mode != 1)) {
+            std::memset(seen, k_all, size_t(n_blocks)*k_max_groups);
+            n_rows_done += int64_t(nq)*n_blocks*k_step;
+            return;
+        }
+        std::memset(seen, 0, size_t(n_blocks)*k_max_groups);
+        for (int j = 0; j < nq; ++j) {
+            auto m = (const uint16_t *)(mask + size_t(j)*stride_m);
+            uint8_t * mine = seen + j/k_queries;
+            for (int k1 = 0; k1 < n_blocks; ++k1, m += k_step, mine += k_max_groups) {
+                if (*mine == k_all) continue;
+                for (int p = 0; p < n_parts; ++p) {
+                    if (*mine >> p & 1) continue;
                     uint16_t any = 0;
-                    for (int l = 0; l < k_step; ++l) any |= m[k1*k_step + l] ^ 0xfc00;
-                    if (any) { seen[k1] = 1; ++n_seen; }
+                    for (int l = 0; l < k_rows; ++l) any |= m[k_rows*p + l] ^ 0xfc00;
+                    if (any) *mine |= uint8_t(1u << p);
                 }
             }
-            // the results are set to zero by the first block that is gone through: one at least
-            if (n_seen == 0) { seen[0] = 1; n_seen = 1; }
-        } else {
-            std::memset(seen, 1, n_blocks);
         }
-        n_rows_done += int64_t(nq)*n_seen*k_step;
+        for (int k1 = 0; k1 < n_blocks; ++k1) {
+            uint8_t * of_block = seen + size_t(k1)*k_max_groups;
+            if (mode != 1 && any_of(of_block)) std::memset(of_block, k_all, k_max_groups);
+            for (int g = 0; k_queries*g < nq; ++g) {
+                int n = 0;
+                for (int p = 0; p < n_parts; ++p) n += of_block[g] >> p & 1;
+                n_rows_done += int64_t(std::min(k_queries, nq - k_queries*g))*n*k_rows;
+            }
+        }
+        none = true;
+        for (int k1 = 0; k1 < n_blocks && none; ++k1) none = !any_of(parts(k1));
     }
-    inline bool operator[](int k1) const { return seen[k1]; }
+    // The results are set to zero by the first block that is gone through: one at least
+    inline bool operator[](int k1) const { return any_of(parts(k1)) || (none && k1 == 0); }
+    // for each 8 query rows of the group, the parts of block k1 that they see
+    inline const uint8_t * parts(int k1) const { return seen + size_t(k1)*k_max_groups; }
 
     const int n_blocks;
 
 private:
+    static inline bool any_of(const uint8_t * p) {
+        uint64_t u;
+        static_assert(sizeof(u) == k_max_groups);
+        std::memcpy(&u, p, sizeof(u));
+        return u != 0;
+    }
     static uint8_t * storage(int n) {
         thread_local std::vector<uint8_t> buf;
-        if (buf.size() < size_t(n)) buf.resize(n);
+        if (buf.size() < size_t(n)*k_max_groups) buf.resize(size_t(n)*k_max_groups);
         return buf.data();
     }
     const int nq1;
-    uint8_t * const seen;
+    uint8_t * const seen;       // [n_blocks][k_max_groups]
+    bool none = false;          // the group sees nothing
     int64_t n_rows_done = 0;    // query rows times cache rows
 };
 
@@ -1007,7 +1039,7 @@ struct FlashQKV {
 #endif
 
     template <typename VHelper, typename FMS>
-    inline void accumulate_qkv_1(const VHelper& vh, const FMS& fms) {
+    inline void accumulate_qkv_1(const VHelper& vh, const FMS& fms, const uint8_t * parts) {
         static_assert(q_step == FMS::q_step);
         F16::Data vq[D/F16::block_size];
         if (fms.need_scaling[0] == 2) {
@@ -1021,6 +1053,7 @@ struct FlashQKV {
         }
         F16::Data v0, v1;
         for (int l = 0; l < k_step; l += 4) {
+            if (parts && !(parts[0] >> (l/32) & 1)) { l += 28; continue; }
             auto vs0 = F16::set1(fms.cache[l + 0]);
             auto vs1 = F16::set1(fms.cache[l + 1]);
             auto vs2 = F16::set1(fms.cache[l + 2]);
@@ -1044,35 +1077,60 @@ struct FlashQKV {
     }
 
 #ifdef __AVX512F__
-    // The sums of nq queries: the rows, 4 at a time and 64 of their values, times the weights each query gives them
+    // The sums of nq queries: the rows, 4 at a time and 64 of their values, times the weights each query gives them.
+    // parts: SeenBlocks::parts(), nullptr for all of them. A row that a query does not see has a weight of zero.
+    // From 16 queries on these 64 values of their sums are next to each other meanwhile. In the cache of the results they are
+    // D floats apart, 2 kB for DeepSeek-V4: two in a row of these places share the same sets of the L1 cache, which
+    // have room for 12 lines, and 64 queries pushed each other out of it at every 4 rows.
     template <typename VHelper, typename FMS>
-    IQK_ALWAYS_INLINE inline void add_rows(int nq, const VHelper& vh, const FMS& fms) {
+    IQK_ALWAYS_INLINE inline void add_rows(int nq, const VHelper& vh, const FMS& fms, const uint8_t * parts) {
+        constexpr int k_values = 4*F16::block_size;
         F16::Data v[16];
         F16::Data vs[4];
+        alignas(64) float near[q_step >= 16 ? q_step*k_values : 1];
+        const bool side_by_side = q_step >= 16 && D > k_values && iqk_fa_skip_mode() < 128;
         for (int i = 0; i < D/F16::block_size; i += 4) {
+            float * sums = side_by_side ? near : qkv_cache + F16::block_size*i;
+            const int stride = side_by_side ? k_values : D;
+            if (side_by_side) {
+                for (int j = 0; j < nq; ++j) std::memcpy(near + k_values*j, qkv_cache + D*j + F16::block_size*i, k_values*sizeof(float));
+            }
             for (int l = 0; l < k_step; l += 4) {
+                const int part = l/32;
+                if (parts) {
+                    uint8_t any = 0;
+                    for (int g = 0; 8*g < nq; ++g) any |= parts[g];
+                    if (!(any >> part & 1)) { l += 28; continue; }
+                }
                 for (int k = 0; k < 4; ++k) {
                     vh.load(l+k, i+0, v[4*k+0], v[4*k+1]);
                     vh.load(l+k, i+2, v[4*k+2], v[4*k+3]);
                 }
-                for (int j = 0; j < nq; ++j) {
-                    auto R = qkv_cache + D*j;
-                    auto s1 = F16::load(R + F16::block_size*(i+0));
-                    auto s2 = F16::load(R + F16::block_size*(i+1));
-                    auto s3 = F16::load(R + F16::block_size*(i+2));
-                    auto s4 = F16::load(R + F16::block_size*(i+3));
-                    F16::set4(fms.cache + k_step*j + l, vs);
-                    for (int k = 0; k < 4; ++k) {
-                        s1 = F16::fmadd(s1, v[4*k+0], vs[k]);
-                        s2 = F16::fmadd(s2, v[4*k+1], vs[k]);
-                        s3 = F16::fmadd(s3, v[4*k+2], vs[k]);
-                        s4 = F16::fmadd(s4, v[4*k+3], vs[k]);
+                for (int j0 = 0; j0 < nq; j0 += 8) {
+                    if (parts && !(parts[j0/8] >> part & 1)) continue;
+                    const int j1 = nq - j0 < 8 ? nq : j0 + 8;
+                    for (int j = j0; j < j1; ++j) {
+                        auto R = sums + stride*j;
+                        auto s1 = F16::load(R + F16::block_size*0);
+                        auto s2 = F16::load(R + F16::block_size*1);
+                        auto s3 = F16::load(R + F16::block_size*2);
+                        auto s4 = F16::load(R + F16::block_size*3);
+                        F16::set4(fms.cache + k_step*j + l, vs);
+                        for (int k = 0; k < 4; ++k) {
+                            s1 = F16::fmadd(s1, v[4*k+0], vs[k]);
+                            s2 = F16::fmadd(s2, v[4*k+1], vs[k]);
+                            s3 = F16::fmadd(s3, v[4*k+2], vs[k]);
+                            s4 = F16::fmadd(s4, v[4*k+3], vs[k]);
+                        }
+                        F16::store(R + F16::block_size*0, s1);
+                        F16::store(R + F16::block_size*1, s2);
+                        F16::store(R + F16::block_size*2, s3);
+                        F16::store(R + F16::block_size*3, s4);
                     }
-                    F16::store(R + F16::block_size*(i+0), s1);
-                    F16::store(R + F16::block_size*(i+1), s2);
-                    F16::store(R + F16::block_size*(i+2), s3);
-                    F16::store(R + F16::block_size*(i+3), s4);
                 }
+            }
+            if (side_by_side) {
+                for (int j = 0; j < nq; ++j) std::memcpy(qkv_cache + D*j + F16::block_size*i, near + k_values*j, k_values*sizeof(float));
             }
         }
     }
@@ -1081,10 +1139,10 @@ struct FlashQKV {
     // This fails for head sizes of 80 and 112 as D/16 is odd, so we cannot do steps of 2
     // Hence, for now, we will not handle head sizes of 80 and 112
     template <typename VHelper, typename FMS>
-    inline void accumulate_qkv(const VHelper& vh, const FMS& fms) {
+    inline void accumulate_qkv(const VHelper& vh, const FMS& fms, [[maybe_unused]] const uint8_t * parts = nullptr) {
         static_assert(q_step == FMS::q_step);
         if constexpr (q_step == 1) {
-            accumulate_qkv_1(vh, fms);
+            accumulate_qkv_1(vh, fms, parts);
             return;
         }
         for (int j = 0; j < q_step; ++j) {
@@ -1101,7 +1159,7 @@ struct FlashQKV {
         }
 #ifdef __AVX512F__
         if constexpr ((D/F16::block_size)%4 == 0) {
-            add_rows(q_step, vh, fms);
+            add_rows(q_step, vh, fms, parts);
             return;
         }
 #endif
@@ -1144,10 +1202,10 @@ struct FlashQKV {
     }
 
     template <typename VHelper, typename FMS>
-    inline void accumulate_qkv(int nq1, const VHelper& vh, const FMS& fms) {
+    inline void accumulate_qkv(int nq1, const VHelper& vh, const FMS& fms, [[maybe_unused]] const uint8_t * parts = nullptr) {
         static_assert(q_step == FMS::q_step);
         if (nq1 == 1) {
-            accumulate_qkv_1(vh, fms);
+            accumulate_qkv_1(vh, fms, parts);
             return;
         }
         for (int j = 0; j < nq1; ++j) {
@@ -1164,7 +1222,7 @@ struct FlashQKV {
         }
 #ifdef __AVX512F__
         if constexpr ((D/F16::block_size)%4 == 0) {
-            add_rows(nq1, vh, fms);
+            add_rows(nq1, vh, fms, parts);
             return;
         }
 #endif
@@ -1298,15 +1356,39 @@ struct FlashQKfp32 {
     static_assert(k_step%F16::block_size == 0);
     static_assert(q_step <= 4 || q_step%4 == 0);
 
+    // The products of nq query rows by the rows of the block that they see. What is not computed is masked by update_M_S().
+    template <typename KHelper, typename q_float>
+    static inline void products(int nq, const KHelper& kh, int stride_q, const q_float * q, const uint8_t * parts, FlashMS<q_step, k_step>& fms) {
+#ifdef HAVE_FANCY_SIMD
+        // the kernels take 8 query rows by 8 cache rows: the same ones for a part of the block as for all of it
+        if (parts) {
+            for (int j = 0; j < nq; j += 8) {
+                const int n = nq - j < 8 ? nq - j : 8;
+                for (int p = 0; p < k_step/32; ++p) {
+                    if (!(parts[j/8] >> p & 1)) continue;
+                    const int p0 = p;
+                    while (p + 1 < k_step/32 && (parts[j/8] >> (p + 1) & 1)) ++p;
+                    DataInfo info{fms.cache + k_step*j + 32*p0, (const char *)(q + size_t(j)*stride_q), k_step, stride_q*sizeof(q_float), 0, 1, nullptr};
+                    iqk_gemm_default_floats(D, n, kh.block + size_t(32*p0)*kh.stride, kh.stride, info, 32*(p + 1 - p0));
+                }
+            }
+            return;
+        }
+#else
+        (void)parts;
+#endif
+        DataInfo info{fms.cache, (const char *)q, k_step, stride_q*sizeof(q_float), 0, 1, nullptr};
+        iqk_gemm_default_floats(D, nq, kh.block, kh.stride, info, k_step);
+    }
+
     template <typename KHelper, typename q_float>
     static inline void multiply_mask_kq(const KHelper& kh, int stride_q, int stride_m, const q_float * q, const char * mask,
-            FlashMS<q_step, k_step>& fms) {
+            FlashMS<q_step, k_step>& fms, const uint8_t * parts = nullptr) {
 #ifdef __AVX2__
         constexpr int nrc_k = 8;
         static_assert(k_step%nrc_k == 0);
 #endif
-        DataInfo info{fms.cache, (const char *)q, k_step, stride_q*sizeof(q_float), 0, 1, nullptr};
-        iqk_gemm_default_floats(D, q_step, kh.block, kh.stride, info, k_step);
+        products(q_step, kh, stride_q, q, parts, fms);
 #ifdef __AVX2__
         F16::Data vk[k_step/F16::block_size];
 #else
@@ -1319,13 +1401,12 @@ struct FlashQKfp32 {
 
     template <typename KHelper, typename q_float>
     static inline void multiply_mask_kq(int nq, const KHelper& kh, int stride_q, int stride_m, const q_float * q, const char * mask,
-            FlashMS<q_step, k_step>& fms) {
+            FlashMS<q_step, k_step>& fms, const uint8_t * parts = nullptr) {
 #ifdef __AVX2__
         constexpr int nrc_k = 8;
         static_assert(k_step%nrc_k == 0);
 #endif
-        DataInfo info{fms.cache, (const char *)q, k_step, stride_q*sizeof(q_float), 0, 1, nullptr};
-        iqk_gemm_default_floats(D, nq, kh.block, kh.stride, info, k_step);
+        products(nq, kh, stride_q, q, parts, fms);
 #ifdef __AVX2__
         F16::Data vk[k_step/F16::block_size];
 #else
@@ -1431,10 +1512,10 @@ void compute_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, in
 #ifdef __aarch64__
                 KQHelper::multiply_mask_kq(kh, Dk, stride_m, q_f16, mr, fms);
 #else
-                KQHelper::multiply_mask_kq(kh, stride_q, stride_m, q, mr, fms);
+                KQHelper::multiply_mask_kq(kh, stride_q, stride_m, q, mr, fms, seen.parts(k1));
 #endif
                 const uint64_t t1 = ticks ? iqk_fa_clock() : 0;
-                fqkv.accumulate_qkv(vh, fms);
+                fqkv.accumulate_qkv(vh, fms, seen.parts(k1));
                 if (ticks) {
                     ticks[0] += t1 - t0;
                     ticks[1] += iqk_fa_clock() - t1;
@@ -1468,10 +1549,10 @@ void compute_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, in
 #ifdef __aarch64__
                 KQHelper::multiply_mask_kq(n_left, kh, Dk, stride_m, q_f16, mr, fms);
 #else
-                KQHelper::multiply_mask_kq(n_left, kh, stride_q, stride_m, q, mr, fms);
+                KQHelper::multiply_mask_kq(n_left, kh, stride_q, stride_m, q, mr, fms, seen.parts(k1));
 #endif
                 const uint64_t t1 = ticks ? iqk_fa_clock() : 0;
-                fqkv.accumulate_qkv(n_left, vh, fms);
+                fqkv.accumulate_qkv(n_left, vh, fms, seen.parts(k1));
                 if (ticks) {
                     ticks[0] += t1 - t0;
                     ticks[1] += iqk_fa_clock() - t1;
@@ -1510,7 +1591,7 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
                 if (seen[k1]) {
                     HelperQ80R8<Dk>::repack(k_step, kh.block, kh.stride, q8r8);
                     KQHelper::mul_mask_kq(khr8, stride_m, q8r, mr, fms);
-                    fqkv.accumulate_qkv(vh, fms);
+                    fqkv.accumulate_qkv(vh, fms, seen.parts(k1));
                 }
                 kh.next_block(k_step);
                 vh.next_block(k_step);
@@ -1543,11 +1624,11 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
                 KQHelper::mul_mask_kq(kh, stride_m, q8, mr, fms);
                 perf.accum_nolock(1, t1);
                 t1 = Perf::cur_time();
-                fqkv.accumulate_qkv(vh, fms);
+                fqkv.accumulate_qkv(vh, fms, seen.parts(k1));
                 perf.accum_nolock(2, t1);
 #else
                 KQHelper::mul_mask_kq(kh, stride_m, q8, mr, fms);
-                fqkv.accumulate_qkv(vh, fms);
+                fqkv.accumulate_qkv(vh, fms, seen.parts(k1));
 #endif
             }
             kh.next_block(k_step);
@@ -1579,7 +1660,7 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
         for (int k1 = 0; k1 < seen.n_blocks; ++k1) {
             if (seen[k1]) {
                 KQHelper::mul_mask_kq(n_left, kh, stride_m, q8, mr, fms);
-                fqkv.accumulate_qkv(n_left, vh, fms);
+                fqkv.accumulate_qkv(n_left, vh, fms, seen.parts(k1));
             }
             kh.next_block(k_step);
             vh.next_block(k_step);
@@ -2071,11 +2152,11 @@ struct FlashAttnBF16 {
                     FlashQKbf16<Dk, q_step, k_step>::multiply_mask_kq(kh, stride_m, q_bf16, mr, fms, perf);
                     //perf.accum_nolock(1, t1);
                     t1 = Perf::cur_time();
-                    fqkv.accumulate_qkv(vh, fms);
+                    fqkv.accumulate_qkv(vh, fms, seen.parts(k1));
                     perf.accum_nolock(3, t1);
 #else
                     FlashQKbf16<Dk, q_step, k_step>::multiply_mask_kq(kh, stride_m, q_bf16, mr, fms);
-                    fqkv.accumulate_qkv(vh, fms);
+                    fqkv.accumulate_qkv(vh, fms, seen.parts(k1));
 #endif
                 }
                 kh.next_block(k_step);
@@ -2107,7 +2188,7 @@ struct FlashAttnBF16 {
             for (int k1 = 0; k1 < seen.n_blocks; ++k1) {
                 if (seen[k1]) {
                     FlashQKbf16<Dk, q_step, k_step>::multiply_mask_kq(n_left, kh, stride_m, q_bf16, mr, fms);
-                    fqkv.accumulate_qkv(n_left, vh, fms);
+                    fqkv.accumulate_qkv(n_left, vh, fms, seen.parts(k1));
                 }
                 kh.next_block(k_step);
                 vh.next_block(k_step);
