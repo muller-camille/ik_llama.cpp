@@ -76,6 +76,8 @@
 #              - hors de la liste : GGML_AMX_EXPERTS_BF16=1 calcule les experts d'un lot en bf16, plus près du résultat exact et
 #                sans doute plus vite ; le texte n'est plus le même, l'empreinte non plus. À comparer avec
 #                VARS=GGML_AMX_EXPERTS_BF16=1 (MOE_FUSED_UP_GATE et MUL_MAT_ID, à la lecture)
+#              - hors de la liste : GGML_AMX_EXPERTS_PASSES=0, avec GGML_AMX_EXPERTS_BF16=1, prend toutes les colonnes d'un expert
+#                à la fois, comme jusqu'à rhel8-b5508, au lieu de plusieurs passes ; même texte (les deux mêmes opérations)
 #              - hors de la liste : GGML_AMX_SHARED_BF16=1 fait de même pour l'expert partagé d'un lot (FUSED_UP_GATE, à la
 #                lecture) ; encore un autre texte, et une autre empreinte
 #              - GGML_INDEXER_TOGETHER=0 : dans l'indexeur d'un lot, les lignes de clés sont celles des tuiles AMX, comme

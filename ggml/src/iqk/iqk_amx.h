@@ -267,7 +267,19 @@ IQK_API void iqk_amx_to_bf16(const float * x, void * y, long n);
 IQK_API void iqk_amx_experts16_tokens(int n, int n_tok, const char * const * rows, void * out);
 
 // The products of these tokens by n_units times 32 rows: out[u][token*32 + row]. depth: see iqk_amx_experts16
-IQK_API void iqk_amx_experts16_product(int n, int n_units, const void * const * weights, int n_tok, const void * tokens, int depth, float * const * out);
+// add: 1 on top of what is in out, the sums of the columns before these
+IQK_API void iqk_amx_experts16_product(int n, int n_units, const void * const * weights, int n_tok, const void * tokens, int depth, float * const * out, int add);
+
+// How the columns of an expert with bf16 values are taken (iqk_mul_mat.cpp): 1, in as many passes as should be the fastest for its
+// tokens; 0, all of them at once; more: in that many passes. GGML_AMX_EXPERTS_PASSES in the environment, 1 if it says nothing. The
+// results are the same bit for bit.
+IQK_API int  iqk_amx_experts16_passes(void);
+// for the tests and llama-amx-bench: that number, -1 = as the environment says
+IQK_API void iqk_amx_experts16_passes_enable(int n);
+// What the kernel says of the tokens of an expert that it computes for some of its rows, and whether it takes several passes; for the
+// profile and the tests: how many it did with several passes since the start, or how many in all (all = 1)
+IQK_API void iqk_amx_experts16_count(int n_tok, int several_passes);
+IQK_API long long iqk_amx_experts16_counted(int all);
 
 // The shared expert of a batch the same way, on request: GGML_AMX_SHARED_BF16=1. Its weights are Q8_0_R8: the tiles take them as bf16
 // values, as they do for the other Q8_0 matrices of a batch, and the activations too. Another text again.

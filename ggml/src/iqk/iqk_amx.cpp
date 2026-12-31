@@ -2659,7 +2659,7 @@ void iqk_amx_experts16_tokens(int n, int n_tok, const char * const * rows, void 
     }
 }
 
-void iqk_amx_experts16_product(int n, int n_units, const void * const * weights, int n_tok, const void * tokens, int depth, float * const * out) {
+void iqk_amx_experts16_product(int n, int n_units, const void * const * weights, int n_tok, const void * tokens, int depth, float * const * out, int add) {
     const int    nb = n/32, step = depth > 0 && nb > depth + depth/2 ? depth : nb;
     const size_t panel = 1024*(size_t)nb;
     const char * a = (const char *)tokens;
@@ -2673,13 +2673,13 @@ void iqk_amx_experts16_product(int n, int n_units, const void * const * weights,
                 const char * w = (const char *)weights[u] + 1024*(size_t)b0;
                 const char * next = u + 1 < n_units ? (const char *)weights[u + 1] + 1024*(size_t)b0
                     : (const char *)weights[0] + 1024*(size_t)(b0 + n_blocks < nb ? b0 + n_blocks : 0);
-                experts16_two_lots(ab, w, w + panel, n_blocks, out[u], b0 > 0, tiles, next);
+                experts16_two_lots(ab, w, w + panel, n_blocks, out[u], add || b0 > 0, tiles, next);
             }
         } else {
             for (int u = 0; u < n_units; u += 2) {
                 const bool two = u + 1 < n_units;
                 experts16_one_lot(ab, (const char *)weights[u] + 1024*(size_t)b0, two ? (const char *)weights[u + 1] + 1024*(size_t)b0 : nullptr,
-                        panel, n_blocks, out[u], two ? out[u + 1] : nullptr, b0 > 0, tiles);
+                        panel, n_blocks, out[u], two ? out[u + 1] : nullptr, add || b0 > 0, tiles);
             }
         }
     }
@@ -2876,6 +2876,28 @@ int iqk_amx_experts16(void) {
     return depth > 0 && iqk_amx_bf16() && iqk_amx_experts() > 0 ? depth : 0;
 }
 
+static std::atomic<int> g_experts16_passes{-1};
+
+void iqk_amx_experts16_passes_enable(int n) {
+    g_experts16_passes = n;
+}
+
+static std::atomic<long long> g_experts16_tokens[2];
+
+void iqk_amx_experts16_count(int n_tok, int several_passes) {
+    g_experts16_tokens[several_passes ? 1 : 0].fetch_add(n_tok, std::memory_order_relaxed);
+}
+
+long long iqk_amx_experts16_counted(int all) {
+    return g_experts16_tokens[1].load(std::memory_order_relaxed) + (all ? g_experts16_tokens[0].load(std::memory_order_relaxed) : 0);
+}
+
+int iqk_amx_experts16_passes(void) {
+    static const int env = [] { const char * e = getenv("GGML_AMX_EXPERTS_PASSES"); return e && e[0] ? atoi(e) : 1; }();
+    const int set = g_experts16_passes.load(std::memory_order_relaxed);
+    return set >= 0 ? set : env > 0 ? env : 0;
+}
+
 int iqk_amx_experts(void) {
     return experts_tokens();
 }
@@ -2908,6 +2930,10 @@ void iqk_amx_phases_report(void) {
             fprintf(stderr, "ggml_profile: %10.3f  %5.1f%%  %s\n", us*t/tokens, 100*t/all, k_phase_names[i]);
         }
         fprintf(stderr, "ggml_profile: %10.3f  100.0%%  all\n", us*all/tokens);
+        if (first == IQK_AMX_EXPERT_PHASES && iqk_amx_experts16_counted(1) > 0) {
+            fprintf(stderr, "ggml_profile: %.0f%% of these tokens with the columns in several passes (GGML_AMX_EXPERTS_PASSES)\n",
+                    100.0*(double)iqk_amx_experts16_counted(0)/(double)iqk_amx_experts16_counted(1));
+        }
     }
     if (stream_mode() > 0) {
         fprintf(stderr, "ggml_profile:\nggml_profile: results of the batches written past the caches (GGML_AMX_STREAM): %.1f GB\n", 1e-9*iqk_amx_streamed());
@@ -3107,7 +3133,11 @@ long iqk_amx_experts16_size(int n) { return (long)64*n; }
 void iqk_amx_experts16_weights(int, int, const void *, long, int, void *) {}
 void iqk_amx_to_bf16(const float *, void *, long) {}
 void iqk_amx_experts16_tokens(int, int, const char * const *, void *) {}
-void iqk_amx_experts16_product(int, int, const void * const *, int, const void *, int, float * const *) {}
+void iqk_amx_experts16_product(int, int, const void * const *, int, const void *, int, float * const *, int) {}
+int  iqk_amx_experts16_passes(void) { return 0; }
+void iqk_amx_experts16_passes_enable(int) {}
+void iqk_amx_experts16_count(int, int) {}
+long long iqk_amx_experts16_counted(int) { return 0; }
 void iqk_amx_router(int, int, const void *, long, int, const float *, long, float *, long, float *, float *) {}
 void iqk_router_exact(int, const void *, long, const float *, const int *, int, float *) {}
 int  iqk_amx_attn_fits(int, int, int, int, int, float) { return 0; }

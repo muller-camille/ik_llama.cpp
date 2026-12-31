@@ -1,7 +1,6 @@
-since: rhel8-b5504
+since: rhel8-b5508
 
-Two changes for the reading of a prompt, with the same tokens as before.
+One change for the reading of a prompt with `GGML_AMX_EXPERTS_BF16=1`, with the same tokens as before.
 
-- **The large results of the experts and of `attn_q_b` are written straight to the memory**, without `GGML_AMX_STREAM=1` having to be set. For all the large results this read a text of 318,961 tokens at 1131 tokens/s instead of 1077 (`rhel8-b5504`), but the attention and the matrix after it took a little longer, so they are left out. About 1% more is expected of that; not measured yet. `GGML_AMX_STREAM=1` in `~/.deepseek.conf` does the same as nothing and can stay; `0` goes back, `2` is for all the large results as in `rhel8-b5504`.
-- **Threads that are done early take tokens from the others in more places** (`GGML_AMX_MUL_SHARE=0` goes back): in the attention, in `attn_output_a` and `attn_output_b`, and in the shared expert with `GGML_AMX_SHARED_BF16=1`. They waited 13 to 20% of that time with every setting on (`rhel8-b5504`). Not measured yet.
-- `llama-amx-bench` lets the kernels run for longer after a comparison without AMX: the line after it was up to 20% too slow.
+- **The experts copy their tokens less often** (`GGML_AMX_EXPERTS_PASSES=0` goes back): where the tokens of an expert do not all stay in the L2 cache, the columns are taken in 2 to 4 passes, so that the weights of 128 to 288 rows stay there instead of 32. The tokens were written for the tiles of AMX again for every one of these blocks of rows, 31% of the time of the experts. 3 to 4.5% more is expected with batches of 4096 tokens, less with 2048; not measured yet.
+- `llama-amx-bench` compares the numbers of passes, for the experts of batches of 2048 and of 4096 tokens.

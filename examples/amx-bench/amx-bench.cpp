@@ -202,6 +202,7 @@ static void at_hand(bool large_pages, int ahead) {
     iqk_amx_tokens_ahead(-1);
     iqk_amx_stream(stream_usual);
     iqk_amx_mul_share_enable(1);
+    iqk_amx_experts16_passes_enable(1);
 }
 
 static void add_at_hand(std::vector<way> & ways, const std::function<void()> & usual, bool same = true, const std::string & what = "") {
@@ -218,6 +219,15 @@ static void add_at_hand(std::vector<way> & ways, const std::function<void()> & u
     }
     ways.push_back({ what + "results written by way of the caches (GGML_AMX_STREAM=0)", [=] { at_hand(true, 0); iqk_amx_stream(0); usual(); }, same });
     ways.push_back({ what + "results written past the caches, whatever they are", [=] { at_hand(true, 0); iqk_amx_stream(3); usual(); }, same });
+}
+
+// the columns of an expert in several passes, where its tokens do not all stay in the L2 cache
+static void add_passes(std::vector<way> & ways) {
+    for (int passes : { 0, 2, 4, 8 }) {
+        ways.push_back({ "bf16 values: " + (passes ? "the columns in " + std::to_string(passes) + " passes" : std::string("all the columns at once, as up to rhel8-b5508")) +
+            " (GGML_AMX_EXPERTS_PASSES=" + std::to_string(passes) + ")",
+            [passes] { at_hand(true, 0); iqk_amx_experts16_enable(8); iqk_amx_experts16_passes_enable(passes); }, false });
+    }
 }
 
 // routed: the experts that the tokens pick, which can also take bf16 values; not the shared expert
@@ -245,6 +255,7 @@ static std::vector<way> expert_ways(bool routed) {
         for (int depth : { 16, 32 }) {
             ways.push_back({ "bf16 values: " + std::to_string(32*depth) + " columns at a time instead of 256", [depth] { at_hand(true, 0); iqk_amx_experts16_enable(depth); }, false });
         }
+        add_passes(ways);
     }
     return ways;
 }
@@ -257,6 +268,7 @@ static void usual_ways() {
     iqk_amx_tokens_ahead(-1);
     iqk_amx_stream(-1);
     iqk_amx_experts16_enable(-1);
+    iqk_amx_experts16_passes_enable(-1);
     iqk_amx_shared16_enable(-1);
     iqk_amx_expert_kernel(-1);
     iqk_amx_mul_mode(-1);
@@ -282,9 +294,10 @@ static ggml_context * new_context() {
     return ggml_init(ip);
 }
 
-// Some experts are picked much more often than others, about 82 tokens each as in a batch of a text
-static void experts(bool up_gate) {
-    const int n_experts = check ? 5 : 40, n_tok = check ? 60 : 547, n_used = check ? 3 : 6;
+// Some experts are picked much more often than others, about 82 tokens each as in a batch of a text; large: twice as many, as in a
+// batch of 4096 tokens
+static void experts(bool up_gate, bool large) {
+    const int n_experts = check ? 5 : 40, n_tok = check ? 60 : large ? 1094 : 547, n_used = check ? 3 : 6;
     const int n = check ? 160 : up_gate ? 5120 : 2304, n_rows = check ? 96 : up_gate ? 2304 : 5120;
     arena mem;
     ggml_context * ctx = new_context();
@@ -307,7 +320,14 @@ static void experts(bool up_gate) {
     ggml_tensor * node = up_gate ? ggml_moe_up_gate(ctx, w1, w2, x, ids, GGML_UNARY_OP_SILU) : ggml_mul_mat_id(ctx, w1, x, ids);
     ggml_cgraph * gf = graph_of(ctx, node, mem.take(ggml_nbytes(node)));
     stream_usual = 4;
-    compare(up_gate ? "experts, up and gate" : "experts, down", { gf }, expert_ways(true), node);
+    std::vector<way> ways;
+    if (large) {
+        ways.push_back({ "bf16 values: as in use", [] { at_hand(true, 0); iqk_amx_experts16_enable(8); } });
+        add_passes(ways);
+    } else {
+        ways = expert_ways(true);
+    }
+    compare(std::string(up_gate ? "experts, up and gate" : "experts, down") + (large ? ", a batch of 4096 tokens" : ""), { gf }, ways, node);
     stream_usual = 1;
     usual_ways();
     ggml_free(ctx);
@@ -778,8 +798,10 @@ int main(int argc, char ** argv) {
                 ggml_is_numa() ? " on the NUMA nodes in turn" : "", n_rounds);
     }
     memory();
-    experts(true);
-    experts(false);
+    experts(true, false);
+    experts(false, false);
+    experts(true, true);
+    experts(false, true);
     shared_expert();
     matrix("attn_q_a, 1280 rows of 5120",          5120,  1280, 1);
     matrix("attn_kv, 512 rows of 5120",            5120,   512, 1);
