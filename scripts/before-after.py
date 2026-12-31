@@ -17,25 +17,29 @@ import sys
 from xml.sax.saxutils import escape
 
 TITLE    = "DeepSeek-V4.1 on the 2-socket server, before and after"
-SUBTITLE = "Same machine and same model files: 2 x 16 Xeon cores, 1 TB of RAM, CPU only"
+SUBTITLE = "The same machine: 2 x 16 Xeon cores, 1 TB of RAM, CPU only"
 
 # name, what it is measured on, (figure, unit, text) before, (figure, unit, text) after
 ROWS = [
     ("Generating", "tokens per second, without a draft",
      ("9.4", "tokens/s", "All the weights in the memory of one socket."),
-     ("22.9", "tokens/s", "One copy of the weights per socket (17.1). Then the weights are asked for ahead of "
+     ("23.3", "tokens/s", "One copy of the weights per socket (17.1). Then the weights are asked for ahead of "
                           "their use, the small steps of a token run on one thread, and there is one thread per "
                           "core.")),
     ("Generating with the draft", "DSpark, n_max=4",
      ("25.6", "tokens/s", "The first measurement, on one subject."),
-     ("29.6", "tokens/s", "Mean of five subjects, from 27.2 to 33.6 (31.5 on the subject of the first measurement). "
-                          "The tokens of a draft are verified by all the threads, each on the rows it sees.")),
+     ("34.7", "tokens/s", "Mean of five subjects, from 31.1 to 39.0; 32.5 after a text of 318,961 tokens. All the "
+                          "threads verify the tokens of a draft, and those that wait ask for what they read next.")),
     ("Reading a prompt", "tokens per second",
      ("236", "tokens/s", "Batches of 512 tokens."),
-     ("361", "tokens/s", "Batches of 2048 tokens (326), then their matrix products through Intel AMX, and the "
-                         "indexer in AVX-512.")),
+     ("1221", "tokens/s", "A text of 318,961 tokens in 4 min 21 s; it took 15 min 15 s on 29 Dec (rhel8-b5459). "
+                          "Batches of 4096 tokens, their products, attention, experts and indexer through Intel AMX, "
+                          "and in each batch only the layers that the next one reads. Some of it on request.")),
+    ("Writing a file again", "a script with a name changed, with the draft",
+     ("54.6", "tokens/s", "The drafter alone, 4 tokens at a time."),
+     ("87.1", "tokens/s", "The passages that come again are proposed 7 to 15 tokens at a time (PASSAGES=15).")),
     ("Starting the server again", "a conversation of 10,547 tokens",
-     ("29 s", "", "Read again from its first token (computed: 10,547 tokens at 361 tokens/s)."),
+     ("29 s", "", "Read again from its first token (computed at the 361 tokens/s of rhel8-b5379)."),
      ("0.5 s", "", "Brought back from its file on a RAM disk. After a kill it comes back as it was last saved, and "
                    "what came after is read again.")),
     ("A request larger than the context", "131,072 tokens of context",
@@ -47,9 +51,10 @@ ROWS = [
               "and DeepSeek Harness runs on the server.")),
 ]
 
-NOTE = ("DeepSeek-V4.1-Flash UD-Q4_K_XL. Before: the first builds, 19 to 21 Nov. After: rhel8-b5379 to rhel8-b5390, "
-        "26 and 27 Nov. Generation: means of 5 requests of 200 tokens after a short prompt, 32 threads (64 for the "
-        "25.6). Prompts read: 3,159 to 15,761 tokens before, 12,616 after.")
+NOTE = ("DeepSeek-V4.1-Flash UD-Q4_K_XL. Before: 1017, the first builds, 19 to 21 Nov; prompts of 3,159 to 15,761 tokens. "
+        "After: 1214, rhel8-b5504, 31 Dec, 32 threads, and rhel8-b5474, 29 Dec, for the 23.3. Generation: means of 200 "
+        "tokens after a short prompt, 5 requests with the draft and 2 without. Writing a file again: both figures from "
+        "rhel8-b5504. The last three rows: rhel8-b5379 to rhel8-b5390, 26 and 27 Nov.")
 
 THEMES = {
     "light": dict(surface="#fcfcfb", border="#e1e0d9", primary="#0b0b0b", secondary="#52514e", muted="#898781",

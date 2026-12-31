@@ -6,32 +6,45 @@ This repository runs [DeepSeek-V4.1-Flash](https://huggingface.co/unsloth/DeepSe
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="media/deepseek-before-after-dark.svg">
-  <img src="media/deepseek-before-after-light.svg" width="920" alt="Before and after on the 2-socket server. Generating: 9.4 tokens per second before, 22.9 after. Generating with the DSpark draft: 25.6 before, 29.6 after. Reading a prompt: 236 tokens per second before, 361 after. Starting the server again with a conversation of 10,547 tokens: 29 seconds to read it again before, 0.5 second after. A request larger than the context: read for 6 to 7 minutes before, refused at once after. Agents and tools: a model could not write a Metabase query before; tool calls, DeepSeek's API and DeepSeek Harness work after.">
+  <img src="media/deepseek-before-after-light.svg" width="920" alt="Before and after on the 2-socket server. Generating: 9.4 tokens per second before, 23.3 after. Generating with the DSpark draft: 25.6 before, 34.7 after. Reading a prompt: 236 tokens per second before, 1221 after. Writing a file again with a name changed: 54.6 tokens per second before, 87.1 after. Starting the server again with a conversation of 10,547 tokens: 29 seconds to read it again before, 0.5 second after. A request larger than the context: read for 6 to 7 minutes before, refused at once after. Agents and tools: a model could not write a Metabase query before; tool calls, DeepSeek's API and DeepSeek Harness work after.">
 </picture>
 
 The same as a table:
 
 | | Before | After |
 |---|---|---|
-| Generating, without a draft | 9.4 tokens/s | 22.9 tokens/s |
-| Generating with the DSpark draft | 25.6 tokens/s | 29.6 tokens/s (27.2 to 33.6 with the subject) |
-| Reading a prompt | 236 tokens/s | 361 tokens/s, and 452 with `GGML_AMX_ATTN=1` (see below); a text of 318,961 tokens at 1131 to 1221 tokens/s with `rhel8-b5504` and the switches of [its measurement](docs/deepseek/measurements.md#rhel8-b5504-a-prompt-read-13-faster-19-with-the-results-past-the-caches) |
+| **Reading a prompt** | 236 tokens/s | **1221 tokens/s**, with the settings below: a text of 318,961 tokens in 4 min 21 s. The same text took 15 min 15 s on 29 Dec (349 tokens/s, `rhel8-b5459`) |
+| **Generating with the DSpark draft** | 25.6 tokens/s | **34.7 tokens/s** (31.1 to 39.0 with the subject), and 32.5 after that text of 318,961 tokens |
+| Generating, without a draft | 9.4 tokens/s | 23.3 tokens/s |
+| Writing a file again with a name changed, with the draft | 54.6 tokens/s | 87.1 tokens/s with `PASSAGES=15` |
 | Starting the server again, a conversation of 10,547 tokens | read again from its first token, 29 s (computed from the reading speed) | back from a RAM disk in 0.5 s |
 | A request larger than the context | refused, then read all the same for 6 to 7 minutes | refused at once |
 | Agents and tools | a model could not write a Metabase query | tool calls, DeepSeek's API and DeepSeek Harness work |
 
-Everything is measured on that one server. The build and the conditions of each figure are in [docs/deepseek/releases.md](docs/deepseek/releases.md). The diagram is drawn by `scripts/before-after.py`.
+Everything is measured on that one server: before, the first builds with DeepSeek-V4.1-Flash-1017 and prompts of 3,159 to 15,761 tokens; after, [`rhel8-b5504`](docs/deepseek/measurements.md#rhel8-b5504-a-prompt-read-13-faster-19-with-the-results-past-the-caches) with DeepSeek-V4.1-Flash-1214 (without a draft, `rhel8-b5474`, the last one measured that way). Without a draft the two models run at the same speed, and the drafter of 1214 gives fewer tokens per step (2.02 instead of 2.35), so the gains do not come from the change of model. The last three rows are of `rhel8-b5379` to `rhel8-b5390`. The conditions of each figure are in [docs/deepseek/releases.md](docs/deepseek/releases.md) and [docs/deepseek/measurements.md](docs/deepseek/measurements.md); the diagram is drawn by `scripts/before-after.py`.
+
+**To read at that speed**, on a processor with Intel AMX, add these lines to `~/.deepseek.conf` (see [Run it](#run-it)):
+
+```
+GGML_AMX_ATTN=1
+GGML_AMX_EXPERTS_BF16=1
+GGML_AMX_SHARED_BF16=1
+GGML_AMX_WINDOW=1
+UBATCH=4096
+```
+
+They are off by default because each one changes how the results are rounded, so that the model writes another text; whether the answers are as good has not been compared. `rhel8-b5504` needed `GGML_AMX_STREAM=1` as well, which later releases do by themselves where it helps. With `UBATCH=4096` a new request waits up to 3.6 s for the batch at hand instead of 1.9, and the conversations saved with another `UBATCH` are read again. With the defaults alone, the last measurement is older: 361 tokens/s for a prompt of 12,616 tokens (`rhel8-b5379`).
 
 ## Run it
 
-What it takes: a machine with two sockets and about 780 GiB of free memory for this model (two copies of the weights of 277 GiB, one per socket, the engram table of 189 GiB, the drafter), Linux x64 with glibc 2.28 or newer, and a processor with AVX2. AVX-512 and Intel AMX are used where the processor has them. On a machine with one socket the scripts load the weights once (`rhel8-b5413`): about 475 GiB with the drafter, before the server's own memory, which is why 512 GB is the least it can be tried with. That setup is not measured.
+What it takes: a machine with two sockets and about 780 GiB of free memory for this model (two copies of the weights of 277 GiB, one per socket, the engram table of 189 GiB, the drafter), Linux x64 with glibc 2.28 or newer, and for the packages a processor with AVX-512 BF16 (Sapphire Rapids, Zen 4 or newer; up to `rhel8-b5482` AVX2 is enough). Intel AMX is used where the processor has it. On a machine with one socket the scripts load the weights once (`rhel8-b5413`): about 475 GiB with the drafter, before the server's own memory, which is why 512 GB is the least it can be tried with. That setup is not measured.
 
 1. Take the package of the [latest release](https://github.com/muller-camille/ik_llama.cpp/releases/latest). Nothing has to be installed:
 
    ```
-   curl -L -O https://github.com/muller-camille/ik_llama.cpp/releases/download/rhel8-b5423/ik_llama-rhel8-b5423-bin-rhel8-x64.tar.gz
-   tar xzf ik_llama-rhel8-b5423-bin-rhel8-x64.tar.gz
-   cd ik_llama-rhel8-b5423
+   curl -L -O https://github.com/muller-camille/ik_llama.cpp/releases/download/rhel8-b5504/ik_llama-rhel8-b5504-bin-rhel8-x64.tar.gz
+   tar xzf ik_llama-rhel8-b5504-bin-rhel8-x64.tar.gz
+   cd ik_llama-rhel8-b5504
    ```
 
 2. Repack the model files once, and the drafter. The repacked files are the ones the server maps from the RAM disks:
@@ -176,6 +189,10 @@ One line per change. The figures are tokens per second with `rhel8-b5379` after 
 | Prompt | The experts of a batch in larger pieces, its matrix products shared by rows and tokens, the shared expert through Intel AMX (`rhel8-b5486`) | see the line before | `GGML_EXPERT_PIECES=32`, `GGML_AMX_MUL=0`, `GGML_AMX_SHARED_EXPERT=0` |
 | Server | The refused tokens of a draft taken out without going through the whole context (`rhel8-b5482`) | with the draft, 27.2 generated after a short prompt, 29.2 with it; after 318,961 tokens, 24.3 and 26.2 | |
 | Weights | With the draft: the experts in long runs of rows (`rhel8-b5488`); the threads that wait ask for what they will read next (`rhel8-b5489`) | after a text of 318,961 tokens, 27.7 and 27.8 generated, 29.1 with both | `GGML_EXPERT_RUNS=0`, `GGML_READ_AHEAD=0` |
+| Prompt | The rotations inside the attention and its results in 16 bits, the hyper-connections written and read together, one product of the indexer before the two others (`rhel8-b5491` to `rhel8-b5497`) | on a text of 318,961 tokens, 751 read, 882 with them | `GGML_ROPE_JOIN=0`, `GGML_RESULTS_BF16=0`, `GGML_HC_JOIN=0`, `GGML_INDEXER_ROUGH=0` |
+| Prompt | The experts of a batch with their inputs in 16 bits, on request (`rhel8-b5495`) | on a text of 318,961 tokens, 882 read, 950 with it (`rhel8-b5497`) | `GGML_AMX_EXPERTS_BF16=1` turns it on |
+| Prompt | The indexer in one pass over its keys, the scores of the experts that can be chosen only, threads that take tokens from each other, fewer checkpoints (`rhel8-b5500` to `rhel8-b5504`) | on a text of 318,961 tokens, 950 read, 1077 with them | `GGML_INDEXER_ONE_PASS=0`, `GGML_MOE_SCORES=0`, `GGML_AMX_MUL_SHARE=0`, `LLAMA_CKPT_PLAN=0` |
+| Prompt | Large results written past the caches; on request, the shared expert in 16 bits, layers 0 and 1 through Intel AMX, and batches of 4096 tokens (`rhel8-b5504`) | on a text of 318,961 tokens, 1077 read, 1221 with all four | `GGML_AMX_STREAM=0`; `GGML_AMX_SHARED_BF16=1`, `GGML_AMX_WINDOW=1` and `UBATCH=4096` turn the others on |
 | Server | No walk over the whole conversation before every token, for masks no layer reads (`rhel8-b5464`) | after 318,961 tokens, 19.0 generated, 20.4 with it | |
 | Server | The conversations it sets aside are files on a RAM disk: still there after a restart or a crash, and after a change of the context size | read again from the first token | `--cache-ram-dir DIR`, `CACHE_DIR` |
 | Server | A checkpoint of a conversation no longer copies the rows of everything before it (`rhel8-b5412`); the whole ones of older files are made small when their conversation is read back (`rhel8-b5423`) | at 424,147 tokens: 1543 MiB each, 32 of them, a file of 25 GB | `LLAMA_CKPT_FULL=1` |
@@ -209,6 +226,7 @@ The counts move by one batch (2048 tokens) at a time. The fields are in [docs/de
 - DeepSeek-V4.1-Flash-1214 with its drafter: measured with `rhel8-b5427` and `rhel8-b5450` ([measurements](docs/deepseek/measurements.md#rhel8-b5427-against-rhel8-b5450)). Without the draft it runs at the speed of 1017 (22.8 tokens/s); with it, 26.2 instead of 30.4, its drafter giving 2.02 tokens per step instead of 2.35. A lower draft threshold (`SPEC=dspark:n_max=4,p_min=0.5` or `0.3`) does not bring it back: 26.6 and 26.7, within the noise; without a threshold, 23.9. Several tool calls in one answer: checked on the templates, not run.
 - What the attention through Intel AMX (`GGML_AMX_ATTN=1`) does to the answers. Its speed is measured: a prompt is read 26% faster. It rounds queries, cache rows and attention weights to 8 significant bits, 0.26% from the exact result on random numbers, and the text generated after the same prompt is another one. Whether the answers are as good has not been compared, which is why it is not the default.
 - How much passages proposed when the model writes them again (`PASSAGES=15`) give in daily work. Files written again with a name changed come at 87 tokens/s instead of 55 (`rhel8-b5504`), and nothing is lost where nothing repeats; how much of an answer is such a passage depends on the work.
+- What `GGML_AMX_EXPERTS_BF16=1`, `GGML_AMX_SHARED_BF16=1`, `GGML_AMX_WINDOW=1` and `UBATCH=4096` do to the answers. Their speed is measured: with `GGML_AMX_ATTN=1`, a text of 318,961 tokens read at 1221 tokens/s. Each gives another text after it; the first two are nearer to the exact products than the usual kernel, but the answers have not been compared.
 - What layer 20 on the last 256 tokens of a batch (`rhel8-b5464`, on by default) does to the answers. Its speed is measured. The experts round differently, and the text generated after a text of 318,961 tokens is another one; whether the answers are as good has not been compared. `LLAMA_REPLAY_BOUNDARY=0` gives the texts of `rhel8-b5459`.
 - How long it takes to make the whole checkpoints of a long conversation small (`rhel8-b5423`), once, when it is read back: 0.36 s for 584 MiB in `reprises.sh`, not measured on the conversations of the cache (9 to 42 GB of checkpoints each); the log line `whole checkpoints made small` gives it. That it gives the same texts is checked: `reprises.sh` with `rhel8-b5423` gave the same seven texts with small checkpoints, whole ones, and whole ones made small.
 - The sign of life while a prompt is read (`LLAMA_SSE_KEEPALIVE`, `rhel8-b5421`): read through, not run. A client that streams should get `: keep-alive` lines (or `event: ping`) every 10 s while its prompt is read.
