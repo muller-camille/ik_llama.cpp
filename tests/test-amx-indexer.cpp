@@ -35,7 +35,7 @@ long   iqk_amx_indexer_query_size(int d, int n_head);
 long   iqk_amx_indexer_keys_size(int d);
 void   iqk_amx_indexer_query(int d, int n_head, const float * q, long stride, void * out);
 void   iqk_amx_indexer_query_norms(int d, int n_head, const float * q, long stride, double * q1, double * rest);
-void   iqk_amx_indexer_keys(int d, const uint16_t * const * rows, void * out, float * norm, float * norm2);
+void   iqk_amx_indexer_keys(int d, const uint16_t * const * rows, void * out, float * norm, float * norm2, int parts, const uint16_t * const * next);
 void   iqk_amx_indexer_scores(int d, int n_head, const void * keys, int n_tok, const void * const * query, const float * const * w, float * const * score,
         int rough);
 void   iqk_amx_indexer_query_heads(int d, int n_head, const float * q, long stride, void * out);
@@ -94,7 +94,7 @@ static int test_bound() {
                     for (int r = 0; r < 32; ++r) rows[r] = k.data() + (size_t) r*d;
                     iqk_amx_tiles_begin();
                     iqk_amx_indexer_query(d, n_head, q.data(), d*sizeof(float), bq.data());
-                    iqk_amx_indexer_keys(d, rows, bk.data(), norm, norm2);
+                    iqk_amx_indexer_keys(d, rows, bk.data(), norm, norm2, 2, nullptr);
                     const void  * pq = bq.data();
                     const float * pw = w.data();
                     float       * ps = score;

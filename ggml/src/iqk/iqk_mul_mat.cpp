@@ -1339,28 +1339,79 @@ void expert_amx(int typeA, int n, int Ny, int first_x, int nrc_x, int first_y, i
     if (prof) iqk_amx_phases_add(shared ? IQK_AMX_SHARED_PHASES : IQK_AMX_EXPERT_PHASES, ticks, 4, last_y - first_y);
 }
 
+// The same for bf16 values: nx rows of n columns in each of n_mat matrices, by ny tokens. As bf16 values the weights are four times as
+// large: the up and gate rows that stay in the L2 cache with all of their 5120 columns are 32, and the tokens were written for the
+// tiles once for every 32 rows, 31% of the time of the experts (rhel8-b5504, batches of 4096 tokens). So where the tokens do not all
+// stay in the cache, the columns are taken in passes, as in mul_plan() (iqk_amx.cpp): of fewer columns more rows fit, and the sums
+// wait for the next pass. The sums are added up in the same order.
+struct expert16_order {
+    static constexpr int    k_rows = 32, k_tok = 32, k_max_parts = 64;
+    static constexpr size_t k_l2   = 3u << 19;       // 1.5 MB of the 2 MB, for the weights and the tokens at hand
+    static constexpr size_t k_sums = 2u << 20;       // of a thread, that wait for the next pass
+    bool keep_tokens;
+    int  lots_at_hand;    // lots of 32 tokens that stay while all the rows go by, or
+    int  parts_at_hand;   // lots of 32 rows that stay while all the tokens go by
+    int  kc;              // columns of a pass
+    int  lots_of_sums;    // with several passes: lots of tokens that go through all of them together
+    // passes: iqk_amx_experts16_passes()
+    expert16_order(int n, int nx, int ny, int n_mat, int passes) {
+        const int n_parts = (nx + k_rows - 1)/k_rows, n_lots = (ny + k_tok - 1)/k_tok;
+        const auto parts_that_fit = [=] (int columns) {
+            return std::min(k_max_parts, std::max<int>(1, (int)(k_l2/iqk_amx_experts16_size(columns) - 1)/n_mat));
+        };
+        const auto times = [] (int a, int b) { return (a + b - 1)/b; };
+        // In nanoseconds for a column, by the figures of expert_order: a value of a token copied, a weight read.
+        const int    l_fit = std::max<int>(1, (int)(k_l2/iqk_amx_experts16_size(n)) - n_mat), p_fit = parts_that_fit(n);
+        const double t_tokens = 0.04*ny, t_weights = 0.045*n_mat*nx;
+        keep_tokens   = t_tokens + t_weights*times(n_lots, l_fit) < t_tokens*times(n_parts, p_fit) + t_weights;
+        lots_at_hand  = keep_tokens ? std::min(l_fit, n_lots) : 1;
+        parts_at_hand = keep_tokens ? 1 : std::min(p_fit, n_parts);
+        kc            = n;
+        lots_of_sums  = 1;
+        if (passes <= 0 || n_lots <= l_fit) return;   // every token is written once and every weight read once as it is
+
+        // Several passes. A value of a token takes longer than above, as less often it is still in the L2 cache, and so do the sums
+        // that do not fit there.
+        constexpr double t_value = 0.06, t_sum = 0.15, t_sum_far = 0.3;
+        const double t_products = 0.001*n_mat*nx*ny;
+        double t_best = t_products + (keep_tokens ? t_tokens + t_weights*times(n_lots, l_fit) : t_value*ny*times(n_parts, p_fit) + t_weights);
+        if (passes == 1) t_best *= 0.97;   // for less it is not worth it
+        for (int columns = 256; columns < n; columns += 256) {
+            const int n_pass = times(n, columns);
+            if (passes > 1 ? columns != 256*times(n, 256*passes) : n_pass > 1 && columns > 256 && times(n, columns - 256) == n_pass) continue;
+            const int    p    = std::min(parts_that_fit(columns), n_parts);
+            const size_t sums = (size_t)p*n_mat*k_rows*k_tok*sizeof(float);     // of a lot
+            const int    lots = std::min<int>(n_lots, std::max<size_t>(1, k_sums/sums));
+            const double t    = t_products + t_value*ny*times(n_parts, p) + t_weights*times(n_lots, lots)
+                + (lots*sums <= k_sums/4 ? t_sum : t_sum_far)*(n_pass - 1)*n_mat*nx*ny/n;
+            if (passes == 1 && t >= t_best) continue;
+            t_best        = t;
+            keep_tokens   = false;
+            lots_at_hand  = 1;
+            parts_at_hand = p;
+            kc            = columns;
+            lots_of_sums  = lots;
+        }
+    }
+};
+
 // The same with bf16 values (iqk_amx.h, iqk_amx_experts16): tokens are 32 at a time, and so are rows. info gives the tokens as
 // rows of bf16 values. MXFP4_R8 weights only.
 void expert_amx16(int depth, int n, int Ny, int first_x, int nrc_x, const char * A, const char * Agate, size_t strideA,
         const DataInfo & info, const float * up_b, const float * gate_b, ggml_unary_op op, float limit, float situ_beta, float situ_beta_linear) {
-    constexpr int    k_rows = 32, k_tok = 32, k_max_parts = 64;
-    constexpr size_t k_l2 = 3u << 19;       // 1.5 MB of the 2 MB, for the weights and the tokens at hand
+    constexpr int    k_rows = 32, k_tok = 32, k_max_parts = expert16_order::k_max_parts;
     if (nrc_x <= 0) return;
     const int    pf      = iqk_prefetch_distance();
     const int    stream  = iqk_amx_streams();
     const int    n_mat   = Agate ? 2 : 1;
-    const size_t size    = iqk_amx_experts16_size(n);    // of 32 rows, or of 32 tokens
     const int    n_parts = (nrc_x + k_rows - 1)/k_rows, n_lots = (Ny + k_tok - 1)/k_tok;
-    // As for expert_order: some lots of tokens stay in the L2 cache while all the rows go by, once for each group of lots, or
-    // some rows while all the tokens go by. In nanoseconds, by the figures there: a value of a token copied, a weight read.
-    const int    l_fit = std::max<int>(1, (int)(k_l2/size) - n_mat), p_fit = std::min(k_max_parts, std::max<int>(1, (int)(k_l2/size - 1)/n_mat));
-    const double t_tokens = 0.04*Ny, t_weights = 0.045*n_mat*nrc_x;
-    const bool   keep_tokens = t_tokens + t_weights*((n_lots + l_fit - 1)/l_fit) < t_tokens*((n_parts + p_fit - 1)/p_fit) + t_weights;
-    const int    lots_at_hand  = keep_tokens ? std::min(l_fit, n_lots) : 1;
-    const int    parts_at_hand = keep_tokens ? 1 : std::min(p_fit, n_parts);
+    const expert16_order order(n, nrc_x, Ny, n_mat, iqk_amx_experts16_passes());
+    const int    lots_at_hand = order.lots_at_hand, parts_at_hand = order.parts_at_hand, n_pass = (n + order.kc - 1)/order.kc;
+    const size_t size = iqk_amx_experts16_size(order.kc);    // of 32 rows, or of 32 tokens, over the columns of a pass
 
     constexpr size_t k_sums = k_rows*k_tok*sizeof(float);
-    char * w      = iqk_amx_buffer((parts_at_hand*n_mat + lots_at_hand)*size + parts_at_hand*n_mat*k_sums);
+    const int    lots_of_sums = n_pass > 1 ? order.lots_of_sums : 1;
+    char * w      = iqk_amx_buffer((parts_at_hand*n_mat + lots_at_hand)*size + lots_of_sums*parts_at_hand*n_mat*k_sums);
     char * tokens = w + parts_at_hand*n_mat*size;
     float * sums  = (float *)(tokens + lots_at_hand*size);
     alignas(64) float act[k_rows*k_tok];
@@ -1380,28 +1431,46 @@ void expert_amx16(int depth, int n, int Ny, int first_x, int nrc_x, const char *
     };
 
     const auto n_rows = [&] (int p) { return std::min(k_rows, nrc_x - k_rows*p); };
-    const auto weights = [&] (int p, int k) {
-        const size_t at = (first_x + k_rows*p)*strideA;
+    // of the columns from c0 on
+    const auto n_cols = [&] (int c0) { return std::min(order.kc, n - c0); };
+    const auto weights = [&] (int p, int k, int c0) {
+        const size_t at = (first_x + k_rows*p)*strideA + c0/32*sizeof(block_mxfp4_r8);
         // the gate first, then the up matrix
-        if (Agate) iqk_amx_experts16_weights(n, n_rows(p), Agate + at, strideA, pf, w + 2*k*size);
-        iqk_amx_experts16_weights(n, n_rows(p), A + at, strideA, pf, w + (n_mat*k + n_mat - 1)*size);
+        if (Agate) iqk_amx_experts16_weights(n_cols(c0), n_rows(p), Agate + at, strideA, pf, w + 2*k*size);
+        iqk_amx_experts16_weights(n_cols(c0), n_rows(p), A + at, strideA, pf, w + (n_mat*k + n_mat - 1)*size);
         lap(0);
     };
-    const auto activations = [&] (int l, int k) {
+    // the tokens of lot l, from column c0 on
+    const auto rows_of = [&] (int l, int c0, const char ** rows) {
         const int nt = std::min(k_tok, Ny - k_tok*l);
+        for (int t = 0; t < nt; ++t) rows[t] = info.src1_row(k_tok*l + t) + 2*(size_t)c0;
+        return nt;
+    };
+    const auto activations = [&] (int l, int k, int c0) {
         const char * rows[k_tok];
-        for (int t = 0; t < nt; ++t) rows[t] = info.src1_row(k_tok*l + t);
-        iqk_amx_experts16_tokens(n, nt, rows, tokens + k*size);
+        const int nt = rows_of(l, c0, rows);
+        iqk_amx_experts16_tokens(n_cols(c0), nt, rows, tokens + k*size);
         lap(1);
     };
-    // the parts [p0, p0 + np), which are the first ones at hand, by lot l
-    const auto products = [&] (int p0, int np, int l, int kl) {
+    // the parts [p0, p0 + np), which are the first ones at hand, by lot l, over the columns from c0 on; ks: where the sums are.
+    // goes_on: lot l + 1 comes next, by the same weights
+    const auto products = [&] (int p0, int np, int l, int kl, int c0, int ks, bool goes_on) {
         const int nt = std::min(k_tok, Ny - k_tok*l);
         const void * from[2*k_max_parts];
         float      * to[2*k_max_parts];
-        for (int u = 0; u < np*n_mat; ++u) { from[u] = w + u*size; to[u] = sums + (size_t)u*k_rows*k_tok; }
-        iqk_amx_experts16_product(n, np*n_mat, from, nt, tokens + kl*size, depth, to);
+        for (int u = 0; u < np*n_mat; ++u) { from[u] = w + u*size; to[u] = sums + ((size_t)ks*parts_at_hand*n_mat + u)*k_rows*k_tok; }
+        const char * rows[k_tok];
+        iqk_amx_next next = { rows, 0, nullptr, 0 };
+        if (goes_on) {
+            next.n_rows = rows_of(l + 1, c0, rows);
+            if (c0 > 0) {
+                next.sums   = sums + (size_t)(ks + 1)*parts_at_hand*n_mat*k_rows*k_tok;
+                next.n_sums = (long)np*n_mat*k_rows*k_tok;
+            }
+        }
+        iqk_amx_experts16_product(n_cols(c0), np*n_mat, from, nt, tokens + kl*size, depth, to, c0 > 0, goes_on ? &next : nullptr);
         lap(2);
+        if (c0 + order.kc < n) return;
         for (int k = 0; k < np; ++k) {
             const int p = p0 + k, nx = n_rows(p), ix = k_rows*p;
             const float * up = to[n_mat*k + n_mat - 1];
@@ -1416,27 +1485,35 @@ void expert_amx16(int depth, int n, int Ny, int first_x, int nrc_x, const char *
         lap(3);
     };
 
-    if (keep_tokens) {
+    if (order.keep_tokens) {
         for (int l0 = 0; l0 < n_lots; l0 += lots_at_hand) {
             const int l1 = std::min(n_lots, l0 + lots_at_hand);
-            for (int l = l0; l < l1; ++l) activations(l, l - l0);
+            for (int l = l0; l < l1; ++l) activations(l, l - l0, 0);
             for (int p = 0; p < n_parts; ++p) {
-                weights(p, 0);
-                for (int l = l0; l < l1; ++l) products(p, 1, l, l - l0);
+                weights(p, 0, 0);
+                for (int l = l0; l < l1; ++l) products(p, 1, l, l - l0, 0, 0, false);
             }
         }
     } else {
         for (int p0 = 0; p0 < n_parts; p0 += parts_at_hand) {
             const int np = std::min(parts_at_hand, n_parts - p0);
-            for (int k = 0; k < np; ++k) weights(p0 + k, k);
-            for (int l = 0; l < n_lots; ++l) {
-                activations(l, 0);
-                products(p0, np, l, 0);
+            // with several passes the sums of so many lots wait for the next one
+            const int lots = n_pass > 1 ? lots_of_sums : n_lots;
+            for (int l0 = 0; l0 < n_lots; l0 += lots) {
+                const int l1 = std::min(n_lots, l0 + lots);
+                for (int c0 = 0; c0 < n; c0 += order.kc) {
+                    for (int k = 0; k < np; ++k) weights(p0 + k, k, c0);
+                    for (int l = l0; l < l1; ++l) {
+                        activations(l, 0, c0);
+                        products(p0, np, l, 0, c0, n_pass > 1 ? l - l0 : 0, l + 1 < l1);
+                    }
+                }
             }
         }
     }
     if (stream) iqk_amx_stream_end();
     if (prof) iqk_amx_phases_add(IQK_AMX_EXPERT_PHASES, ticks, 4, Ny);
+    iqk_amx_experts16_count(Ny, n_pass > 1);
 }
 
 // The threads on the shared expert as a grid: groups of tokens by groups of rows. The number of groups of tokens with the

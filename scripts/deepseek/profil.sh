@@ -25,6 +25,12 @@
 # résultat donne chaque essai, la moyenne et les extrêmes. Plusieurs sujets, parce qu'avec le drafter la
 # vitesse tient au texte : sur un seul, deux passes qui n'écrivent pas le même ne se comparent pas.
 #
+# MESSAGES="30 200 1000" ./profil.sh mesure autre chose : ce qu'on attend après un message court dans une
+# conversation longue. Une seule passe (et une par réglage de VARS) : le serveur lit le texte long, puis reçoit
+# N_MESSAGES messages de chacune de ces longueurs, chacun à la suite de tout ce qui précède, réponses comprises.
+# Le résultat donne pour chacun les tokens lus, le temps de lecture, le temps avant le premier token de la
+# réponse et ce que le serveur fait en dehors de la lecture (retrouver la conversation, points de reprise).
+#
 # Avec un drafter, le résultat donne aussi pour chaque passe les pas du drafter (une proposition et sa
 # vérification par le modèle) : leur durée (ms/pas) et les tokens produits par pas (tok/pas).
 #
@@ -76,6 +82,8 @@
 #              - hors de la liste : GGML_AMX_EXPERTS_BF16=1 calcule les experts d'un lot en bf16, plus près du résultat exact et
 #                sans doute plus vite ; le texte n'est plus le même, l'empreinte non plus. À comparer avec
 #                VARS=GGML_AMX_EXPERTS_BF16=1 (MOE_FUSED_UP_GATE et MUL_MAT_ID, à la lecture)
+#              - hors de la liste : GGML_AMX_EXPERTS_PASSES=0, avec GGML_AMX_EXPERTS_BF16=1, prend toutes les colonnes d'un expert
+#                à la fois, comme jusqu'à rhel8-b5508, au lieu de plusieurs passes ; même texte (les deux mêmes opérations)
 #              - hors de la liste : GGML_AMX_SHARED_BF16=1 fait de même pour l'expert partagé d'un lot (FUSED_UP_GATE, à la
 #                lecture) ; encore un autre texte, et une autre empreinte
 #              - GGML_INDEXER_TOGETHER=0 : dans l'indexeur d'un lot, les lignes de clés sont celles des tuiles AMX, comme
@@ -111,6 +119,15 @@
 #              - GGML_AMX_MUL_SHARE=0 : dans un lot, chaque thread calcule sa part d'une matrice et rien de plus, comme jusqu'à
 #                rhel8-b5501, au lieu de prendre des tokens aux autres quand il a fini (attn_q_b et ffn_down_shexp ; après
 #                rhel8-b5504 aussi FLASH_ATTN_EXT, attn_output_a, attn_output_b et FUSED_UP_GATE, à la lecture) ; même texte
+#              - GGML_AMX_LOTS_AHEAD=0 : dans un lot, les matrices et les experts ne demandent pas d'avance les 32 tokens suivants
+#                pendant qu'ils calculent avec les précédents, comme jusqu'à rhel8-b5510 ; même texte
+#              - GGML_ENGRAM_JOIN=0 : à la lecture, la mémoire des n-grammes s'ajoute aux flux en une dizaine d'opérations, comme
+#                jusqu'à rhel8-b5510, au lieu d'une seule (ENGRAM_ADD engram_out) ; même texte
+#              - GGML_INDEXER_KEYS_AHEAD=0 : pour un brouillon, l'indexeur ne demande pas d'avance les clés suivantes, et
+#                GGML_INDEXER_GUESS=0 : il cherche les meilleures lignes en partant de rien, au lieu de partir de l'endroit où il
+#                a fini au pas précédent ; comme jusqu'à rhel8-b5511 ; même texte (INDEXER_TOPK, contexte long)
+#              - GGML_EXPERTS_JOIN=0 : pour un brouillon, l'expert partagé est calculé avant les autres, comme jusqu'à
+#                rhel8-b5511, au lieu de l'être en même temps ; même texte (FUSED_UP_GATE + MOE_FUSED_UP_GATE, MUL_MAT + MUL_MAT_ID)
 #              - GGML_MOE_CHOICE=0 : les experts sont choisis en six étapes, comme jusqu'à rhel8-b5496 (lignes UNARY
 #                ffn_moe_probs, ARGSORT et SUM_ROWS, à la génération) ; même texte
 #              - GGML_RESULTS_BF16=0, avec GGML_AMX_ATTN=1 : les résultats de l'attention d'un lot écrits en 32 bits, comme
@@ -160,6 +177,8 @@
 #              deepseek.sh). Cette passe se fait deux fois : après la question courte, où rien ne se répète, et quand
 #              le modèle récrit un fichier avec un nom changé (COPIE), chaque fois à côté de sa passe de référence.
 #              (VARS="GGML_INDEXER_512=0" n'en essaie qu'un ; VARS= ne mesure que les nombres de threads)
+#   MESSAGES   longueurs, en tokens, des messages d'une conversation longue (voir plus haut) ; vide par défaut
+#   N_MESSAGES messages de chaque longueur, 4 par défaut. Le chronométrage laisse de côté le premier de chacune
 #   ESSAIS     requêtes par passe, 5 par défaut ; LECTURES, lectures d'un texte neuf parmi elles, 3 ;
 #              N_PREDICT, tokens produits par requête, 200
 #   COPIE      1 = une passe de référence de plus : le modèle récrit un de ces scripts, un nom changé partout, N_COPIE
@@ -271,6 +290,15 @@ if [ "$RAPIDE" = 1 ]; then
     ESSAIS=${ESSAIS:-2}
     LECTURES=${LECTURES:-1}
 fi
+MESSAGES=${MESSAGES:-}
+N_MESSAGES=${N_MESSAGES:-4}
+if [ -n "$MESSAGES" ]; then
+    VARS=${VARS-}
+    CONTEXTE=${CONTEXTE:-100000}
+    ESSAIS=1
+    LECTURES=1
+    COPIE=0
+fi
 VARS=${VARS-GGML_AMX=0 GGML_AMX_ATTN=1 UBATCH=512 UBATCH=4096 GGML_INDEXER_512=0 GGML_FA_ROW_GROUPS=-1 GGML_LAZY_CONCAT=0 GGML_FA_SKIP_MASKED=0 GGML_SHARE_ROWS=0 GGML_HC_PROJ=0 GGML_SERIAL_NODES=0 IQK_PREFETCH=0 GGML_NUMA_BARRIER=0 GGML_INDEXER_PAR=0 GGML_INDEXER_AMX=0 GGML_INDEXER_ROUGH=0 GGML_AMX_EXPERTS=0 GGML_EXPERT_PIECES=32 GGML_AMX_MUL=0 GGML_AMX_MUL=1 GGML_AMX_SHARED_EXPERT=0 GGML_HC_BATCH=0 GGML_HC_JOIN=0 GGML_ROPE_JOIN=0 GGML_HC_PARTS=0 GGML_SHARE_NORMS=0 LLAMA_CKPT_THREADS=1 GGML_SHARE_SLICES=0 GGML_EXPERT_RUNS=0 GGML_READ_AHEAD=0 GGML_AHEAD_EXPERTS=0 LLAMA_GRAPH_SLOTS=0 LLAMA_REPLAY_BOUNDARY=0 LLAMA_REPLAY_LAST=0}
 CONTEXTE=${CONTEXTE:-16000}
 CTX=${CTX:-131072}
@@ -306,6 +334,10 @@ for n in "$ESSAIS" "$LECTURES" "$N_PREDICT" "$N_COPIE"; do
     [[ $n =~ ^[1-9][0-9]*$ ]] || { echo "ESSAIS, LECTURES, N_PREDICT et N_COPIE sont des nombres, au moins 1."; exit 1; }
 done
 [ "$LECTURES" -le "$ESSAIS" ] || LECTURES=$ESSAIS
+for n in $MESSAGES "$N_MESSAGES"; do
+    [[ $n =~ ^[1-9][0-9]*$ ]] || { echo "MESSAGES est une suite de longueurs en tokens, comme \"30 200 1000\", et N_MESSAGES un nombre."; exit 1; }
+done
+[ -z "$MESSAGES" ] || [ "$CONTEXTE" -gt 0 ] || { echo "MESSAGES demande un texte long : CONTEXTE=100000 par exemple."; exit 1; }
 IK_DIR=$(cd "$IK_DIR" && pwd)
 
 PID=
@@ -426,6 +458,7 @@ fi
 # -1 : un fichier que le modèle récrit
 CONTEXTES="0"
 [ "$CONTEXTE" -le 0 ] || CONTEXTES="0 $CONTEXTE"
+[ -z "$MESSAGES" ] || CONTEXTES=$CONTEXTE
 # contextes_de <réglage> : où ce réglage se mesure
 contextes_de() {
     case $1 in
@@ -455,6 +488,7 @@ else
     S_TOTAL=$(( N_PASSES*S_COURTE ))
 fi
 S_TOTAL=$(( S_TOTAL + N_COPIES*(40 + ESSAIS*(N_COPIE/20 + 8)) ))
+[ -z "$MESSAGES" ] || S_TOTAL=$(( N_PASSES*(60 + CONTEXTE/250 + 5*N_MESSAGES*$(set -- $MESSAGES; echo $#)) ))
 if [ "$S_TOTAL" -ge 5400 ]; then
     DUREE="$(( (S_TOTAL + 900)/1800 / 2 )) h$([ $(( (S_TOTAL + 900)/1800 % 2 )) -eq 1 ] && echo " 30" || true)"
 else
@@ -475,7 +509,12 @@ fi
     echo "essais par passe : $ESSAIS, dont $LECTURES lectures d'un texte neuf ; réglages : ${VARS:-aucun}"
 } > "$OUT" 2>&1
 echo "== Résultat dans $OUT"
-echo "== $N_PASSES passes, environ $DUREE : threads $THREADS, drafter $NOM_DRAFT, $ESSAIS essais par passe"
+if [ -n "$MESSAGES" ]; then
+    echo "messages de $MESSAGES tokens dans une conversation longue, $N_MESSAGES de chaque longueur" >> "$OUT"
+    echo "== $N_PASSES passe(s), environ $DUREE : threads $THREADS, drafter $NOM_DRAFT, messages de $MESSAGES tokens"
+else
+    echo "== $N_PASSES passes, environ $DUREE : threads $THREADS, drafter $NOM_DRAFT, $ESSAIS essais par passe"
+fi
 [ "$RAPIDE" = 1 ] || [ "$S_TOTAL" -lt 2400 ] || echo "   (RAPIDE=1 : la version courte ; Ctrl+C écrit le résumé des passes faites)"
 
 # les sujets des essais, la question et le titre : l'essai i prend le sujet i, puis on recommence au premier.
@@ -505,6 +544,79 @@ remplir() {
         printf 'Note %d. The archive of the city keeps the registers of the guilds, the maps of the river and the letters of the merchants who crossed the bridge every morning before the market opened. Each volume was copied by hand, checked against the older one and stored on the upper floor, away from the damp of the cellars.\\n\\n' "$i"
         i=$((i+1))
     done
+}
+
+# message <longueur> <numéro> : un message d'à peu près tant de tokens, déjà échappé pour JSON. Des notes de 85
+# tokens environ, toutes différentes, puis une question.
+message() {
+    local n=$(( ($1 - 25)/85 )) i
+    printf '\\n\\n'
+    for i in $(seq 1 "$n"); do
+        printf 'Entry %d of day %d. The mill on the north bank ground %d sacks of barley, the ferry carried %d passengers, and the clerk wrote down the price of salt, of rope and of candles before the council met. A cart lost a wheel near the old gate, so the baker opened late, and the lamps on the quay were lit an hour after sunset because of the wind.\\n\\n' \
+            "$i" "$2" "$((40 + (i*37 + $2*11)%90))" "$((15 + (i*53 + $2*29)%200))"
+    done
+    printf 'Question %d: what should the clerk of day %d write down next? Answer in one sentence.\\n\\nAnswer:' "$2" "$2"
+}
+
+# chiffre <réponse du serveur> <nom> : la valeur de ce nom dans la réponse, 0 si elle n'y est pas
+chiffre() {
+    local v
+    v=$(echo "$1" | grep -o "\"$2\":[0-9.]*" | head -1 | cut -d: -f2 || true)
+    echo "${v:-0}"
+}
+
+# converser <tokens de texte> : la passe de MESSAGES. Remplit lu et lectures (le texte long) et valeurs (les
+# tokens/s produits), comme les essais des autres passes.
+converser() {
+    local dialogue=/tmp/profil-dialogue-$$.txt demande=/tmp/profil-invite-$$.json longueur j m=0 rep texte total lignes points
+    local pn pm gn gm avant hors
+    # suite <tokens à produire> : envoie toute la conversation, met la réponse dans rep, à la suite de la conversation, et le temps dans total
+    suite() {
+        { printf '{"prompt":"'; cat "$dialogue"; printf '","n_predict":%d,"temperature":0,"cache_prompt":true}' "$1"; } > "$demande"
+        rep=$(curl -s -w '\nDUREE %{time_total}\n' "http://127.0.0.1:$PORT/completion" -H "Content-Type: application/json" \
+                -H "Authorization: Bearer $API_KEY" -d @"$demande" || true)
+        total=$(echo "$rep" | sed -n 's/^DUREE //p' | tr ',' '.')
+        texte=$(echo "$rep" | grep -o '"content":"\(\\.\|[^"\\]\)*"' | head -1 | cut -c12- | sed 's/"$//' || true)
+        printf '%s' "$texte" >> "$dialogue"
+    }
+    { printf 'Volume 1.\\n\\n'; remplir "$1"; printf 'Question 0: what does the archive of the city keep? Answer in one sentence.\\n\\nAnswer:'; } > "$dialogue"
+    suite 24
+    if [ -z "$texte" ]; then
+        dire "texte lu : pas de réponse"
+        rm -f "$dialogue" "$demande"
+        return 0
+    fi
+    lu=$(chiffre "$rep" prompt_n)
+    lectures+=("$(chiffre "$rep" prompt_per_second)")
+    dire "texte lu : $lu tokens, $(printf '%.1f' "${lectures[0]}") tokens/s"
+    dire "réponse : $(echo "$texte" | cut -c1-150)"
+    for longueur in $MESSAGES; do
+        local tout=()
+        for j in $(seq 1 "$N_MESSAGES"); do
+            m=$((m + 1))
+            message "$longueur" "$m" >> "$dialogue"
+            lignes=$(wc -l < "$LOG")
+            suite 24
+            if [ -z "$texte" ]; then
+                dire "message $m : pas de réponse"
+                continue
+            fi
+            pn=$(chiffre "$rep" prompt_n); pm=$(chiffre "$rep" prompt_ms); gn=$(chiffre "$rep" predicted_n); gm=$(chiffre "$rep" predicted_ms)
+            read -r avant hors <<< "$(awk -v t="$total" -v p="$pm" -v g="$gm" 'BEGIN { printf "%.0f %.0f", 1000*t - g, 1000*t - g - p }')"
+            # ce que le journal du serveur dit des points de reprise pendant ce message
+            points=$(tail -n +"$((lignes + 1))" "$LOG" | awk '
+                /created context checkpoint/  { f++; if (match($0, /took *[0-9.]+/)) { split(substr($0, RSTART, RLENGTH), a, " "); fm += a[2] } }
+                /restored context checkpoint/ { r++; if (match($0, /took *[0-9.]+/)) { split(substr($0, RSTART, RLENGTH), a, " "); rm += a[2] } }
+                END { printf "%d fait(s) en %.0f ms, %d repris en %.0f ms", f, fm, r, rm }')
+            dire "message $m, $longueur tokens environ : $pn lus en $(printf '%.0f' "$pm") ms ; $avant ms avant le premier token, dont $hors hors de la lecture ;" \
+                 "$gn produits ; points de reprise : $points"
+            tout+=("$pn $pm $avant $hors")
+            valeurs+=("$(chiffre "$rep" predicted_per_second)")
+        done
+        [ ${#tout[@]} -eq 0 ] || dire "messages de $longueur tokens environ, moyenne : $(printf '%s\n' "${tout[@]}" |
+            awk '{ n += $1; l += $2; a += $3; h += $4 } END { printf "%.0f lus en %.0f ms ; %.0f ms avant le premier token, dont %.0f hors de la lecture", n/NR, l/NR, a/NR, h/NR }')"
+    done
+    rm -f "$dialogue" "$demande"
 }
 
 # resumer <threads> <drafter ou vide> <contexte> <réglage> <tokens lus> <lecture> <sortie> <min> <max> <acceptés>
@@ -591,8 +703,12 @@ passe() {
 
     # la requête passe par un fichier : un texte long ne tient pas sur une ligne de commande
     invite=/tmp/profil-invite-$$.json
-    local valeurs=() lectures=() k l mini="-" maxi="-" n
-    for i in $(seq 1 "$ESSAIS"); do
+    local valeurs=() lectures=() k l mini="-" maxi="-" n essais=$ESSAIS
+    if [ -n "$MESSAGES" ]; then
+        essais=0
+        converser "$contexte"
+    fi
+    for i in $(seq 1 "$essais"); do
         # après le texte long, les LECTURES premiers essais lisent chacun un texte neuf : sa première ligne
         # change, le serveur ne retrouve donc rien dans son cache. Les essais suivants reprennent le dernier.
         k=$(( i < LECTURES ? i : LECTURES ))

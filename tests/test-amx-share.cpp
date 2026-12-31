@@ -46,6 +46,7 @@ static ggml_tensor * weights(ggml_context * ctx, int n_in, int n_out) {
 struct shape { int nx, ne00, ny; std::vector<int> threads; int n_groups = 1; };
 
 static int n_ways[2] = {};   // products whose last pass alone was shared, and whole ones
+static int n_late[2] = {};   // of the former, those with a thread that begins last, and how many of them the others waited in
 
 static void test_product(const shape & s) {
     ggml_init_params ip = { (size_t) 2*s.nx*s.ne00*s.n_groups + ((size_t) 16 << 20), nullptr, false };
@@ -84,7 +85,7 @@ static void test_product(const shape & s) {
         // way 1: a thread is late; 2: a thread computes nothing of its own before the others are done; 3: only one thread computes its own
         const int late = rnd(0, nth - 1);
         std::vector<std::thread> threads;
-        std::atomic<int> finished{0};
+        std::atomic<int> finished{0}, own_done{0};
         for (int ith = 0; ith < nth; ++ith) threads.emplace_back([&, ith] {
             iqk_amx_thread_nodes(nth, n_nodes);
             shared += iqk_amx_mul_share_init(slots, s.n_groups, s.nx, s.ny, s.ne00, w->type, ith, nth);
@@ -97,12 +98,13 @@ static void test_product(const shape & s) {
                 iqk_amx_mul_share_run(slots, steal, s.n_groups, s.nx, s.ny, s.ne00, w->data, w->nb[1], step_w, b, row, step_b, y.data(), stride, step_y, ith, nth);
             };
             if (way == 1 && ith == late) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            // with several passes the others wait for the late thread to get to its last one: it cannot wait for them
-            if (way == 2 && !whole && ith == late) std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            // with several passes the others wait for the late thread to get to its last one: it waits for their own parts only
+            if (way == 2 && !whole && ith == late) while (own_done < nth - 1) std::this_thread::yield();
             const bool waits = whole && (way == 2 ? ith == late : way == 3 && ith != late);
             if (!waits) {
                 iqk_amx_share_waited();
                 run(0);
+                ++own_done;
                 run(1);
                 waited += iqk_amx_share_waited();
                 ++finished;
@@ -121,14 +123,20 @@ static void test_product(const shape & s) {
         const bool whole = n_whole == nth;
         ++n_ways[whole];
         check(whole || n_whole == 0, "a part of the threads has nothing", s.nx, s.ny, s.ne00, nth, way);
-        // the others had nothing to do until the late thread got to its last pass: the profile is told; as a whole nobody waits
-        if (whole ? waited > 0 : way == 2 && waited == 0) check(false, "not what the threads waited", s.nx, s.ny, s.ne00, nth, way);
+        // the others have nothing to do until the late thread gets to its last pass, and the profile is told, unless the machine gives them
+        // no time meanwhile; as a whole nobody waits
+        if (whole) check(waited == 0, "waited for nothing", s.nx, s.ny, s.ne00, nth, way);
+        else if (way == 2) { ++n_late[0]; n_late[1] += waited > 0; }
         if (way >= 2 && whole) check(iqk_share_stolen() > stolen, "nothing was taken", s.nx, s.ny, s.ne00, nth, way);
     }
     check(n_shared > 0, "never shared", s.nx, s.ny, s.ne00, 0, 0);
     check(iqk_share_stolen() > stolen_before, "nothing was ever taken", s.nx, s.ny, s.ne00, 0, 0);
     ggml_free(ctx);
 }
+
+// Which thread of the test this is, and what it has to do slowly (test_up_gate, way 4)
+static thread_local int  t_ith = 0;
+static thread_local bool t_held = false;
 
 // the up and gate matrices: the result is gate times up plus the number of the token and of the row
 static void test_up_gate(int nx, int ne00, int ny, const std::vector<int> & all_threads) {
@@ -144,9 +152,28 @@ static void test_up_gate(int nx, int ne00, int ny, const std::vector<int> & all_
         if (t < 40 || t%7 == 0) for (auto & v : x) v = nd(rng);
         iqk_amx_from_float(x.data(), b + (size_t) t*row, ne00);
     }
-    struct result { std::vector<float> y; std::vector<std::atomic<int>> times; int nx; result(int nx, int ny) : y((size_t) nx*ny, -7.0f), times((size_t) nx*ny), nx(nx) {} };
+    struct result { std::vector<float> y; std::vector<std::atomic<int>> times; int nx;
+        std::vector<int> * owner = nullptr;   // [lot][32 rows]: whose part it is
+        std::atomic<int> n_slow{0};
+        int slow = -1;                        // the thread that is slow in its first rows; -1: write down whose part is whose, if there is a place
+        result(int nx, int ny) : y((size_t) nx*ny, -7.0f), times((size_t) nx*ny), nx(nx) {} };
     const auto finish = [] (void * p, long t, int nt, long r, int nr, float * g, float * u) {
         auto & to = *(result *) p;
+        if (to.owner) {
+            int & owner = (*to.owner)[(size_t) t/32*((to.nx + 31)/32) + r/32];
+            if (to.slow < 0) {
+                owner = t_ith;
+            } else if (owner != t_ith) {
+                // Taken from another thread: this one takes long over the sums that it was given. Whoever made them is at its next rows
+                // meanwhile and must not write over them.
+                if (!t_held) std::this_thread::sleep_for(std::chrono::milliseconds(400));
+                t_held = true;
+            } else if (owner == to.slow && !t_held) {
+                // the slow one, until something was taken from it
+                std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                if (++to.n_slow == 24) t_held = true;
+            }
+        }
         for (int j = 0; j < nt; ++j) for (int i = 0; i < nr; ++i) {
             const size_t at = (size_t) (t + j)*to.nx + r + i;
             to.y[at] = g[32*j + i]*u[32*j + i] + (float) (t + j) + 0.001f*(r + i);
@@ -157,11 +184,15 @@ static void test_up_gate(int nx, int ne00, int ny, const std::vector<int> & all_
     result ref(nx, ny);
     iqk_amx_up_gate16(nullptr, nx, ny, ne00, up->data, gate->data, up->nb[1], b, row, 0, 1, finish, &ref);
     const long stolen = iqk_share_stolen();
-    for (int nth : all_threads) for (int n_nodes : { 1, 2 }) for (int way = 0; way < 4; ++way) {
+    std::vector<int> owner;
+    for (int nth : all_threads) for (int n_nodes : { 1, 2 }) for (int way = 0; way < 5; ++way) {
         if (nth%n_nodes != 0) continue;
         std::vector<char> slot_mem((size_t) (nth + 1)*IQK_SHARE_SLOT_SIZE);
         void * slots = (void *) (((uintptr_t) slot_mem.data() + IQK_SHARE_SLOT_SIZE - 1) & ~(uintptr_t) (IQK_SHARE_SLOT_SIZE - 1));
         result y(nx, ny);
+        if (way == 3) owner.assign((size_t) (ny + 31)/32*((nx + 31)/32), -1);
+        if (way >= 3) y.owner = &owner;
+        if (way == 4) y.slow = nth - 1;
         const int late = rnd(0, nth - 1);
         std::atomic<int> opened{0}, done{0};
         std::vector<std::thread> threads;
@@ -170,7 +201,9 @@ static void test_up_gate(int nx, int ne00, int ny, const std::vector<int> & all_
             iqk_share_open(slots, ith, 0, 0, 0);
             ++opened;
             while (opened < nth) std::this_thread::yield();
-            // way 1 and 2: a thread is late, 3: nothing is taken
+            t_ith  = ith;
+            t_held = false;
+            // way 1 and 2: a thread is late, 3: nothing is taken, 4: a thread is slow, and what is taken from it takes long
             if ((way == 1 || way == 2) && ith == late) std::this_thread::sleep_for(std::chrono::milliseconds(way == 1 ? 3 : 20));
             iqk_amx_up_gate16(way == 3 ? nullptr : slots, nx, ny, ne00, up->data, gate->data, up->nb[1], b, row, ith, nth, finish, &y);
             // as at the end of a node: what the others go on with stays until all of them are done
@@ -307,6 +340,7 @@ int main() {
     test_attention(128,  5, 257, 400, 96);
     for (const int n_tok : { 256, 401 }) for (const int n_in : { 1280, 2304 }) test_graph(n_in, n_tok);
     test_groups_graph(4096, 1024, 4, 1030);
+    check(2*n_late[1] > n_late[0], "the threads did not wait for the late one", n_late[0], n_late[1], 0, 0, 2);
     check(n_ways[0] > 0 && n_ways[1] > 0, "not both ways", n_ways[0], n_ways[1], 0, 0, 0);
     printf("%d runs, %d products shared as a whole and %d in their last pass, %ld units taken from other threads, %d failed\n",
         n_runs, n_ways[1], n_ways[0], iqk_share_stolen(), n_fail);

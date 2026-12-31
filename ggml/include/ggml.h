@@ -754,6 +754,7 @@ extern "C" {
         GGML_OP_FMA,
         GGML_OP_MULTI_ADD_UNARY,
         GGML_OP_HC_PROJ,
+        GGML_OP_ENGRAM_ADD,
 
         GGML_OP_COUNT,
     };
@@ -1379,6 +1380,13 @@ extern "C" {
     // The small steps of a few tokens that the threads do on the way (GGML_DRAFT_JOIN), for the tests: 1, 0, or -1 = as the
     // environment says; and how many nodes of a graph are not computed by themselves for that reason, norms by slices included
     GGML_API void ggml_draft_join_enable(int on);
+    // The shared expert of DeepSeek-V4 and the others, for a few tokens: their up and gate matrices together, then their down matrices,
+    // where the graph has them one right after the other and src[3] of the MUL_MAT_ID is the input of the shared down matrix
+    // (GGML_EXPERTS_JOIN=0 in the environment: one after the other). For the tests: 1, 0, or -1 = as the environment says.
+    GGML_API void ggml_experts_join_enable(int on);
+    GGML_API bool ggml_experts_join_enabled(void);
+    // how many nodes of a graph that is allocated are computed with one before them, with so many threads
+    GGML_API int  ggml_graph_n_experts_joined(const struct ggml_cgraph * cgraph, int n_threads);
     GGML_API int  ggml_graph_n_draft_joined(const struct ggml_cgraph * cgraph, int n_threads);
     // how many nodes of the graph write their result as bf16 for the product that reads it (GGML_TENSOR_FLAG_READ_ONCE)
     GGML_API int ggml_graph_n_results16(const struct ggml_cgraph * cgraph);
@@ -2930,6 +2938,22 @@ extern "C" {
             struct ggml_tensor  * post,
             struct ggml_tensor  * res,
             struct ggml_tensor  * comb);
+
+    // The n-gram memory of DeepSeek-V4.1 added to the streams of a batch, all its steps for a few tokens at a time. For stream s of
+    // token t, with x: [n_embd, S, T], kv: [n_embd*(S + 1), T], the keys of the S streams and then a value for all of them:
+    //   k = rms_norm(kv[s, t])*wk[s],  q = rms_norm(x[s, t])*wq[s] (wq may be NULL),  a = factor*(k . q)
+    //   result[s, t] = x[s, t] + value[t]*(sigmoid(sgn(a)*sqrt(max(|a|, 1e-6)))*mask[t])      (mask may be NULL)
+    // The same bit for bit as these operations one after the other. Where ggml_engram_add_fits() is true.
+    GGML_API bool ggml_engram_add_fits(const struct ggml_tensor * x, const struct ggml_tensor * kv);
+    GGML_API struct ggml_tensor * ggml_engram_add(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * kv,
+            struct ggml_tensor  * wk,
+            struct ggml_tensor  * wq,
+            struct ggml_tensor  * mask,
+            float                 eps,
+            float                 factor);
 
     // What ggml_hc_pre() takes, without a normalized copy of the streams:
     //   mixes[:, t] = fn * rms_norm(x[:, :, t] taken as one vector of n_embd*S values, eps)

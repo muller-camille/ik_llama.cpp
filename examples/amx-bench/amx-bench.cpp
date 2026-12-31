@@ -202,6 +202,8 @@ static void at_hand(bool large_pages, int ahead) {
     iqk_amx_tokens_ahead(-1);
     iqk_amx_stream(stream_usual);
     iqk_amx_mul_share_enable(1);
+    iqk_amx_experts16_passes_enable(1);
+    iqk_amx_lots_ahead(1);
 }
 
 static void add_at_hand(std::vector<way> & ways, const std::function<void()> & usual, bool same = true, const std::string & what = "") {
@@ -211,13 +213,21 @@ static void add_at_hand(std::vector<way> & ways, const std::function<void()> & u
         ways.push_back({ what + "tiles asked for " + std::to_string(ahead) + " ahead (GGML_AMX_TILES_AHEAD=" + std::to_string(ahead) + ")",
             [=] { at_hand(true, ahead); usual(); }, same });
     }
-    for (int lines : { 0, 3, 12 }) {
-        ways.push_back({ what + (lines ? "tokens asked for " + std::to_string(lines) + " lines ahead (GGML_AMX_TOKENS_AHEAD=" + std::to_string(lines) + ")"
-                                       : "tokens not asked for ahead, as up to rhel8-b5500 (GGML_AMX_TOKENS_AHEAD=0)"),
-            [=] { at_hand(true, 0); iqk_amx_tokens_ahead(lines); usual(); }, same });
-    }
+    ways.push_back({ what + "tokens not asked for ahead as they are read, as up to rhel8-b5500 (GGML_AMX_TOKENS_AHEAD=0)",
+        [=] { at_hand(true, 0); iqk_amx_tokens_ahead(0); usual(); }, same });
+    ways.push_back({ what + "the next 32 tokens not asked for meanwhile, as up to rhel8-b5510 (GGML_AMX_LOTS_AHEAD=0)",
+        [=] { at_hand(true, 0); iqk_amx_lots_ahead(0); usual(); }, same });
     ways.push_back({ what + "results written by way of the caches (GGML_AMX_STREAM=0)", [=] { at_hand(true, 0); iqk_amx_stream(0); usual(); }, same });
     ways.push_back({ what + "results written past the caches, whatever they are", [=] { at_hand(true, 0); iqk_amx_stream(3); usual(); }, same });
+}
+
+// the columns of an expert in several passes, where its tokens do not all stay in the L2 cache
+static void add_passes(std::vector<way> & ways) {
+    for (int passes : { 0, 2, 4, 8 }) {
+        ways.push_back({ "bf16 values: " + (passes ? "the columns in " + std::to_string(passes) + " passes" : std::string("all the columns at once, as up to rhel8-b5508")) +
+            " (GGML_AMX_EXPERTS_PASSES=" + std::to_string(passes) + ")",
+            [passes] { at_hand(true, 0); iqk_amx_experts16_enable(8); iqk_amx_experts16_passes_enable(passes); }, false });
+    }
 }
 
 // routed: the experts that the tokens pick, which can also take bf16 values; not the shared expert
@@ -245,6 +255,7 @@ static std::vector<way> expert_ways(bool routed) {
         for (int depth : { 16, 32 }) {
             ways.push_back({ "bf16 values: " + std::to_string(32*depth) + " columns at a time instead of 256", [depth] { at_hand(true, 0); iqk_amx_experts16_enable(depth); }, false });
         }
+        add_passes(ways);
     }
     return ways;
 }
@@ -257,11 +268,13 @@ static void usual_ways() {
     iqk_amx_tokens_ahead(-1);
     iqk_amx_stream(-1);
     iqk_amx_experts16_enable(-1);
+    iqk_amx_experts16_passes_enable(-1);
     iqk_amx_shared16_enable(-1);
     iqk_amx_expert_kernel(-1);
     iqk_amx_mul_mode(-1);
     iqk_amx_mul_blocks(0, 0);
     iqk_amx_mul_share_enable(-1);
+    iqk_amx_lots_ahead(-1);
 }
 
 static ggml_tensor * tensor(ggml_context * ctx, arena & mem, ggml_type type, int64_t n0, int64_t n1, int64_t n2 = 1) {
@@ -282,9 +295,10 @@ static ggml_context * new_context() {
     return ggml_init(ip);
 }
 
-// Some experts are picked much more often than others, about 82 tokens each as in a batch of a text
-static void experts(bool up_gate) {
-    const int n_experts = check ? 5 : 40, n_tok = check ? 60 : 547, n_used = check ? 3 : 6;
+// Some experts are picked much more often than others, about 82 tokens each as in a batch of a text; large: twice as many, as in a
+// batch of 4096 tokens
+static void experts(bool up_gate, bool large) {
+    const int n_experts = check ? 5 : 40, n_tok = check ? 60 : large ? 1094 : 547, n_used = check ? 3 : 6;
     const int n = check ? 160 : up_gate ? 5120 : 2304, n_rows = check ? 96 : up_gate ? 2304 : 5120;
     arena mem;
     ggml_context * ctx = new_context();
@@ -307,7 +321,16 @@ static void experts(bool up_gate) {
     ggml_tensor * node = up_gate ? ggml_moe_up_gate(ctx, w1, w2, x, ids, GGML_UNARY_OP_SILU) : ggml_mul_mat_id(ctx, w1, x, ids);
     ggml_cgraph * gf = graph_of(ctx, node, mem.take(ggml_nbytes(node)));
     stream_usual = 4;
-    compare(up_gate ? "experts, up and gate" : "experts, down", { gf }, expert_ways(true), node);
+    std::vector<way> ways;
+    if (large) {
+        ways.push_back({ "bf16 values: as in use", [] { at_hand(true, 0); iqk_amx_experts16_enable(8); } });
+        ways.push_back({ "bf16 values: the next 32 tokens not asked for meanwhile, as up to rhel8-b5510 (GGML_AMX_LOTS_AHEAD=0)",
+            [] { at_hand(true, 0); iqk_amx_experts16_enable(8); iqk_amx_lots_ahead(0); } });
+        add_passes(ways);
+    } else {
+        ways = expert_ways(true);
+    }
+    compare(std::string(up_gate ? "experts, up and gate" : "experts, down") + (large ? ", a batch of 4096 tokens" : ""), { gf }, ways, node);
     stream_usual = 1;
     usual_ways();
     ggml_free(ctx);
@@ -527,6 +550,56 @@ static void streams() {
     ggml_free(ctx);
 }
 
+// The n-gram memory added to the streams, in 2 layers of DeepSeek-V4.1: in one operation, or in those that it stands for
+static void engram() {
+    const int64_t n = check ? 320 : 5120, S = 4, T = check ? 70 : 2048;
+    arena mem;
+    ggml_context * ctx = new_context();
+    ggml_tensor * x = tensor(ctx, mem, GGML_TYPE_F32, n, S, T), * kv = tensor(ctx, mem, GGML_TYPE_F32, n*(S + 1), T);
+    ggml_tensor * w = tensor(ctx, mem, GGML_TYPE_F32, n*S, 1);
+    fill(x, 1);
+    fill(kv, 2);
+    fill(w, 3);
+    if (!ggml_engram_add_fits(x, kv)) {
+        ggml_free(ctx);
+        return;
+    }
+    const float eps = 1e-6f, factor = 1.0f/sqrtf((float) n);
+    void * const result = mem.take(ggml_nbytes(x));
+    ggml_tensor * node = ggml_engram_add(ctx, x, kv, w, w, nullptr, eps, factor);
+    ggml_cgraph * together = graph_of(ctx, node, result);
+
+    const auto grouped_norm = [&] (ggml_tensor * t) {
+        t = ggml_mul(ctx, ggml_reshape_2d(ctx, ggml_rms_norm(ctx, ggml_reshape_3d(ctx, t, n, S, T), eps), n*S, T), w);
+        return ggml_reshape_3d(ctx, t, n, S, T);
+    };
+    ggml_tensor * key   = ggml_cont(ctx, ggml_view_2d(ctx, kv, n*S, T, kv->nb[1], 0));
+    ggml_tensor * value = ggml_cont(ctx, ggml_view_2d(ctx, kv, n, T, kv->nb[1], n*S*kv->nb[0]));
+    ggml_tensor * s     = ggml_scale(ctx, ggml_sum_rows(ctx, ggml_mul(ctx, grouped_norm(key), grouped_norm(ggml_cont(ctx, x)))), factor);
+    ggml_tensor * gate  = ggml_sigmoid(ctx, ggml_mul(ctx, ggml_sgn(ctx, s), ggml_sqrt(ctx, ggml_clamp(ctx, ggml_abs(ctx, s), 1e-6f, INFINITY))));
+    ggml_tensor * out   = ggml_add(ctx, x, ggml_mul(ctx, ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, value, n, 1, T), n, S, T, 1), gate));
+    ggml_cgraph * apart = ggml_new_graph(ctx);
+    ggml_build_forward_expand(apart, out);
+    out->data = result;
+    // the large ones over what they read where nothing else does, as the allocator of the graphs has it
+    for (int i = 0; i < ggml_graph_n_nodes(apart); ++i) {
+        ggml_tensor * t = ggml_graph_node(apart, i);
+        if (t->view_src || t == out) continue;
+        const ggml_tensor * from = t->src[0]->view_src ? t->src[0]->view_src : t->src[0];
+        const bool over = ggml_nbytes(t) == ggml_nbytes(x) && from != x && from != kv && (t->op == GGML_OP_RMS_NORM || t->op == GGML_OP_MUL) && ggml_nbytes(from) == ggml_nbytes(t);
+        t->data = over ? from->data : mem.take(ggml_nbytes(t));
+    }
+    for (int i = 0; i < ggml_graph_n_nodes(apart); ++i) {
+        ggml_tensor * t = ggml_graph_node(apart, i);
+        if (t->view_src) t->data = (char *) t->view_src->data + t->view_offs;
+    }
+    compare("n-gram memory added to the streams", { together }, {
+        { "in one operation (in use)", [] { at_hand(true, 0); } },
+        { "one operation after the other, as up to rhel8-b5510 (GGML_ENGRAM_JOIN=0)", [] { at_hand(true, 0); }, true, { apart } },
+    }, node);
+    ggml_free(ctx);
+}
+
 #if defined(__AVX512F__)
 // How fast the threads read the memory of their own processor, nothing else: each one its own bytes, once, in one piece or in
 // several places at a time, with or without asking for what comes next. While tokens are written the weights come from the
@@ -686,6 +759,42 @@ static void indexer() {
     ggml_free(ctx);
 }
 
+// The same for the 3 tokens of a draft: all the threads go over the rows, and choose among them together
+static void indexer_draft() {
+    const int d = 128, n_head = 32, n_kv = check ? 8192 : 79744, n_tok = 3, n_top = check ? 100 : 512, n_copies = check ? 2 : 8;
+    arena mem;
+    ggml_context * ctx = new_context();
+    ggml_tensor * w = tensor(ctx, mem, GGML_TYPE_F32, n_head, n_tok), * m = tensor(ctx, mem, GGML_TYPE_I32, 1, n_tok), * node = nullptr;
+    fill(w, 3);
+    for (int64_t i = 0; i < ggml_nelements(w); ++i) ((float *) w->data)[i] /= 64;
+    for (int t = 0; t < n_tok; ++t) ((int32_t *) m->data)[t] = n_kv - 40;
+    std::vector<ggml_cgraph *> graphs;
+    void * result = nullptr;
+    // as many layers, for the keys to come from the memory
+    for (int c = 0; c < n_copies; ++c) {
+        ggml_tensor * k = tensor(ctx, mem, GGML_TYPE_F16, d, n_kv), * q = tensor(ctx, mem, GGML_TYPE_F32, d, n_head, n_tok);
+        fill(k, 11 + c);
+        fill(q, 31 + c);
+        node = ggml_indexer_topk(ctx, k, q, w, m, nullptr, GGML_UNARY_OP_RELU, n_top, 0, false, nullptr);
+        ggml_format_name(node, "indexer-%d", c);
+        if (!result) result = mem.take(ggml_nbytes(node));
+        graphs.push_back(graph_of(ctx, node, result));
+    }
+    const auto with = [] (int guess, int ahead) {
+        return [=] { at_hand(true, 0); iqk_indexer512_guess(guess); iqk_indexer512_keys_ahead(ahead); };
+    };
+    compare("indexer of a draft of 3 tokens, 79744 rows", graphs, {
+        { "as in use", with(1, 1) },
+        { "the keys not asked for ahead (GGML_INDEXER_KEYS_AHEAD=0)", with(1, 0) },
+        { "every choice from the start (GGML_INDEXER_GUESS=0)", with(0, 1) },
+        { "neither", with(0, 0) },
+    }, node);
+    usual_ways();
+    iqk_indexer512_guess(-1);
+    iqk_indexer512_keys_ahead(-1);
+    ggml_free(ctx);
+}
+
 // The 384 scores of the experts for each token, and the choice of 6 of them: all the scores in floats, as up to rhel8-b5500, then with the
 // tiles first and exactly for those that can be chosen
 static void scores() {
@@ -778,8 +887,10 @@ int main(int argc, char ** argv) {
                 ggml_is_numa() ? " on the NUMA nodes in turn" : "", n_rounds);
     }
     memory();
-    experts(true);
-    experts(false);
+    experts(true, false);
+    experts(false, false);
+    experts(true, true);
+    experts(false, true);
     shared_expert();
     matrix("attn_q_a, 1280 rows of 5120",          5120,  1280, 1);
     matrix("attn_kv, 512 rows of 5120",            5120,   512, 1);
@@ -790,7 +901,9 @@ int main(int argc, char ** argv) {
     attention();
     window();
     streams();
+    engram();
     indexer();
+    indexer_draft();
     scores();
     long bytes = 0, large = 0;
     iqk_amx_buffers_pages(&bytes, &large);

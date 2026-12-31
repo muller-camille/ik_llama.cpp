@@ -1,11 +1,13 @@
 // INDEXER_TOPK with fewer tokens than threads: the threads finish the tokens together (GGML_INDEXER_PAR=2)
 // instead of one thread per token (GGML_INDEXER_PAR=0). Both are run in a process of their own on the same
 // inputs, and they must give the same rows and groups in the same order, for every kind of mask, with groups of
-// rows and without, with rows of equal scores, with everything chosen, and with one row only.
+// rows and without, with rows of equal scores, with everything chosen, and with one row only. Each computes the node several times with
+// scores that are larger or smaller: with AMX the choice starts near where the cut was the time before, rightly or in vain.
 //
 //   test-indexer-par [k n]     part k of n, 0 <= k < n; without numbers all the cases
 
 #include "ggml.h"
+#include "../ggml/src/iqk/iqk_amx.h"
 
 #include <algorithm>
 #include <cmath>
@@ -21,6 +23,9 @@
 
 static int n_fail = 0;
 static int n_case = 0;
+static long n_guess = 0, n_vain = 0;   // choices that started from a guess, and from a wrong one
+
+static const float k_sizes[] = { 1.0f, 1.2f, 50.0f, 40.0f };
 
 static std::mt19937 rng(43);
 
@@ -78,10 +83,11 @@ static par_data build(const par_case & c) {
     return s;
 }
 
-// what the operation gives with GGML_INDEXER_PAR=mode, computed in a child process
+// what the operation gives with GGML_INDEXER_PAR=mode for each of k_sizes, computed in a child process
 static std::vector<int32_t> run(const par_data & s, const par_case & c, const char * mode) {
     const size_t n_ids = (size_t) ggml_nelements(s.ids), n_out = s.top_out ? (size_t) ggml_nelements(s.top_out) : 0;
-    std::vector<int32_t> res(n_ids + n_out, -7);
+    const size_t n_sizes = sizeof(k_sizes)/sizeof(k_sizes[0]);
+    std::vector<int32_t> res(n_sizes*(n_ids + n_out) + 2, -7);
     int fd[2];
     if (pipe(fd) != 0) { perror("pipe"); exit(1); }
     const pid_t pid = fork();
@@ -90,10 +96,18 @@ static std::vector<int32_t> run(const par_data & s, const par_case & c, const ch
         setenv("GGML_INDEXER_PAR", mode, 1);
         ggml_cgraph * gf = ggml_new_graph(s.ctx);
         ggml_build_forward_expand(gf, s.ids);
-        ggml_graph_compute_with_ctx(s.ctx, gf, c.n_threads);
-        std::vector<int32_t> out(n_ids + n_out);
-        std::memcpy(out.data(), s.ids->data, n_ids*sizeof(int32_t));
-        if (n_out) std::memcpy(out.data() + n_ids, s.top_out->data, n_out*sizeof(int32_t));
+        ggml_tensor * w = s.ids->src[2];
+        const std::vector<float> w0((const float *) w->data, (const float *) w->data + ggml_nelements(w));
+        std::vector<int32_t> out(res.size());
+        for (size_t z = 0; z < n_sizes; ++z) {
+            for (size_t i = 0; i < w0.size(); ++i) ((float *) w->data)[i] = w0[i]*k_sizes[z];
+            ggml_graph_compute_with_ctx(s.ctx, gf, c.n_threads);
+            int32_t * to = out.data() + z*(n_ids + n_out);
+            std::memcpy(to, s.ids->data, n_ids*sizeof(int32_t));
+            if (n_out) std::memcpy(to + n_ids, s.top_out->data, n_out*sizeof(int32_t));
+        }
+        out[out.size() - 2] = (int32_t) iqk_indexer512_cuts(1);
+        out[out.size() - 1] = (int32_t) iqk_indexer512_cuts(2);
         const char * p = (const char *) out.data();
         size_t left = out.size()*sizeof(int32_t);
         while (left > 0) {
@@ -116,7 +130,11 @@ static std::vector<int32_t> run(const par_data & s, const par_case & c, const ch
     waitpid(pid, &status, 0);
     if (left != 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         res.assign(res.size(), -9);   // the child failed: no match
+    } else {
+        n_guess += res[res.size() - 2];
+        n_vain  += res[res.size() - 1];
     }
+    res.resize(res.size() - 2);
     return res;
 }
 
@@ -169,6 +187,9 @@ int main(int argc, char ** argv) {
         }
     }
     printf("%d cases: the same rows in the same order whether one thread or all of them finish a token\n", n_case - n_fail);
+    if (n_guess > 0) printf("%ld choices started from where the cut was before, %ld of them in vain\n", n_guess, n_vain);
+    // through the tiles only
+    if (iqk_amx_bf16() && (n_vain < 1 || n_guess <= n_vain) && ++n_fail) printf("the guesses were never right, or never wrong\n");
     if (n_fail) printf("%d case(s) FAILED\n", n_fail);
     return n_fail ? 1 : 0;
 }

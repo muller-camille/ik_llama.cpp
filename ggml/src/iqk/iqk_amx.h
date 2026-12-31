@@ -64,6 +64,9 @@ IQK_API void iqk_amx_tiles_ahead(int blocks);
 // tokens of an expert lie anywhere among those of the batch, in the caches of the threads that prepared them (GGML_AMX_TOKENS_AHEAD,
 // 0 = not at all, as up to rhel8-b5500). -1 = as the environment says; the results are the same bit for bit.
 IQK_API void iqk_amx_tokens_ahead(int lines);
+// Whether the 32 tokens that come next, and the sums that wait for them, are asked for while the tiles compute with the ones at hand,
+// in the matrix products and in the experts (GGML_AMX_LOTS_AHEAD, 1 if it says nothing; 0 = not, as up to rhel8-b5510). The same.
+IQK_API void iqk_amx_lots_ahead(int on);
 
 // Results written past the caches. A store into a line that is in no cache reads it from the memory first; what a batch of 2048 tokens
 // gives, up to 268 MB for a matrix, is in none, and every byte of these lines is written. The large results of a batch are written
@@ -193,7 +196,17 @@ IQK_API void iqk_amx_indexer_query(int d, int n_head, const float * q, long stri
 
 // 32 rows of the index keys, d f16 values each, as the tiles take them, their norms, and those of their second parts (norm2 may
 // be NULL)
-IQK_API void iqk_amx_indexer_keys(int d, const uint16_t * const * rows, void * out, float * norm, float * norm2);
+// parts: 2, or 1 for the first parts alone, for scores that are rough. next: NULL, or the 32 rows that are read after these, which are
+// asked for meanwhile.
+IQK_API void iqk_amx_indexer_keys(int d, const uint16_t * const * rows, void * out, float * norm, float * norm2, int parts, const uint16_t * const * next);
+
+// For a few tokens, whose rows all the threads choose together: whether the first round looks near where the cut was the last time
+// (GGML_INDEXER_GUESS), and whether the keys that come next are asked for (GGML_INDEXER_KEYS_AHEAD). For the tests and llama-amx-bench,
+// -1 = as the environment says, 1 if it says nothing. The rows are the same.
+IQK_API void iqk_indexer512_guess(int on);
+IQK_API void iqk_indexer512_keys_ahead(int on);
+// how many choices there were since the start (0), how many started from a guess (1), and from a wrong one (2)
+IQK_API long iqk_indexer512_cuts(int kind);
 
 // For each of the n_tok tokens t: score[t][r] += the score of row r, for the 32 rows of iqk_amx_indexer_keys. w[t]: n_head
 // weights, with zeros after them up to a multiple of 32. Between iqk_amx_tiles_begin and iqk_amx_tiles_end, on the same thread.
@@ -267,7 +280,27 @@ IQK_API void iqk_amx_to_bf16(const float * x, void * y, long n);
 IQK_API void iqk_amx_experts16_tokens(int n, int n_tok, const char * const * rows, void * out);
 
 // The products of these tokens by n_units times 32 rows: out[u][token*32 + row]. depth: see iqk_amx_experts16
-IQK_API void iqk_amx_experts16_product(int n, int n_units, const void * const * weights, int n_tok, const void * tokens, int depth, float * const * out);
+// add: 1 on top of what is in out, the sums of the columns before these
+// next: NULL, or what the call after this one reads, which is asked for meanwhile: rows of n bf16 values, and n_sums sums one after the other
+struct iqk_amx_next {
+    const char * const * rows;
+    int                  n_rows;
+    const float        * sums;
+    long                 n_sums;
+};
+IQK_API void iqk_amx_experts16_product(int n, int n_units, const void * const * weights, int n_tok, const void * tokens, int depth, float * const * out, int add,
+        const struct iqk_amx_next * next);
+
+// How the columns of an expert with bf16 values are taken (iqk_mul_mat.cpp): 1, in as many passes as should be the fastest for its
+// tokens; 0, all of them at once; more: in that many passes. GGML_AMX_EXPERTS_PASSES in the environment, 1 if it says nothing. The
+// results are the same bit for bit.
+IQK_API int  iqk_amx_experts16_passes(void);
+// for the tests and llama-amx-bench: that number, -1 = as the environment says
+IQK_API void iqk_amx_experts16_passes_enable(int n);
+// What the kernel says of the tokens of an expert that it computes for some of its rows, and whether it takes several passes; for the
+// profile and the tests: how many it did with several passes since the start, or how many in all (all = 1)
+IQK_API void iqk_amx_experts16_count(int n_tok, int several_passes);
+IQK_API long long iqk_amx_experts16_counted(int all);
 
 // The shared expert of a batch the same way, on request: GGML_AMX_SHARED_BF16=1. Its weights are Q8_0_R8: the tiles take them as bf16
 // values, as they do for the other Q8_0 matrices of a batch, and the activations too. Another text again.

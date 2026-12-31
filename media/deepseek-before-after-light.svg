@@ -1,9 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 968" width="920" height="968" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 1126" width="920" height="1126" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
 <title id="t">DeepSeek-V4.1 on the 2-socket server, before and after</title>
-<desc id="d">Before and after, stage by stage. Generating: 9.4 tokens/s before, 22.9 tokens/s after; Generating with the draft: 25.6 tokens/s before, 29.6 tokens/s after; Reading a prompt: 236 tokens/s before, 361 tokens/s after; Starting the server again: 29 s  before, 0.5 s  after; A request larger than the context: 6-7 min  before, At once  after; Agents and tools: A tool call was held to the wrong form of its schema: the model could not write a Metabase query. before, Tool arguments are held as JSON Schema means them, the fields of DeepSeek's API are understood, and DeepSeek Harness runs on the server. after. The table under the diagram has the same figures.</desc>
-<rect x="0.5" y="0.5" width="919" height="967" rx="8" fill="#fcfcfb" stroke="#e1e0d9"/>
+<desc id="d">Before and after, stage by stage. Generating: 9.4 tokens/s before, 23.3 tokens/s after; Generating with the draft: 25.6 tokens/s before, 34.7 tokens/s after; Reading a prompt: 236 tokens/s before, 1221 tokens/s after; Writing a file again: 54.6 tokens/s before, 87.1 tokens/s after; Starting the server again: 29 s  before, 0.5 s  after; A request larger than the context: 6-7 min  before, At once  after; Agents and tools: A tool call was held to the wrong form of its schema: the model could not write a Metabase query. before, Tool arguments are held as JSON Schema means them, the fields of DeepSeek's API are understood, and DeepSeek Harness runs on the server. after. The table under the diagram has the same figures.</desc>
+<rect x="0.5" y="0.5" width="919" height="1125" rx="8" fill="#fcfcfb" stroke="#e1e0d9"/>
 <text x="24" y="32" font-size="16" fill="#0b0b0b" font-weight="600">DeepSeek-V4.1 on the 2-socket server, before and after</text>
-<text x="24" y="52" font-size="12" fill="#52514e">Same machine and same model files: 2 x 16 Xeon cores, 1 TB of RAM, CPU only</text>
+<text x="24" y="52" font-size="12" fill="#52514e">The same machine: 2 x 16 Xeon cores, 1 TB of RAM, CPU only</text>
 <rect x="200" y="76" width="12" height="12" rx="3" fill="#898781"/>
 <text x="220" y="86" font-size="13" fill="#0b0b0b" font-weight="600">Before</text>
 <rect x="500" y="76" width="12" height="12" rx="3" fill="#2a78d6"/>
@@ -53,7 +53,7 @@
 <text x="214" y="344" font-size="12" fill="#52514e">All the weights in the memory of one</text>
 <text x="214" y="360" font-size="12" fill="#52514e">socket.</text>
 <rect x="500" y="298" width="3" height="98" rx="1.5" fill="#2a78d6"/>
-<text x="514" y="322" font-size="26" font-weight="600" fill="#0b0b0b">22.9<tspan dx="6" font-size="12" font-weight="400" fill="#52514e">tokens/s</tspan></text>
+<text x="514" y="322" font-size="26" font-weight="600" fill="#0b0b0b">23.3<tspan dx="6" font-size="12" font-weight="400" fill="#52514e">tokens/s</tspan></text>
 <text x="514" y="344" font-size="12" fill="#52514e">One copy of the weights per socket (17.1). Then the</text>
 <text x="514" y="360" font-size="12" fill="#52514e">weights are asked for ahead of their use, the small</text>
 <text x="514" y="376" font-size="12" fill="#52514e">steps of a token run on one thread, and there is one</text>
@@ -68,11 +68,11 @@
 <text x="214" y="470" font-size="12" fill="#52514e">The first measurement, on one</text>
 <text x="214" y="486" font-size="12" fill="#52514e">subject.</text>
 <rect x="500" y="424" width="3" height="98" rx="1.5" fill="#2a78d6"/>
-<text x="514" y="448" font-size="26" font-weight="600" fill="#0b0b0b">29.6<tspan dx="6" font-size="12" font-weight="400" fill="#52514e">tokens/s</tspan></text>
-<text x="514" y="470" font-size="12" fill="#52514e">Mean of five subjects, from 27.2 to 33.6 (31.5 on the</text>
-<text x="514" y="486" font-size="12" fill="#52514e">subject of the first measurement). The tokens of a draft</text>
-<text x="514" y="502" font-size="12" fill="#52514e">are verified by all the threads, each on the rows it</text>
-<text x="514" y="518" font-size="12" fill="#52514e">sees.</text>
+<text x="514" y="448" font-size="26" font-weight="600" fill="#0b0b0b">34.7<tspan dx="6" font-size="12" font-weight="400" fill="#52514e">tokens/s</tspan></text>
+<text x="514" y="470" font-size="12" fill="#52514e">Mean of five subjects, from 31.1 to 39.0; 32.5 after a</text>
+<text x="514" y="486" font-size="12" fill="#52514e">text of 318,961 tokens. All the threads verify the</text>
+<text x="514" y="502" font-size="12" fill="#52514e">tokens of a draft, and those that wait ask for what they</text>
+<text x="514" y="518" font-size="12" fill="#52514e">read next.</text>
 <path d="M472 440 H488 M483 435 L488 440 L483 445" fill="none" stroke="#898781" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
 <line x1="24" y1="536" x2="896" y2="536" stroke="#e1e0d9" stroke-width="1"/>
 <text x="24" y="564" font-size="13" fill="#0b0b0b" font-weight="600">Reading a prompt</text>
@@ -80,53 +80,70 @@
 <rect x="200" y="550" width="3" height="50" rx="1.5" fill="#898781"/>
 <text x="214" y="574" font-size="26" font-weight="600" fill="#0b0b0b">236<tspan dx="6" font-size="12" font-weight="400" fill="#52514e">tokens/s</tspan></text>
 <text x="214" y="596" font-size="12" fill="#52514e">Batches of 512 tokens.</text>
-<rect x="500" y="550" width="3" height="66" rx="1.5" fill="#2a78d6"/>
-<text x="514" y="574" font-size="26" font-weight="600" fill="#0b0b0b">361<tspan dx="6" font-size="12" font-weight="400" fill="#52514e">tokens/s</tspan></text>
-<text x="514" y="596" font-size="12" fill="#52514e">Batches of 2048 tokens (326), then their matrix products</text>
-<text x="514" y="612" font-size="12" fill="#52514e">through Intel AMX, and the indexer in AVX-512.</text>
+<rect x="500" y="550" width="3" height="114" rx="1.5" fill="#2a78d6"/>
+<text x="514" y="574" font-size="26" font-weight="600" fill="#0b0b0b">1221<tspan dx="6" font-size="12" font-weight="400" fill="#52514e">tokens/s</tspan></text>
+<text x="514" y="596" font-size="12" fill="#52514e">A text of 318,961 tokens in 4 min 21 s; it took 15 min</text>
+<text x="514" y="612" font-size="12" fill="#52514e">15 s on 29 Dec (rhel8-b5459). Batches of 4096 tokens,</text>
+<text x="514" y="628" font-size="12" fill="#52514e">their products, attention, experts and indexer through</text>
+<text x="514" y="644" font-size="12" fill="#52514e">Intel AMX, and in each batch only the layers that the</text>
+<text x="514" y="660" font-size="12" fill="#52514e">next one reads. Some of it on request.</text>
 <path d="M472 566 H488 M483 561 L488 566 L483 571" fill="none" stroke="#898781" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-<line x1="24" y1="630" x2="896" y2="630" stroke="#e1e0d9" stroke-width="1"/>
-<text x="24" y="658" font-size="13" fill="#0b0b0b" font-weight="600">Starting the server</text>
-<text x="24" y="674" font-size="13" fill="#0b0b0b" font-weight="600">again</text>
-<text x="24" y="692" font-size="11" fill="#898781">a conversation of 10,547</text>
-<text x="24" y="708" font-size="11" fill="#898781">tokens</text>
-<rect x="200" y="644" width="3" height="82" rx="1.5" fill="#898781"/>
-<text x="214" y="668" font-size="26" font-weight="600" fill="#0b0b0b">29 s</text>
-<text x="214" y="690" font-size="12" fill="#52514e">Read again from its first token</text>
-<text x="214" y="706" font-size="12" fill="#52514e">(computed: 10,547 tokens at 361</text>
-<text x="214" y="722" font-size="12" fill="#52514e">tokens/s).</text>
-<rect x="500" y="644" width="3" height="82" rx="1.5" fill="#2a78d6"/>
-<text x="514" y="668" font-size="26" font-weight="600" fill="#0b0b0b">0.5 s</text>
-<text x="514" y="690" font-size="12" fill="#52514e">Brought back from its file on a RAM disk. After a kill</text>
-<text x="514" y="706" font-size="12" fill="#52514e">it comes back as it was last saved, and what came after</text>
-<text x="514" y="722" font-size="12" fill="#52514e">is read again.</text>
-<path d="M472 660 H488 M483 655 L488 660 L483 665" fill="none" stroke="#898781" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-<line x1="24" y1="740" x2="896" y2="740" stroke="#e1e0d9" stroke-width="1"/>
-<text x="24" y="768" font-size="13" fill="#0b0b0b" font-weight="600">A request larger than</text>
-<text x="24" y="784" font-size="13" fill="#0b0b0b" font-weight="600">the context</text>
-<text x="24" y="802" font-size="11" fill="#898781">131,072 tokens of context</text>
-<rect x="200" y="754" width="3" height="66" rx="1.5" fill="#898781"/>
-<text x="214" y="778" font-size="26" font-weight="600" fill="#0b0b0b">6-7 min</text>
-<text x="214" y="800" font-size="12" fill="#52514e">Refused, then read all the same,</text>
-<text x="214" y="816" font-size="12" fill="#52514e">while the next request waited.</text>
-<rect x="500" y="754" width="3" height="66" rx="1.5" fill="#2a78d6"/>
-<text x="514" y="778" font-size="26" font-weight="600" fill="#0b0b0b">At once</text>
-<text x="514" y="800" font-size="12" fill="#52514e">Refused without being read. The conversation the server</text>
-<text x="514" y="816" font-size="12" fill="#52514e">was holding is kept.</text>
-<path d="M472 770 H488 M483 765 L488 770 L483 775" fill="none" stroke="#898781" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-<line x1="24" y1="834" x2="896" y2="834" stroke="#e1e0d9" stroke-width="1"/>
-<text x="24" y="862" font-size="13" fill="#0b0b0b" font-weight="600">Agents and tools</text>
-<text x="24" y="880" font-size="11" fill="#898781">DeepSeek's API, Metabase</text>
-<rect x="200" y="848" width="3" height="48" rx="1.5" fill="#898781"/>
-<text x="214" y="860" font-size="12" fill="#52514e">A tool call was held to the wrong</text>
-<text x="214" y="876" font-size="12" fill="#52514e">form of its schema: the model could</text>
-<text x="214" y="892" font-size="12" fill="#52514e">not write a Metabase query.</text>
-<rect x="500" y="848" width="3" height="48" rx="1.5" fill="#2a78d6"/>
-<text x="514" y="860" font-size="12" fill="#52514e">Tool arguments are held as JSON Schema means them, the</text>
-<text x="514" y="876" font-size="12" fill="#52514e">fields of DeepSeek's API are understood, and DeepSeek</text>
-<text x="514" y="892" font-size="12" fill="#52514e">Harness runs on the server.</text>
-<path d="M472 864 H488 M483 859 L488 864 L483 869" fill="none" stroke="#898781" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-<line x1="24" y1="910" x2="896" y2="910" stroke="#e1e0d9" stroke-width="1"/>
-<text x="24" y="932" font-size="11" fill="#898781">DeepSeek-V4.1-Flash UD-Q4_K_XL. Before: the first builds, 19 to 21 Nov. After: rhel8-b5379 to rhel8-b5390, 26 and 27 Nov. Generation: means</text>
-<text x="24" y="948" font-size="11" fill="#898781">of 5 requests of 200 tokens after a short prompt, 32 threads (64 for the 25.6). Prompts read: 3,159 to 15,761 tokens before, 12,616 after.</text>
+<line x1="24" y1="678" x2="896" y2="678" stroke="#e1e0d9" stroke-width="1"/>
+<text x="24" y="706" font-size="13" fill="#0b0b0b" font-weight="600">Writing a file again</text>
+<text x="24" y="724" font-size="11" fill="#898781">a script with a name</text>
+<text x="24" y="740" font-size="11" fill="#898781">changed, with the draft</text>
+<rect x="200" y="692" width="3" height="66" rx="1.5" fill="#898781"/>
+<text x="214" y="716" font-size="26" font-weight="600" fill="#0b0b0b">54.6<tspan dx="6" font-size="12" font-weight="400" fill="#52514e">tokens/s</tspan></text>
+<text x="214" y="738" font-size="12" fill="#52514e">The drafter alone, 4 tokens at a</text>
+<text x="214" y="754" font-size="12" fill="#52514e">time.</text>
+<rect x="500" y="692" width="3" height="66" rx="1.5" fill="#2a78d6"/>
+<text x="514" y="716" font-size="26" font-weight="600" fill="#0b0b0b">87.1<tspan dx="6" font-size="12" font-weight="400" fill="#52514e">tokens/s</tspan></text>
+<text x="514" y="738" font-size="12" fill="#52514e">The passages that come again are proposed 7 to 15 tokens</text>
+<text x="514" y="754" font-size="12" fill="#52514e">at a time (PASSAGES=15).</text>
+<path d="M472 708 H488 M483 703 L488 708 L483 713" fill="none" stroke="#898781" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<line x1="24" y1="772" x2="896" y2="772" stroke="#e1e0d9" stroke-width="1"/>
+<text x="24" y="800" font-size="13" fill="#0b0b0b" font-weight="600">Starting the server</text>
+<text x="24" y="816" font-size="13" fill="#0b0b0b" font-weight="600">again</text>
+<text x="24" y="834" font-size="11" fill="#898781">a conversation of 10,547</text>
+<text x="24" y="850" font-size="11" fill="#898781">tokens</text>
+<rect x="200" y="786" width="3" height="82" rx="1.5" fill="#898781"/>
+<text x="214" y="810" font-size="26" font-weight="600" fill="#0b0b0b">29 s</text>
+<text x="214" y="832" font-size="12" fill="#52514e">Read again from its first token</text>
+<text x="214" y="848" font-size="12" fill="#52514e">(computed at the 361 tokens/s of</text>
+<text x="214" y="864" font-size="12" fill="#52514e">rhel8-b5379).</text>
+<rect x="500" y="786" width="3" height="82" rx="1.5" fill="#2a78d6"/>
+<text x="514" y="810" font-size="26" font-weight="600" fill="#0b0b0b">0.5 s</text>
+<text x="514" y="832" font-size="12" fill="#52514e">Brought back from its file on a RAM disk. After a kill</text>
+<text x="514" y="848" font-size="12" fill="#52514e">it comes back as it was last saved, and what came after</text>
+<text x="514" y="864" font-size="12" fill="#52514e">is read again.</text>
+<path d="M472 802 H488 M483 797 L488 802 L483 807" fill="none" stroke="#898781" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<line x1="24" y1="882" x2="896" y2="882" stroke="#e1e0d9" stroke-width="1"/>
+<text x="24" y="910" font-size="13" fill="#0b0b0b" font-weight="600">A request larger than</text>
+<text x="24" y="926" font-size="13" fill="#0b0b0b" font-weight="600">the context</text>
+<text x="24" y="944" font-size="11" fill="#898781">131,072 tokens of context</text>
+<rect x="200" y="896" width="3" height="66" rx="1.5" fill="#898781"/>
+<text x="214" y="920" font-size="26" font-weight="600" fill="#0b0b0b">6-7 min</text>
+<text x="214" y="942" font-size="12" fill="#52514e">Refused, then read all the same,</text>
+<text x="214" y="958" font-size="12" fill="#52514e">while the next request waited.</text>
+<rect x="500" y="896" width="3" height="66" rx="1.5" fill="#2a78d6"/>
+<text x="514" y="920" font-size="26" font-weight="600" fill="#0b0b0b">At once</text>
+<text x="514" y="942" font-size="12" fill="#52514e">Refused without being read. The conversation the server</text>
+<text x="514" y="958" font-size="12" fill="#52514e">was holding is kept.</text>
+<path d="M472 912 H488 M483 907 L488 912 L483 917" fill="none" stroke="#898781" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<line x1="24" y1="976" x2="896" y2="976" stroke="#e1e0d9" stroke-width="1"/>
+<text x="24" y="1004" font-size="13" fill="#0b0b0b" font-weight="600">Agents and tools</text>
+<text x="24" y="1022" font-size="11" fill="#898781">DeepSeek's API, Metabase</text>
+<rect x="200" y="990" width="3" height="48" rx="1.5" fill="#898781"/>
+<text x="214" y="1002" font-size="12" fill="#52514e">A tool call was held to the wrong</text>
+<text x="214" y="1018" font-size="12" fill="#52514e">form of its schema: the model could</text>
+<text x="214" y="1034" font-size="12" fill="#52514e">not write a Metabase query.</text>
+<rect x="500" y="990" width="3" height="48" rx="1.5" fill="#2a78d6"/>
+<text x="514" y="1002" font-size="12" fill="#52514e">Tool arguments are held as JSON Schema means them, the</text>
+<text x="514" y="1018" font-size="12" fill="#52514e">fields of DeepSeek's API are understood, and DeepSeek</text>
+<text x="514" y="1034" font-size="12" fill="#52514e">Harness runs on the server.</text>
+<path d="M472 1006 H488 M483 1001 L488 1006 L483 1011" fill="none" stroke="#898781" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<line x1="24" y1="1052" x2="896" y2="1052" stroke="#e1e0d9" stroke-width="1"/>
+<text x="24" y="1074" font-size="11" fill="#898781">DeepSeek-V4.1-Flash UD-Q4_K_XL. Before: 1017, the first builds, 19 to 21 Nov; prompts of 3,159 to 15,761 tokens. After: 1214, rhel8-b5504, 31</text>
+<text x="24" y="1090" font-size="11" fill="#898781">Dec, 32 threads, and rhel8-b5474, 29 Dec, for the 23.3. Generation: means of 200 tokens after a short prompt, 5 requests with the draft and 2</text>
+<text x="24" y="1106" font-size="11" fill="#898781">without. Writing a file again: both figures from rhel8-b5504. The last three rows: rhel8-b5379 to rhel8-b5390, 26 and 27 Nov.</text>
 </svg>
