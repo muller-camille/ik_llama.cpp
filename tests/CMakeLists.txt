@@ -134,6 +134,8 @@ llama_build(test-numa-shard.cpp)
 llama_test(test-numa-shard)
 llama_build(test-ckpt-lcp.cpp)
 llama_test(test-ckpt-lcp)
+llama_build(test-window-mask.cpp)
+llama_test(test-window-mask)
 llama_build(test-replay-cuts.cpp)
 llama_test(test-replay-cuts)
 llama_build(test-numa-barrier-groups.cpp)
@@ -163,6 +165,9 @@ set_tests_properties(test-flash-attn-threads-drawn-row-groups PROPERTIES ENVIRON
 # and with a cache in two parts put together before the attention, as it used to be
 llama_test(test-flash-attn-threads NAME test-flash-attn-threads-concatenated)
 set_tests_properties(test-flash-attn-threads-concatenated PROPERTIES ENVIRONMENT "GGML_LAZY_CONCAT=0")
+# the blocks of cache rows that no query row sees left out, against all of them: the same bits
+llama_build(test-flash-attn-blocks.cpp)
+llama_test(test-flash-attn-blocks)
 
 llama_build(test-indexer-par.cpp)
 llama_test(test-indexer-par)
@@ -177,10 +182,51 @@ set_tests_properties(test-indexer-topk-other-way PROPERTIES ENVIRONMENT "GGML_IN
 # the products of a batch through the tiles of AMX, where the machine has them
 llama_build(test-amx-gemm.cpp)
 llama_test(test-amx-gemm)
+# the threads of a batch take tokens from each other
+llama_build(test-amx-share.cpp)
+llama_test(test-amx-share)
 # the experts of a mixture through the same tiles, against the usual kernels: the same results, bit for bit
+# the experts of a batch with bf16 values, on request
+llama_build(test-amx-experts-bf16.cpp)
+llama_test(test-amx-experts-bf16)
+llama_build(test-amx-shared-bf16.cpp)
+llama_test(test-amx-shared-bf16)
+
 llama_build(test-amx-experts.cpp)
 llama_test(test-amx-experts)
 # the attention of a batch through the same tiles (GGML_AMX_ATTN=1), against the sums in double precision
+# the rotations of DeepSeek-V4 around its attention, on the way or as nodes
+llama_build(test-attn-joined.cpp)
+llama_test(test-attn-joined)
+
+# the results of the attention of a batch as bf16 for the products that read them
+llama_build(test-results16.cpp)
+llama_test(test-results16)
+
+# how sure a drafter is of its tokens, computed with its graph
+llama_build(test-draft-rows.cpp)
+llama_test(test-draft-rows)
+
+# the small steps of a draft that the threads do on the way, against one after the other
+llama_build(test-draft-join.cpp)
+llama_test(test-draft-join)
+
+# passages of the conversation proposed a second time, and the drafter that catches up afterwards
+llama_build(test-passages.cpp)
+llama_test(test-passages)
+
+# the choice of the experts in one node
+llama_build(test-moe-choice.cpp)
+llama_test(test-moe-choice)
+
+# the scores of the experts of a batch through AMX, exact where they decide
+llama_build(test-moe-scores.cpp)
+llama_test(test-moe-scores)
+
+# the attention of a batch on a sliding window through AMX, on request
+llama_build(test-amx-window.cpp)
+llama_test(test-amx-window)
+
 llama_build(test-amx-attn.cpp)
 llama_test(test-amx-attn)
 
@@ -216,6 +262,25 @@ llama_test(test-small-ops)
 
 llama_build(test-share-rows.cpp)
 llama_test(test-share-rows)
+
+# the experts of a few tokens in long runs of rows, the inputs prepared by all the threads, the most likely token
+llama_build(test-expert-runs.cpp)
+llama_test(test-expert-runs)
+# with the barrier of a machine with two sockets, where the threads that wait ask for the experts in advance
+llama_test(test-expert-runs NAME test-expert-runs-ahead)
+set_tests_properties(test-expert-runs-ahead PROPERTIES ENVIRONMENT "GGML_NUMA_BARRIER=2")
+
+# what the threads that wait ask for in advance, the largest logit by all the threads, how sure the drafter is
+# what the CPU backend allocates starts on a cache line, and large results can be written past the caches there
+llama_build(test-buffer-align.cpp)
+llama_test(test-buffer-align)
+
+# the attention of a few tokens by the plan of the threads, against the grid it replaces, bit by bit
+llama_build(test-flash-attn-plan.cpp)
+llama_test(test-flash-attn-plan)
+
+llama_build(test-read-ahead.cpp)
+llama_test(test-read-ahead)
 
 # the profile is printed when the process exits: both matrix multiplications in one row, the add in another
 llama_build(test-profile.cpp)
@@ -296,6 +361,10 @@ llama_build_and_test(test-chat-template.cpp )
 llama_build_and_test(test-tool-args-grammar.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 # the copies of a grammar, which share its rules
 llama_build_and_test(test-grammar-copy.cpp)
+# the removal of tokens from the cells of a cache, block by block, against going through all of them. No model needed
+llama_build_and_test(test-cells-seq-rm.cpp)
+# the copies that go into a context checkpoint, by several threads
+llama_build_and_test(test-checkpoint-copy.cpp)
 # the graphs of small batches that a context keeps side by side, without a model
 llama_build_and_test(test-graph-slots.cpp)
 llama_build_and_test(test-deepseek-api-fields.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})

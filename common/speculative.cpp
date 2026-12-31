@@ -8,6 +8,7 @@
 #include "ngram-cache.h"
 #include "ngram-map.h"
 #include "ngram-mod.h"
+#include "passages.h"
 #include "sampling.h"
 #include "suffix-tree.h"
 
@@ -40,7 +41,8 @@ const std::vector<enum common_speculative_type> common_speculative_types = {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,
-    COMMON_SPECULATIVE_TYPE_SUFFIX
+    COMMON_SPECULATIVE_TYPE_SUFFIX,
+    COMMON_SPECULATIVE_TYPE_COPY
 };
 
 const std::map<std::string, enum common_speculative_type> common_speculative_type_from_name_map = {
@@ -55,7 +57,8 @@ const std::map<std::string, enum common_speculative_type> common_speculative_typ
     {"ngram_map_k4v", COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram_mod",     COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
     {"ngram_cache",   COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
-    {"suffix",        COMMON_SPECULATIVE_TYPE_SUFFIX}
+    {"suffix",        COMMON_SPECULATIVE_TYPE_SUFFIX},
+    {"copy",          COMMON_SPECULATIVE_TYPE_COPY}
 };
 
 const llama_ckpt_data spec_ckpt = { LLAMA_CHECKPOINT_SPEC, 0, 0 };
@@ -1094,6 +1097,41 @@ struct common_speculative_state_suffix : public common_speculative_state {
     }
 };
 
+// Passages of the conversation that are being written again (passages.h). Before a drafter in a chain: where nothing is
+// found, or too little, it is the one that proposes.
+struct common_speculative_state_copy : public common_speculative_state {
+    const llama_model * model;
+    common_passages passages;
+
+    static common_passages_config config_of(int match_min) {
+        common_passages_config config;
+        config.match_min = match_min;
+        return config;
+    }
+
+    common_speculative_state_copy(enum common_speculative_type type, const llama_model * model, int match_min)
+        : common_speculative_state(type), model(model), passages(config_of(match_min)) {}
+
+    void begin(const llama_tokens & prompt) override {
+        passages.set(prompt.data(), prompt.size());
+    }
+
+    void draft(
+            const common_params_speculative & params,
+            const llama_tokens & prompt_tgt,
+            llama_token id_last,
+            llama_tokens & result) override {
+        const int64_t t_prof = ggml_profile_since(nullptr, 0);
+        passages.grow(prompt_tgt.data(), prompt_tgt.size());
+        result = passages.propose(id_last, params.n_max, [this](llama_token t) { return llama_token_is_eog(model, t); });
+        ggml_profile_since("draft: passages looked up in the conversation", t_prof);
+    }
+
+    void accept(uint16_t n_accepted) override {
+        passages.accept(n_accepted);
+    }
+};
+
 struct common_speculative {
     std::vector<common_speculative_config> configs; // resolved stage config for each implementation
     std::vector<std::unique_ptr<common_speculative_state>> impls; // list of implementations to use and their states
@@ -1230,6 +1268,7 @@ std::string common_speculative_type_to_str(enum common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:     return "ngram_mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:   return "ngram_cache";
         case COMMON_SPECULATIVE_TYPE_SUFFIX:        return "suffix";
+        case COMMON_SPECULATIVE_TYPE_COPY:          return "copy";
         default:                                    return "unknown";
     }
 }
@@ -1548,6 +1587,11 @@ common_speculative * common_speculative_init(
                 const llama_model * model = llama_get_model(ctx_tgt);
                 impls.push_back(std::make_unique<common_speculative_state_suffix>(
                     config.type, depth, config.params.suffix_corpus, model));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_COPY: {
+                impls.push_back(std::make_unique<common_speculative_state_copy>(
+                    config.type, llama_get_model(ctx_tgt), config.params.ngram_size_n));
                 break;
             }
             default:
@@ -2702,6 +2746,7 @@ bool common_speculative_checkpoint_restore(
     }
 
     const int step = (int) ids.size() - 1;
+    int64_t t_prof = ggml_profile_since(nullptr, 0);
     const enum llama_spec_ckpt_restore_result restore_result = llama_spec_ckpt_restore_ex(
             ctx, spec_ckpt, seq_id, ckpt.n_past, ckpt.mode == LLAMA_SPEC_CKPT_PER_STEP ? step : 0);
     if (restore_result == LLAMA_SPEC_CKPT_RESTORE_FAILED) {
@@ -2710,6 +2755,7 @@ bool common_speculative_checkpoint_restore(
         return false;
     }
 
+    t_prof = ggml_profile_since("   of which: refused tokens out of the cells, state of the compressors", t_prof);
     if (restore_result == LLAMA_SPEC_CKPT_RESTORE_DIRECT) {
         if (ckpt.sampler != nullptr && sampler_dst != nullptr) {
             common_sampler_clone(ckpt.sampler, sampler_dst);
@@ -2719,6 +2765,7 @@ bool common_speculative_checkpoint_restore(
                 common_sampler_accept(sampler_dst, ctx, id, true);
             }
         }
+        t_prof = ggml_profile_since("   of which: the sampler back, and the tokens that were kept", t_prof);
 
         if (common_speculative_has_target_features(spec) && !mtp_hidden_state_pre.empty()) {
             if (!common_speculative_commit_accepted_hidden_rows(
@@ -2735,6 +2782,7 @@ bool common_speculative_checkpoint_restore(
                         __func__, (int) seq_id);
             }
         }
+        ggml_profile_since("   of which: rows of the model for the drafter", t_prof);
 
         LOG_DBG("%s: seq_id=%d per-step restore: step=%d (rejected %d drafts)\n",
                 __func__, (int) seq_id, step, (int) (n_draft - (ids.size() - 1)));
@@ -2869,7 +2917,9 @@ bool common_speculative_commit(
         }
     }
 
+    const int64_t t_prof = ggml_profile_since(nullptr, 0);
     llama_kv_cache_seq_rm(ctx, seq_id, pos_base + (llama_pos) (ids.size() - 1), -1);
+    ggml_profile_since("   of which: nothing refused, the cells looked at all the same", t_prof);
     common_speculative_checkpoint_discard(ckpt, ctx);
     return true;
 }

@@ -66,10 +66,78 @@
 #              - GGML_INDEXER_AMX=0 fait calculer les scores de l'indexeur en AVX-512, comme jusqu'à rhel8-b5472, au
 #                lieu des tuiles AMX : les mêmes lignes, donc le même texte ; l'écart grandit avec le contexte
 #                (CONTEXTE=100000)
+#              - GGML_INDEXER_ROUGH=0 fait calculer les trois produits AMX de l'indexeur pour toutes les lignes, comme jusqu'à
+#                rhel8-b5489, au lieu d'un seul d'abord et du reste pour les lignes qu'il laisse indécises : les mêmes
+#                lignes, donc le même texte ; l'écart se voit avec un contexte long (INDEXER_TOPK)
 #              - GGML_AMX_EXPERTS=0 fait calculer les experts d'un lot en AVX-512, comme jusqu'à rhel8-b5475, au lieu des
 #                tuiles AMX : les mêmes résultats au bit près, donc le même texte ; l'écart se voit à la lecture
 #                (MOE_FUSED_UP_GATE et MUL_MAT_ID), avec n'importe quelle longueur de texte. Un nombre à la place de
 #                0 : à partir de combien de tokens par expert les tuiles servent (16 sans rien dire)
+#              - hors de la liste : GGML_AMX_EXPERTS_BF16=1 calcule les experts d'un lot en bf16, plus près du résultat exact et
+#                sans doute plus vite ; le texte n'est plus le même, l'empreinte non plus. À comparer avec
+#                VARS=GGML_AMX_EXPERTS_BF16=1 (MOE_FUSED_UP_GATE et MUL_MAT_ID, à la lecture)
+#              - hors de la liste : GGML_AMX_SHARED_BF16=1 fait de même pour l'expert partagé d'un lot (FUSED_UP_GATE, à la
+#                lecture) ; encore un autre texte, et une autre empreinte
+#              - GGML_INDEXER_TOGETHER=0 : dans l'indexeur d'un lot, les lignes de clés sont celles des tuiles AMX, comme
+#                jusqu'à rhel8-b5503, au lieu des têtes (INDEXER_TOPK, à la lecture) ; même texte
+#              - LLAMA_CKPT_PLAN=0 : pendant la lecture, un point de reprise après chaque lot, comme jusqu'à rhel8-b5503, au lieu
+#                de ceux qui restent à la fin (ligne « checkpoint of the conversation after a batch ») ; même texte
+#              - GGML_EXPERT_PIECES=32 coupe les lignes de chaque expert d'un lot en 32 morceaux, un par thread comme
+#                jusqu'à rhel8-b5485, au lieu de morceaux plus grands ; GGML_AMX_MUL=0 partage les autres produits d'un
+#                lot par lignes seulement, comme jusqu'à rhel8-b5485, au lieu de lignes et de tokens (1 : sans les blocs
+#                de colonnes) ; GGML_AMX_SHARED_EXPERT=0 laisse les matrices up et gate de l'expert partagé à
+#                l'AVX-512. Mêmes résultats au bit près ; l'écart se voit à la lecture, opération par opération
+#              - GGML_HC_BATCH=0 calcule les hyper-connexions d'un lot en trois opérations, comme jusqu'à rhel8-b5477, au
+#                lieu d'une seule où chaque thread a ses propres tokens : mêmes résultats au bit près ; se voit à la
+#                lecture (HC_PROJ, ou RMS_NORM et MUL_MAT hc_*_fn). Un nombre plus grand que 1 : combien de tokens à la fois
+#              - GGML_HC_JOIN=0 écrit les flux des hyper-connexions de tout un lot avant de les relire, comme jusqu'à
+#                rhel8-b5491, au lieu de faire les deux ensemble, 32 tokens à la fois : mêmes résultats au bit près ; se
+#                voit à la lecture (HC_POST et HC_PROJ, ou HC_POST + HC_PROJ)
+#              - hors de la liste : GGML_AMX_TILES_AHEAD=2 fait demander d'avance leurs données aux noyaux AMX d'un lot ; la
+#                distance à essayer est la plus rapide de llama-amx-bench ; même texte
+#              - GGML_AMX_LARGE_PAGES=0 : ce que les threads gardent sous la main pour AMX dans des pages de 4 ko au lieu de
+#                2 Mo, comme jusqu'à rhel8-b5495 ; même texte
+#              - GGML_FA_SKIP_MASKED=128 : les couches 0 et 1 d'un lot laissent de côté les lignes que personne ne voit par
+#                blocs de 128, comme jusqu'à rhel8-b5496, au lieu de 32 (FLASH_ATTN_EXT, à la lecture) ; même texte
+#              - hors de la liste : GGML_AMX_WINDOW=1, avec GGML_AMX_ATTN=1, fait passer ces deux couches par AMX ; le texte
+#                n'est plus le même, l'empreinte non plus
+#              - GGML_AMX_STREAM=0 : les plus gros résultats d'un lot passent tous par les caches, comme jusqu'à rhel8-b5504
+#                sans ce réglage, au lieu d'écrire ceux des experts et de attn_q_b directement en mémoire ; 2 : tous
+#                directement en mémoire, comme GGML_AMX_STREAM=1 jusqu'à rhel8-b5504 (MOE_FUSED_UP_GATE, MUL_MAT_ID,
+#                attn_q_b, FLASH_ATTN_EXT et attn_output_a, à la lecture) ; même texte
+#              - GGML_DRAFT_JOIN=0 : les threads se rejoignent après chaque petite étape d'un brouillon, comme jusqu'à
+#                rhel8-b5501, au lieu d'en faire quatre au passage (à la génération : MUL_MULTI_ADD, ADD, HC_POST + HC_PROJ,
+#                FUSED_RMS_NORM attn_norm et ffn_norm, ROPE_BACK, CONT attn_wo_a) ; même texte
+#              - GGML_AMX_MUL_SHARE=0 : dans un lot, chaque thread calcule sa part d'une matrice et rien de plus, comme jusqu'à
+#                rhel8-b5501, au lieu de prendre des tokens aux autres quand il a fini (attn_q_b et ffn_down_shexp ; après
+#                rhel8-b5504 aussi FLASH_ATTN_EXT, attn_output_a, attn_output_b et FUSED_UP_GATE, à la lecture) ; même texte
+#              - GGML_MOE_CHOICE=0 : les experts sont choisis en six étapes, comme jusqu'à rhel8-b5496 (lignes UNARY
+#                ffn_moe_probs, ARGSORT et SUM_ROWS, à la génération) ; même texte
+#              - GGML_RESULTS_BF16=0, avec GGML_AMX_ATTN=1 : les résultats de l'attention d'un lot écrits en 32 bits, comme
+#                jusqu'à rhel8-b5495 (FLASH_ATTN_EXT, attn_output_a, CONT et attn_output_b, à la lecture) ; même texte
+#              - LLAMA_LOGITS_IN_PLACE=0 et LLAMA_DRAFT_ROWS=0 : le travail d'un seul thread entre les graphes d'un pas du
+#                drafter, comme jusqu'à rhel8-b5495 (lignes « results taken » et « how sure the drafter is ») ; même texte
+#              - GGML_ROPE_JOIN=0, avec GGML_AMX_ATTN=1 : les rotations avant et après l'attention d'un lot sont des opérations à
+#                part, comme jusqu'à rhel8-b5493, au lieu d'être faites dans l'attention, token par token : mêmes résultats au
+#                bit près (ROPE et ROPE_BACK, ou ROPE + FLASH_ATTN_EXT + ROPE_BACK, à la lecture)
+#              - GGML_HC_PARTS=0 : les hyper-connexions des tokens qui s'écrivent ajoutent leurs dernières valeurs ligne par
+#                ligne, comme jusqu'à rhel8-b5492, au lieu de toutes les lignes à la fois ; GGML_SHARE_NORMS=0 : le thread 0
+#                calcule seul les normes d'un brouillon, au lieu d'un thread par token. Mêmes résultats au bit près
+#                (HC_POST + HC_PROJ, et FUSED_RMS_NORM attn_norm et ffn_norm de la génération)
+#              - LLAMA_CKPT_THREADS=1 : un seul thread copie la conversation dans un point de reprise, après chaque lot, au
+#                lieu de 8 (« prompt: checkpoint of the conversation after a batch », à la fin du profil)
+#              - GGML_SHARE_SLICES=0 laisse le thread 0 additionner seul les experts d'un brouillon, comme jusqu'à
+#                rhel8-b5477 : mêmes résultats au bit près (MUL_MULTI_ADD et ADD)
+#              - GGML_EXPERT_RUNS=0 coupe chaque expert en un morceau par thread pour les tokens qui s'écrivent, comme
+#                jusqu'à rhel8-b5487, au lieu d'une longue suite de lignes par thread : mêmes résultats au bit près
+#                (MOE_FUSED_UP_GATE et MUL_MAT_ID de la génération)
+#              - GGML_READ_AHEAD=0 : les threads qui attendent ne demandent plus d'avance les poids et les lignes du
+#                cache dont ils vont se servir, comme jusqu'à rhel8-b5488 ; mêmes résultats au bit près. Un nombre à la
+#                place de 0 : combien de ko par thread au plus (1024 sans rien dire). GGML_AHEAD_EXPERTS=0 : tout
+#                sauf les experts, comme jusqu'à rhel8-b5491
+#              - hors de la liste, avec GGML_AMX_ATTN=1 : GGML_AMX_ATTN_REUSE=0 fait convertir à chaque token d'un lot
+#                toutes les lignes du cache qu'il lit, même celles que le token d'avant avait déjà (FLASH_ATTN_EXT ; le
+#                chronométrage dit la part des lignes reprises)
 #              - LLAMA_GRAPH_SLOTS=0 ne garde que le dernier graphe, comme jusqu'à rhel8-b5474 : avec le drafter, qui
 #                propose un autre nombre de tokens presque à chaque pas, il est alors reconstruit à chaque fois. Sans
 #                drafter rien ne change : cette passe ne se fait qu'avec lui
@@ -88,9 +156,14 @@
 #              (n_max : la longueur d'un brouillon ; p_min : le drafter coupe un brouillon au premier token
 #              dont il est sûr à moins de p_min, 0,75 si rien n'est dit). Ces passes ne se font qu'avec le
 #              drafter, et le tableau final dit pour chacune la durée d'un pas et les tokens qu'il donne.
+#              PASSAGES=15 propose les passages déjà écrits dans la conversation quand le modèle les récrit (voir
+#              deepseek.sh). Cette passe se fait deux fois : après la question courte, où rien ne se répète, et quand
+#              le modèle récrit un fichier avec un nom changé (COPIE), chaque fois à côté de sa passe de référence.
 #              (VARS="GGML_INDEXER_512=0" n'en essaie qu'un ; VARS= ne mesure que les nombres de threads)
 #   ESSAIS     requêtes par passe, 5 par défaut ; LECTURES, lectures d'un texte neuf parmi elles, 3 ;
 #              N_PREDICT, tokens produits par requête, 200
+#   COPIE      1 = une passe de référence de plus : le modèle récrit un de ces scripts, un nom changé partout, N_COPIE
+#              tokens par essai (600 par défaut). Elle se fait d'elle-même quand PASSAGES=... est dans VARS
 #   CONTEXTE   taille du texte long en tokens, 16000 par défaut ; CONTEXTE=0 saute les passes au texte long
 #   UBATCH     tokens du prompt lus ensemble dans toutes les passes, 2048 par défaut comme deepseek.sh
 #   SANS_DRAFTER  0 = seulement les passes avec le drafter (pour comparer ses réglages)
@@ -198,16 +271,22 @@ if [ "$RAPIDE" = 1 ]; then
     ESSAIS=${ESSAIS:-2}
     LECTURES=${LECTURES:-1}
 fi
-VARS=${VARS-GGML_AMX=0 GGML_AMX_ATTN=1 UBATCH=512 UBATCH=4096 GGML_INDEXER_512=0 GGML_FA_ROW_GROUPS=-1 GGML_LAZY_CONCAT=0 GGML_FA_SKIP_MASKED=0 GGML_SHARE_ROWS=0 GGML_HC_PROJ=0 GGML_SERIAL_NODES=0 IQK_PREFETCH=0 GGML_NUMA_BARRIER=0 GGML_INDEXER_PAR=0 GGML_INDEXER_AMX=0 GGML_AMX_EXPERTS=0 LLAMA_GRAPH_SLOTS=0 LLAMA_REPLAY_BOUNDARY=0 LLAMA_REPLAY_LAST=0}
+VARS=${VARS-GGML_AMX=0 GGML_AMX_ATTN=1 UBATCH=512 UBATCH=4096 GGML_INDEXER_512=0 GGML_FA_ROW_GROUPS=-1 GGML_LAZY_CONCAT=0 GGML_FA_SKIP_MASKED=0 GGML_SHARE_ROWS=0 GGML_HC_PROJ=0 GGML_SERIAL_NODES=0 IQK_PREFETCH=0 GGML_NUMA_BARRIER=0 GGML_INDEXER_PAR=0 GGML_INDEXER_AMX=0 GGML_INDEXER_ROUGH=0 GGML_AMX_EXPERTS=0 GGML_EXPERT_PIECES=32 GGML_AMX_MUL=0 GGML_AMX_MUL=1 GGML_AMX_SHARED_EXPERT=0 GGML_HC_BATCH=0 GGML_HC_JOIN=0 GGML_ROPE_JOIN=0 GGML_HC_PARTS=0 GGML_SHARE_NORMS=0 LLAMA_CKPT_THREADS=1 GGML_SHARE_SLICES=0 GGML_EXPERT_RUNS=0 GGML_READ_AHEAD=0 GGML_AHEAD_EXPERTS=0 LLAMA_GRAPH_SLOTS=0 LLAMA_REPLAY_BOUNDARY=0 LLAMA_REPLAY_LAST=0}
 CONTEXTE=${CONTEXTE:-16000}
 CTX=${CTX:-131072}
 UBATCH=${UBATCH:-2048}
 SPEC=${SPEC:-dspark:n_max=4}
+PASSAGES=${PASSAGES:-0}
 API_KEY=mesure         # clé du serveur que ce script lance pour lui seul, sur 127.0.0.1
 PORT=${PORT_MESURE:-8080}
 ESSAIS=${ESSAIS:-5}
 LECTURES=${LECTURES:-3}
 N_PREDICT=${N_PREDICT:-200}
+N_COPIE=${N_COPIE:-600}
+case " $VARS " in
+    *" PASSAGES="*) COPIE=${COPIE:-1} ;;
+    *)              COPIE=${COPIE:-0} ;;
+esac
 OUT=$PWD/profil-resultat.txt
 LOG=/tmp/profil-llama-$$.log
 
@@ -223,8 +302,8 @@ fi
 for n in $THREADS; do
     [[ $n =~ ^[1-9][0-9]*(/[1-9][0-9]*)?$ ]] || { echo "THREADS=$THREADS : des nombres de threads séparés par des espaces, 32 ou 32/64."; exit 1; }
 done
-for n in "$ESSAIS" "$LECTURES" "$N_PREDICT"; do
-    [[ $n =~ ^[1-9][0-9]*$ ]] || { echo "ESSAIS, LECTURES et N_PREDICT sont des nombres, au moins 1."; exit 1; }
+for n in "$ESSAIS" "$LECTURES" "$N_PREDICT" "$N_COPIE"; do
+    [[ $n =~ ^[1-9][0-9]*$ ]] || { echo "ESSAIS, LECTURES, N_PREDICT et N_COPIE sont des nombres, au moins 1."; exit 1; }
 done
 [ "$LECTURES" -le "$ESSAIS" ] || LECTURES=$ESSAIS
 IK_DIR=$(cd "$IK_DIR" && pwd)
@@ -257,6 +336,8 @@ conclure() {
             mode = ($2 == "oui" ? "avec le drafter" : "sans drafter")
             if ($3 == "court") {
                 retenir(mode ", question courte, tokens/s produits", $1, $7)
+            } else if ($3 == "copie") {
+                retenir(mode ", fichier récrit, tokens/s produits", $1, $7)
             } else {
                 retenir(mode ", texte long, tokens/s lus", $1, $6)
                 retenir(mode ", après le texte long, tokens/s produits", $1, $7)
@@ -299,7 +380,8 @@ conclure() {
                     print "=== un réglage changé à la fois, à côté de la passe de référence (mêmes threads, même contexte)"
                     titre = 1
                 }
-                printf "%s, %s :", f[4], (f[2] == "oui" ? "avec le drafter" : "sans drafter")
+                printf "%s, %s%s :", f[4], (f[2] == "oui" ? "avec le drafter" : "sans drafter"),
+                    (f[3] == "copie" ? ", fichier récrit" : (f[3] == "court" ? ", question courte" : ""))
                 if (lecture) printf " lu à %s au lieu de %s (%s)", f[6], ref_lecture[cle], ecart(f[6], ref_lecture[cle])
                 if (lecture && sortie) printf " ;"
                 if (sortie) printf " produit à %s au lieu de %s (%s)", f[7], ref_sortie[cle], ecart(f[7], ref_sortie[cle])
@@ -341,8 +423,16 @@ if [ -n "$DRAFT" ]; then
     DRAFTERS+=("$DRAFT")
     NOM_DRAFT=$(basename "$DRAFT")
 fi
+# -1 : un fichier que le modèle récrit
 CONTEXTES="0"
 [ "$CONTEXTE" -le 0 ] || CONTEXTES="0 $CONTEXTE"
+# contextes_de <réglage> : où ce réglage se mesure
+contextes_de() {
+    case $1 in
+        PASSAGES=*) echo "0 -1" ;;
+        *)          echo "${CONTEXTES##* }" ;;
+    esac
+}
 # un réglage qui ne joue qu'avec le drafter (SPEC=..., LLAMA_GRAPH_SLOTS=0) ne se mesure qu'avec lui : une passe, et aucune sans drafter
 N_VARS=0
 for var in $VARS; do
@@ -350,11 +440,12 @@ for var in $VARS; do
         case $var in
             SPEC=*|LLAMA_GRAPH_SLOTS=*) [ -n "$draft" ] || continue ;;
         esac
-        N_VARS=$((N_VARS + 1))
+        N_VARS=$((N_VARS + $(set -- $(contextes_de "$var"); echo $#)))
     done
 done
 N_THREADS=$(set -- $THREADS; echo $#)
-N_PASSES=$(( ${#DRAFTERS[@]} * N_THREADS * $(set -- $CONTEXTES; echo $#) + N_VARS ))
+N_COPIES=$(( COPIE == 1 ? ${#DRAFTERS[@]} : 0 ))   # les passes de référence où un fichier est récrit
+N_PASSES=$(( ${#DRAFTERS[@]} * N_THREADS * $(set -- $CONTEXTES; echo $#) + N_COPIES + N_VARS ))
 # durée : par passe le chargement et les essais (20 tokens/s), plus les lectures du texte long (250 tokens/s)
 S_COURTE=$(( 40 + ESSAIS*N_PREDICT/20 ))
 S_LONGUE=$(( S_COURTE + LECTURES*CONTEXTE/250 ))
@@ -363,6 +454,7 @@ if [ "$CONTEXTE" -gt 0 ]; then
 else
     S_TOTAL=$(( N_PASSES*S_COURTE ))
 fi
+S_TOTAL=$(( S_TOTAL + N_COPIES*(40 + ESSAIS*(N_COPIE/20 + 8)) ))
 if [ "$S_TOTAL" -ge 5400 ]; then
     DUREE="$(( (S_TOTAL + 900)/1800 / 2 )) h$([ $(( (S_TOTAL + 900)/1800 % 2 )) -eq 1 ] && echo " 30" || true)"
 else
@@ -393,6 +485,18 @@ SUJETS=("the history of Paris" "how a steam engine works" "the life of a honey b
 TITRES=("The History of Paris" "How a Steam Engine Works" "The Life of a Honey Bee" "The Rules of Chess"
         "The Making of Bread" "The Water Cycle" "The Building of a Cathedral" "The Travels of Marco Polo")
 
+# les essais où un fichier est récrit : le script, le nom à changer et le nouveau
+COPIES_DE=("mesure.sh MODEL MODEL_FILE" "drafter.sh IK_DIR VERSION_DIR" "harness.sh SERVEUR SERVER_URL"
+           "recompresser.sh NEW NEW_FILE" "charger-deepseek.sh DRAFT DRAFT_FILE")
+# recrire <essai> : la demande de cet essai, déjà échappée pour JSON. Le texte du script à partir de ses réglages.
+recrire() {
+    local fichier ancien nouveau
+    read -r fichier ancien nouveau <<< "${COPIES_DE[$(( ($1 - 1) % ${#COPIES_DE[@]} ))]}"
+    printf 'Here is the file %s:\\n\\n```bash\\n' "$fichier"
+    awk '/^set -e/ { ici = 1 } ici && ++n <= 110' "$ICI/$fichier" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\t/\\t/g' | awk '{ printf "%s\\n", $0 }'
+    printf '```\\n\\nThe same file, with the variable %s renamed to %s everywhere and nothing else changed:\\n\\n```bash\\n' "$ancien" "$nouveau"
+}
+
 # remplir <tokens> : un texte d'à peu près cette longueur, en paragraphes numérotés (85 tokens environ chacun),
 # déjà échappé pour JSON
 remplir() {
@@ -407,7 +511,7 @@ remplir() {
 # <ms par pas> <tokens par pas> : la ligne de la passe dans le tableau final
 resumer() {
     RESUME+=("$(printf '%7s  %-7s  %-8s  %-30s  %6s  %8s  %7s  %7s  %7s  %5s  %7s  %7s' "$1" "$([ -n "$2" ] && echo oui || echo non)" \
-        "$([ "$3" -gt 0 ] && echo long || echo court)" "${4:--}" "$5" "$6" "$7" "$8" "$9" "${10}" "${11:--}" "${12:--}")")
+        "$([ "$3" -gt 0 ] && echo long || { [ "$3" -lt 0 ] && echo copie || echo court; })" "${4:--}" "$5" "$6" "$7" "$8" "$9" "${10}" "${11:--}" "${12:--}")")
 }
 
 # stats <valeurs> : moyenne, plus bas, plus haut, nombre
@@ -417,7 +521,8 @@ stats() {
 }
 
 N_PASSE=0
-# passe <threads, a ou a/b> <drafter ou vide> <tokens de texte avant la question, ou 0> [VARIABLE=valeur]
+# passe <threads, a ou a/b> <drafter ou vide> <tokens de texte avant la question, 0, ou -1 : un fichier récrit>
+#       [VARIABLE=valeur]
 passe() {
     local t=$1 draft=$2 contexte=$3 var=${4:-} pret=0 v i rep texte invite
     local lu="-" lecture="-" moyenne="-" accepte="-" ms_pas="-" tok_pas="-"
@@ -437,6 +542,12 @@ passe() {
     case $var in
         SPEC=*) spec=${var#SPEC=} ;;
     esac
+    # les passages déjà écrits, proposés avant le drafter : PASSAGES, ou un PASSAGES=<n> parmi les réglages
+    local passages=$PASSAGES
+    case $var in
+        PASSAGES=*) passages=${var#PASSAGES=} ;;
+    esac
+    [ "$passages" = 0 ] || args+=(--spec-type "copy:n_max=$passages")
     [ -z "$draft" ]  || args+=(-md "$draft" --spec-type "$spec")
     # la taille des lots du prompt, une option du serveur : celle de UBATCH, ou d'un UBATCH=<n> parmi les réglages
     v=$UBATCH
@@ -449,6 +560,8 @@ passe() {
     echo "== passe $N_PASSE sur $N_PASSES"
     if [ "$contexte" -gt 0 ]; then
         dire "=== $(en_clair "$t"), drafter : $([ -n "$draft" ] && echo "$NOM_DRAFT" || echo aucun), contexte long${var:+, $var}"
+    elif [ "$contexte" -lt 0 ]; then
+        dire "=== $(en_clair "$t"), drafter : $([ -n "$draft" ] && echo "$NOM_DRAFT" || echo aucun), fichier récrit${var:+, $var}"
     else
         dire "=== $(en_clair "$t"), drafter : $([ -n "$draft" ] && echo "$NOM_DRAFT" || echo aucun)${var:+, $var}"
     fi
@@ -490,10 +603,14 @@ passe() {
                 printf 'Volume %d.\\n\\n' "$k"
                 remplir "$contexte"
             fi
-            printf 'Write a long essay about %s.\\n\\n' "${SUJETS[$s]}"
+            if [ "$contexte" -lt 0 ]; then
+                recrire "$i"
+            else
+                printf 'Write a long essay about %s.\\n\\n' "${SUJETS[$s]}"
+            fi
             # after a long text, the title of the essay: without it the model goes on with the text
             [ "$contexte" -le 0 ] || printf '# %s\\n\\n' "${TITRES[$s]}"
-            printf '","n_predict":%d,"temperature":0,"cache_prompt":true}' "$N_PREDICT"
+            printf '","n_predict":%d,"temperature":0,"cache_prompt":true}' "$([ "$contexte" -lt 0 ] && echo "$N_COPIE" || echo "$N_PREDICT")"
         } > "$invite"
         rep=$(curl -s "http://127.0.0.1:$PORT/completion" -H "Content-Type: application/json" -H "Authorization: Bearer $API_KEY" \
                 -d @"$invite" || true)
@@ -519,7 +636,9 @@ passe() {
         if [ -z "$v" ]; then
             dire "essai $i : pas de réponse"
         else
-            dire "essai $i : $(printf '%.2f' "$v") tokens/s (${SUJETS[$s]})"
+            texte=${SUJETS[$s]}
+            [ "$contexte" -ge 0 ] || texte=${COPIES_DE[$(( (i - 1) % ${#COPIES_DE[@]} ))]%% *}
+            dire "essai $i : $(printf '%.2f' "$v") tokens/s ($texte), ${pn:-?} tokens"
             valeurs+=("$v")
         fi
         if [ "$i" = 1 ]; then
@@ -549,18 +668,30 @@ passe() {
         dire "pages du modèle, serveur en marche : $(grep -E '^(ShmemHugePages|ShmemPmdMapped)' /proc/meminfo | tr -s ' ' | paste -sd ';')"
     fi
     arreter   # le tableau est écrit à l'arrêt du serveur
-    grep -E "draft acceptance rate|statistics ${spec%%:*}:" "$LOG" | tail -2 >> "$OUT" || true
-    if [ -n "$draft" ]; then
+    local proposeurs=()
+    [ "$passages" = 0 ] || proposeurs+=(copy)
+    [ -z "$draft" ] || proposeurs+=("${spec%%:*}")
+    grep "draft acceptance rate" "$LOG" | tail -1 >> "$OUT" || true
+    for v in ${proposeurs[@]+"${proposeurs[@]}"}; do
+        grep "statistics $v:" "$LOG" | tail -1 >> "$OUT" || true
+    done
+    if [ ${#proposeurs[@]} -gt 0 ]; then
         accepte=$(grep -o "draft acceptance rate = [0-9.]*" "$LOG" | tail -1 | awk '{ printf "%.0f%%", 100*$NF }' || true)
         accepte=${accepte:--}
         # Sur toute la passe : les pas du drafter, ce qu'ils durent et ce qu'ils donnent. Les tokens/s en sont le
         # quotient ; la durée d'un pas tient au réglage, les tokens par pas à ce que le modèle accepte du texte.
-        stat=$(grep "statistics ${spec%%:*}:" "$LOG" | tail -1 || true)
-        pas=$(echo "$stat" | grep -o '#gen drafts = [0-9]*' | grep -o '[0-9]*$' || true)
-        gen=$(echo "$stat" | grep -o '#gen tokens = [0-9]*' | grep -o '[0-9]*$' || true)
-        acc=$(echo "$stat" | grep -o '#acc tokens = [0-9]*' | grep -o '[0-9]*$' || true)
-        # dur(b,g,a) : le deuxième temps est celui que le drafter a mis à proposer
-        dur=$(echo "$stat" | sed -n 's/.*dur(b,g,a) = [0-9.]*, \([0-9.]*\),.*/\1/p')
+        # Avec PASSAGES, un pas est celui des passages ou celui du drafter : les deux s'ajoutent.
+        pas=0; gen=0; acc=0; dur=0
+        local fois proposes acceptes temps
+        for v in "${proposeurs[@]}"; do
+            stat=$(grep "statistics $v:" "$LOG" | tail -1 || true)
+            # dur(b,g,a) : le deuxième temps est celui qu'il a mis à proposer
+            read -r fois proposes acceptes temps <<< "$(echo "$stat" | sed -n 's/.*#gen drafts = \([0-9]*\),.*#gen tokens = \([0-9]*\), #acc tokens = \([0-9]*\).*dur(b,g,a) = [0-9.]*, \([0-9.]*\),.*/\1 \2 \3 \4/p')"
+            pas=$((pas + ${fois:-0})); gen=$((gen + ${proposes:-0})); acc=$((acc + ${acceptes:-0}))
+            dur=$(awk -v a="$dur" -v b="${temps:-0}" 'BEGIN { printf "%.3f", a + b }')
+            [ ${#proposeurs[@]} -lt 2 ] ||
+                dire "$([ "$v" = copy ] && echo "passages déjà écrits" || echo "drafter") : ${fois:-0} fois, ${proposes:-0} tokens proposés, ${acceptes:-0} acceptés"
+        done
         if [ "${pas:-0}" -gt 0 ] && [ "$tok_total" -gt 0 ]; then
             ms_pas=$(awk -v m="$ms_total" -v p="$pas" 'BEGIN { printf "%.1f", m/p }')
             tok_pas=$(awk -v n="$tok_total" -v p="$pas" 'BEGIN { printf "%.2f", n/p }')
@@ -586,6 +717,7 @@ for draft in "${DRAFTERS[@]}"; do
     for contexte in $CONTEXTES; do
         passe "$(reference "$draft")" "$draft" "$contexte" || true
     done
+    [ "$COPIE" != 1 ] || passe "$(reference "$draft")" "$draft" -1 || true
 done
 # 2. les autres nombres de threads
 for t in $THREADS; do
@@ -596,13 +728,15 @@ for t in $THREADS; do
         done
     done
 done
-# 3. un réglage changé à la fois, après le texte long (la question courte si CONTEXTE=0)
+# 3. un réglage changé à la fois, après le texte long (la question courte si CONTEXTE=0 ; PASSAGES, voir contextes_de)
 for var in $VARS; do
     for draft in "${DRAFTERS[@]}"; do
         case $var in
             SPEC=*|LLAMA_GRAPH_SLOTS=*) [ -n "$draft" ] || continue ;;
         esac
-        passe "$(reference "$draft")" "$draft" "${CONTEXTES##* }" "$var" || true
+        for contexte in $(contextes_de "$var"); do
+            passe "$(reference "$draft")" "$draft" "$contexte" "$var" || true
+        done
     done
 done
 

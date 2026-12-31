@@ -2,8 +2,11 @@
 // selects with the dense mask the graph built before, -inf over the rows of the other blocks added to the visibility
 // mask. Keys in f16 go to the AVX-512 kernel (where the CPU has it), keys in f32 to the other one; one token and a
 // batch, the visibility as a dense mask or as a count per token.
+// Then the rows that each thread gets when there are fewer tokens than threads: all of them, once, in order, and none much
+// more to compute than another, with kept blocks that lie side by side.
 
 #include "ggml.h"
+#include "../ggml/src/iqk/iqk_amx.h"
 
 #include <algorithm>
 #include <cmath>
@@ -24,11 +27,12 @@ static int n_fail = 0;
 static std::mt19937 rng(29);
 
 static std::vector<int32_t> run(ggml_context * ctx, ggml_tensor * k, ggml_tensor * q, ggml_tensor * w, ggml_tensor * mask,
-        ggml_tensor * blk, int block, int n_top, int n_threads) {
+        ggml_tensor * blk, int block, int n_top, int n_threads, ggml_tensor ** node = nullptr) {
     ggml_tensor * y = ggml_indexer_topk(ctx, k, q, w, mask, nullptr, GGML_UNARY_OP_RELU, n_top, 0, false, nullptr);
     if (blk) {
         ggml_indexer_topk_set_block_keep(y, blk, block);
     }
+    if (node) *node = y;
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, y);
     ggml_graph_compute_with_ctx(ctx, gf, n_threads);
@@ -36,7 +40,7 @@ static std::vector<int32_t> run(ggml_context * ctx, ggml_tensor * k, ggml_tensor
     return std::vector<int32_t>(p, p + ggml_nelements(y));
 }
 
-static void test(ggml_type k_type, int n_kv, int n_tok, int block, int n_top, int n_threads, bool few_visible) {
+static void test(ggml_type k_type, int n_kv, int n_tok, int block, int n_top, int n_threads, bool few_visible, bool side_by_side = false) {
     const int d = 128, n_head = 32;
     const int n_blocks = n_kv / block;
     const int n_keep = std::max(1, n_blocks / 4);
@@ -66,6 +70,19 @@ static void test(ggml_type k_type, int n_kv, int n_tok, int block, int n_top, in
     for (int t = 0; t < n_tok; ++t) {
         for (int b = 0; b < n_blocks; ++b) all[b] = b;
         std::shuffle(all.begin(), all.end(), rng);
+        if (side_by_side) {
+            // three stretches of blocks, in places that the tokens share for the most part
+            std::vector<bool> in(n_blocks, false);
+            std::vector<int>  first;
+            for (int at : { n_blocks/9, n_blocks/2, n_blocks - n_blocks/7 }) {
+                for (int j = 0; j < n_keep/3; ++j) {
+                    const int b = std::min(n_blocks - 1, at + t + j);
+                    if (!in[b]) { in[b] = true; first.push_back(b); }
+                }
+            }
+            for (int b : all) if (!in[b]) first.push_back(b);
+            all = first;
+        }
         for (int j = 0; j < n_keep; ++j) ((int32_t *) blk->data)[t*n_keep + j] = all[j];
     }
 
@@ -85,7 +102,8 @@ static void test(ggml_type k_type, int n_kv, int n_tok, int block, int n_top, in
     }
 
     const auto ref = run(ctx, k, q, w, m_dense, nullptr, 0, n_top, n_threads);
-    const auto a   = run(ctx, k, q, w, m_count, blk, block, n_top, n_threads);
+    ggml_tensor * node = nullptr;
+    const auto a   = run(ctx, k, q, w, m_count, blk, block, n_top, n_threads, &node);
     const auto b   = run(ctx, k, q, w, m_vis, blk, block, n_top, n_threads);
 
     auto same_sets = [&](const std::vector<int32_t> & x) {
@@ -106,6 +124,42 @@ static void test(ggml_type k_type, int n_kv, int n_tok, int block, int n_top, in
             a == ref && b == ref ? ", same order" : "");
     CHECK(bad_a == 0);
     CHECK(bad_b == 0);
+    if (side_by_side) {
+        // by all the threads together: also where one thread alone would have written them
+        CHECK(a == ref);
+        CHECK(b == ref);
+        // what a thread has to do: the keys that a token looks at, the products for each token, and a little for every row
+        std::vector<int64_t> cost(n_threads), even(n_threads);
+        int  at = 0;
+        bool ok = true;
+        int64_t all_cost = 0, unit_max = 0;
+        for (int ith = 0; ith < n_threads; ++ith) {
+            int first = -1, end = -1;
+            ok = ok && iqk_indexer512_rows_of(node, ith, n_threads, &first, &end) && first == at && end >= first && first % 32 == 0;
+            at = end;
+            for (int u = 0; u < n_kv/32; ++u) {
+                int tokens = 0;
+                for (int t = 0; t < n_tok; ++t) {
+                    bool look = false;
+                    for (int r = 32*u; r < 32*u + 32; ++r) look = look || ((float *) m_dense->data)[(size_t) t*n_kv + r] == 0.0f || (r >= nv[t] && [&] {
+                        for (int j = 0; j < n_keep; ++j) if (((int32_t *) blk->data)[t*n_keep + j] == r/block) return true;
+                        return false; }());
+                    tokens += look;
+                }
+                const int64_t c = (tokens ? 16 : 0) + 7*tokens + n_tok;
+                if (32*u >= first && 32*u < end) cost[ith] += c;
+                if (u >= (int64_t) n_kv/32*ith/n_threads && u < (int64_t) n_kv/32*(ith + 1)/n_threads) even[ith] += c;
+                if (ith == 0) all_cost += c;
+                unit_max = std::max(unit_max, c);
+            }
+        }
+        ok = ok && at == n_kv;
+        const int64_t most = *std::max_element(cost.begin(), cost.end()), most_even = *std::max_element(even.begin(), even.end());
+        printf("    the most that a thread has to do, over the mean: %.2f (%.2f with as many rows for each)\n",
+                (double) most*n_threads/all_cost, (double) most_even*n_threads/all_cost);
+        CHECK(ok);
+        CHECK(most <= all_cost/n_threads + unit_max + 1);
+    }
     ggml_free(ctx);
 }
 
@@ -118,6 +172,12 @@ int main() {
                 test(k_type, n_kv, n_tok, block, 256, 4, true);
             }
         }
+    }
+    for (int block : { 8, 1, 2, 4, 16, 32, 64, 128 }) {
+        for (int n_tok : { 1, 2, 3, 7 }) {
+            test(GGML_TYPE_F16, 9216, n_tok, block, 256, 32, false, true);
+        }
+        test(GGML_TYPE_F16, 9248, 3, block <= 32 ? block : 32, 256, 13, false, true);
     }
     printf(n_fail ? "%d check(s) FAILED\n" : "OK\n", n_fail);
     return n_fail ? 1 : 0;

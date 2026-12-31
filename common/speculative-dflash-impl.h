@@ -119,6 +119,7 @@ struct common_speculative_state_dflash : public common_speculative_state {
     int32_t target_window_ring_write_pos = 0;
     int32_t target_window_ring_filled = 0;
     uint64_t target_window_version = 0;
+    uint64_t target_window_version_taken = 0; // the one that the cache of the drafter has
     int32_t target_window_keep_rows = 0;
     int32_t target_window_append_rows = 0;
     bool target_window_replace = false;
@@ -385,8 +386,14 @@ struct common_speculative_state_dflash : public common_speculative_state {
         }
 
         llama_set_dflash_want_logits(ctx_dft, params.p_min > 0.0f);
+        // LLAMA_DRAFT_ROWS=0: one thread computes the probabilities after the graph, as up to rhel8-b5495
+        static const bool draft_rows = [] { const char * env = std::getenv("LLAMA_DRAFT_ROWS"); return !(env && std::strcmp(env, "0") == 0); }();
+        llama_set_dflash_row_fn(ctx_dft, draft_rows ? common_top_prob : nullptr);
 
         const int decode_status = llama_decode(ctx_dft, batch);
+        if (decode_status == 0) {
+            target_window_version_taken = target_window_version;
+        }
         if (cache_plan.rebuild_cache) {
             rebuild_count++;
             rebuild_rows += (uint64_t) target_window_rows;
@@ -473,8 +480,9 @@ struct common_speculative_state_dflash : public common_speculative_state {
         for (int32_t i = 0; i < n_keep; ++i) {
             llama_token id = llama_get_dflash_draft_token_ith(ctx_dft, i);
             float prob = 1.0f;
-            if (id == LLAMA_TOKEN_NULL || want_prob) {
-                const int32_t logits_idx = is_dspark ? i : i + 1;
+            const int32_t logits_idx = is_dspark ? i : i + 1;
+            const bool known = id != LLAMA_TOKEN_NULL && want_prob && llama_get_dflash_row_ith(ctx_dft, logits_idx, &prob);
+            if (id == LLAMA_TOKEN_NULL || (want_prob && !known)) {
                 const llama_token sampled = common_sampler_sample_speculative(nullptr, ctx_dft,
                         logits_idx, want_prob ? &prob : nullptr);
                 if (id == LLAMA_TOKEN_NULL) {
@@ -700,6 +708,11 @@ static bool dflash_append_target_features(
     }
 
     const int32_t keep_old_rows = std::min<int32_t>(state.target_window_rows, state.cross_ctx - n_rows);
+    // the rows of the steps before that the drafter has not seen, because it was not asked to propose
+    const llama_dflash_window_change before = { state.target_window_keep_rows, state.target_window_append_rows, state.target_window_replace };
+    const bool pending = state.target_window_version != state.target_window_version_taken;
+    const llama_dflash_window_change change = llama_dflash_add_to_window_change(
+            before, pending, state.cross_ctx, state.target_window_rows, n_rows);
     std::vector<llama_pos> & next_window_pos = state.target_window_pos_stage;
     next_window_pos.resize((size_t) (keep_old_rows + n_rows));
 
@@ -707,8 +720,16 @@ static bool dflash_append_target_features(
         std::copy(state.target_window_pos.end() - keep_old_rows, state.target_window_pos.end(), next_window_pos.begin());
     }
 
-    state.target_window_append_features.assign(row_data, row_data + (size_t) n_rows * row_width);
-    dflash_ring_append_rows(state, state.target_window_append_features.data(), n_rows);
+    dflash_ring_append_rows(state, row_data, n_rows);
+    if (change.replace) {
+        state.target_window_append_features.clear(); // the ring has them all
+    } else {
+        if (!pending) {
+            state.target_window_append_features.clear();
+        }
+        state.target_window_append_features.insert(state.target_window_append_features.end(),
+                row_data, row_data + (size_t) n_rows * row_width);
+    }
     std::copy(new_positions.begin(), new_positions.end(), next_window_pos.begin() + keep_old_rows);
 
     state.target_window_pos.swap(next_window_pos);
@@ -716,7 +737,7 @@ static bool dflash_append_target_features(
     state.target_window_rows = keep_old_rows + n_rows;
     state.target_window_ring_filled = state.target_window_rows;
     state.last_target_pos = state.target_window_pos.empty() ? -1 : state.target_window_pos.back();
-    dflash_record_window_update(state, keep_old_rows, n_rows, false);
+    dflash_record_window_update(state, change.keep_rows, change.append_rows, change.replace);
     return true;
 }
 

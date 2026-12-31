@@ -1331,6 +1331,11 @@ extern "C" {
 
     // Materialize the DFlash draft logits on the host for llama_get_logits_ith(); off by default.
     LLAMA_API void llama_set_dflash_want_logits(struct llama_context * ctx, bool want);
+    // For a DSpark drafter whose logits are wanted: a function of each row of them, given its largest value, that the threads compute
+    // with the graph, a row each. NULL: none.
+    LLAMA_API void llama_set_dflash_row_fn(struct llama_context * ctx, float (*fn)(const float * logits, int32_t n_vocab, float max));
+    // its value for output i of the last batch, false if it was not computed
+    LLAMA_API bool llama_get_dflash_row_ith(struct llama_context * ctx, int32_t i, float * value);
 
     // Copy DFlash2 selector lattice after a draft decode with top_k*top_k scores
     // and top_k candidate IDs per position.

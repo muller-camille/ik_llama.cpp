@@ -93,6 +93,8 @@ struct llm_build_context {
     const llama_batch    & batch;
     const llama_kv_cache & kv_self;
 
+    std::vector<ggml_tensor *> dsv41_kv_lists; // the lists of rows that the attention nodes of this graph read, one for several layers
+
     const int64_t n_embd;
     const int64_t n_layer;
     const int64_t n_rot;

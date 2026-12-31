@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include "server-bytes.h"
+
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
@@ -51,7 +53,7 @@ struct server_prompt_store {
         int32_t pos_min, pos_max;
         int64_t n_tokens;
         bool    prompt_end;
-        std::vector<uint8_t> data;
+        server_bytes data;
         bool    lcp_root = false;
     };
     // a conversation in the directory

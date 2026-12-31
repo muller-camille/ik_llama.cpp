@@ -7,9 +7,10 @@ struct llama_batch;
 struct llama_context;
 struct ggml_tensor;
 
-// Per-step capture is limited to the eight-row CSA/LID ring.
-// TODO: Expand to a larger number
-static constexpr int DSV4_PER_STEP_MAX_STATE_ROWS = 8;
+// The most tokens of a draft that the state of the compressors keeps a row of each for, to go back to the last one that
+// was accepted without computing anything again. More tokens than the 8 rows of a CSA or LID ring are no obstacle: the rows
+// are taken from the graph, one per token, not from the ring, where later tokens take the place of earlier ones.
+static constexpr int DSV4_PER_STEP_MAX_STATE_ROWS = 32;
 
 bool llama_prepare_dsv4_graph_inputs(llama_context & lctx, const llama_batch & batch, bool set_tensors, bool reserve_plan);
 void llama_reset_dsv4_state(llama_context * ctx, int32_t seq_id = -1);

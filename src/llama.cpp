@@ -30,11 +30,13 @@
 #include "llama-cparams.h"
 #include "llama-hparams.h"
 #include "llama-context.h"
+#include "llama-copy.h"
 #include "llama-prefix-mark.h"
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-policy.h"
 #include "llama-spec-features.h"
 #include "llama-dflash.h"
+#include "llama-window-mask.h"
 #include "llama-dsv4.h"
 #include "llama-quantize.h"
 
@@ -450,6 +452,11 @@ llama_model::~llama_model() {
 #endif
         ggml_backend_buffer_free(buf);
     }
+#ifdef __linux__
+    for (const auto & piece : extra_memory) {
+        munmap(piece.first, piece.second);
+    }
+#endif
     while (!lora_adapters.empty()) {
         llama_lora_adapter_free(*lora_adapters.begin());
     }
@@ -1493,6 +1500,7 @@ static bool llama_kv_cache_init(
 
     cache.cells.clear();
     cache.cells.resize(kv_size);
+    cache.pos_forget();
 
     if (cache.recurrent || llm_arch_is_hybrid(model.arch)) {
         // init state copy sources
@@ -2093,6 +2101,7 @@ static bool llama_kv_cache_find_slot(
     for (uint32_t i = 0; i < n_tokens; i++) {
         cache.cells[cache.head + i].pos = batch.pos[i];
         cache.cells[cache.head + i].tok = batch.token ? batch.token[i] : -1;
+        cache.pos_written(cache.head + i, batch.pos[i]);
 
         for (int32_t j = 0; j < batch.n_seq_id[i]; j++) {
             cache.cells[cache.head + i].seq_id.insert(batch.seq_id[i][j]);
@@ -2526,6 +2535,7 @@ bool llama_kv_cache::checkpoint_restore(ggml_backend_sched_t sched, llama_ckpt_d
     const uint32_t n_layer = (uint32_t)s_l.size();
 
     cells = ckpt.cells_snapshot;
+    pos_forget();
     head  = ckpt.head_snapshot;
     used  = ckpt.used_snapshot;
 
@@ -2914,6 +2924,7 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
 }
 
 static void llama_kv_cache_clear(struct llama_kv_cache & cache) {
+    cache.pos_forget();
     for (int32_t i = 0; i < (int32_t) cache.size; ++i) {
         cache.cells[i].pos = -1;
         cache.cells[i].tok = -1;
@@ -2937,8 +2948,6 @@ static bool llama_kv_cache_seq_rm(
                  llama_seq_id   seq_id,
                     llama_pos   p0,
                     llama_pos   p1) {
-    uint32_t new_head = cache.size;
-
     if (p0 < 0) p0 = 0;
     if (p1 < 0) p1 = std::numeric_limits<llama_pos>::max();
 
@@ -2994,29 +3003,7 @@ static bool llama_kv_cache_seq_rm(
         }
     }
 
-    const bool has_qnext_state = llama_kv_has_qnext_state_storage(cache);
-
-    for (uint32_t i = 0; i < cache.size; ++i) {
-        if (cache.cells[i].pos >= p0 && cache.cells[i].pos < p1) {
-            if (seq_id < 0) {
-                cache.cells[i].seq_id.clear();
-            } else if (cache.cells[i].has_seq_id(seq_id)) {
-                cache.cells[i].seq_id.erase(seq_id);
-            } else {
-                continue;
-            }
-            if (cache.cells[i].is_empty()) {
-                // keep count of the number of used cells
-                if (cache.cells[i].pos >= 0) cache.used--;
-
-                cache.cells[i].pos = -1;
-                if (has_qnext_state) {
-                    cache.cells[i].src = i;
-                }
-                if (new_head == cache.size) new_head = i;
-            }
-        }
-    }
+    const uint32_t new_head = cache.cells_seq_rm(seq_id, p0, p1, llama_kv_has_qnext_state_storage(cache));
 
     // If we freed up a slot, set head to it so searching can start there.
     if (new_head != cache.size && new_head < cache.head) cache.head = new_head;
@@ -3075,6 +3062,7 @@ static void llama_kv_cache_seq_cp(
 
         cache.cells[seq_id_dst].src = seq_id_src;
         cache.cells[seq_id_dst].pos = cache.cells[seq_id_src].pos;
+        cache.pos_written(seq_id_dst, cache.cells[seq_id_dst].pos);
         cache.cells[seq_id_dst].tok = cache.cells[seq_id_src].tok;
         cache.do_copy = true;
     }
@@ -3150,6 +3138,7 @@ static void llama_kv_cache_seq_add(
         return;
     }
 
+    cache.pos_forget();
     for (uint32_t i = 0; i < cache.size; ++i) {
         if (cache.cells[i].has_seq_id(seq_id) && cache.cells[i].pos >= p0 && cache.cells[i].pos < p1) {
             cache.has_shift = true;
@@ -3201,6 +3190,7 @@ static void llama_kv_cache_seq_div(
         return;
     }
 
+    cache.pos_forget();
     for (uint32_t i = 0; i < cache.size; ++i) {
         if (cache.cells[i].has_seq_id(seq_id) && cache.cells[i].pos >= p0 && cache.cells[i].pos < p1) {
             cache.has_shift = true;
@@ -3215,15 +3205,7 @@ static void llama_kv_cache_seq_div(
 }
 
 static llama_pos llama_kv_cache_seq_pos_max(const struct llama_kv_cache & cache, llama_seq_id seq_id) {
-    llama_pos result = 0;
-
-    for (uint32_t i = 0; i < cache.size; ++i) {
-        if (cache.cells[i].has_seq_id(seq_id)) {
-            result = std::max(result, cache.cells[i].pos);
-        }
-    }
-
-    return result;
+    return cache.cells_seq_pos_max(seq_id);
 }
 
 static llama_pos llama_kv_cache_seq_pos_min(const struct llama_kv_cache & cache, llama_seq_id seq_id) {
@@ -6203,6 +6185,107 @@ static void llm_numa_shard_file(llama_model_loader & ml, llama_model & model, si
 }
 #endif
 
+// The gate that picks the experts of a layer is in F32 in the files of DeepSeek-V4.1, 8 MB of each layer that every token
+// reads, but its values are those of the BF16 weights the model was published with. Where that holds for every value of the
+// gate, it is kept in BF16 as well, on each NUMA node, and the graphs of a few tokens read half as much for the same result
+// (GGML_TENSOR_FLAG_F32_VALUES). Large batches keep to F32: there the values come from the caches, and widening them takes
+// longer than reading them. LLAMA_GATE_BF16=0 in the environment turns this off.
+static void llm_gates_as_bf16(llama_model & model) {
+#ifdef __linux__
+    const char * env = getenv("LLAMA_GATE_BF16");
+    if ((env && env[0] == '0') || !ggml_mul_mat_f32_values_supported() || llama_supports_gpu_offload()) {
+        return;
+    }
+    const auto gate_of = [&model] (size_t il) -> const ggml_tensor * {
+        const ggml_tensor * t = model.layers[il].ffn_gate_inp;
+        const bool ok = t && t->type == GGML_TYPE_F32 && t->data && !t->extra && ggml_is_contiguous(t) && ggml_n_dims(t) == 2 &&
+            t->ne[0] % 16 == 0 && t->buffer && ggml_backend_buffer_is_host(t->buffer);
+        return ok ? t : nullptr;
+    };
+    std::vector<size_t> which;
+    size_t size = 0;
+    for (size_t il = 0; il < model.layers.size(); ++il) {
+        const ggml_tensor * t = gate_of(il);
+        if (!t) {
+            continue;
+        }
+        const uint32_t * x = (const uint32_t *) t->data;
+        const int64_t n = ggml_nelements(t);
+        uint32_t low = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            low |= x[i] & 0xffff;
+        }
+        if (low == 0) {
+            which.push_back(il);
+            size += GGML_PAD(n*sizeof(ggml_bf16_t), 4096);
+        }
+    }
+    if (which.empty()) {
+        return;
+    }
+    int n_nodes = 1;
+    if (ggml_is_numa()) {
+        while (access(format("/sys/devices/system/node/node%d", n_nodes).c_str(), F_OK) == 0) {
+            ++n_nodes;
+        }
+    }
+    std::vector<char *> copies;
+    for (int k = 0; k < n_nodes; ++k) {
+        void * p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) {
+            LLAMA_LOG_WARN("%s: no memory for the gates of the experts in 16 bits: they are read in 32\n", __func__);
+            return;
+        }
+        model.extra_memory.emplace_back(p, size);
+        madvise(p, size, MADV_HUGEPAGE);
+        if (n_nodes > 1) {
+            // copy k is for the threads of node k; where this fails it is only read more slowly
+            const unsigned long mask = 1ul << k;
+            constexpr int k_mpol_bind = 2;
+            if (syscall(SYS_mbind, p, size, k_mpol_bind, &mask, 8*sizeof(mask), 0) != 0) {
+                LLAMA_LOG_WARN("%s: cannot place the copy of node %d on it\n", __func__, k);
+            }
+        }
+        copies.push_back((char *) p);
+    }
+    ggml_init_params ip = { ggml_tensor_overhead()*(which.size() + 1), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(copies[0], size);
+    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    model.ctxs.push_back(ctx);
+    model.bufs.push_back(buf);
+    size_t offs = 0;
+    for (size_t il : which) {
+        const ggml_tensor * t = gate_of(il);
+        const int64_t n = ggml_nelements(t);
+        for (char * copy : copies) {
+            ggml_bf16_t * y = (ggml_bf16_t *) (copy + offs);
+            const uint32_t * x = (const uint32_t *) t->data;
+            for (int64_t i = 0; i < n; ++i) {
+                y[i].bits = (uint16_t) (x[i] >> 16);
+            }
+        }
+        ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, t->ne[0], t->ne[1]);
+        g->data   = copies[0] + offs;
+        g->buffer = buf;
+        g->flags |= GGML_TENSOR_FLAG_F32_VALUES;
+        ggml_set_name(g, t->name);
+        model.layers[il].ffn_gate_inp_bf16 = g;
+        offs += GGML_PAD(n*sizeof(ggml_bf16_t), 4096);
+    }
+    if (n_nodes > 1) {
+        model.numa_mirror_addrs.push_back(copies[0]);
+        for (int k = 1; k < n_nodes; ++k) {
+            ggml_numa_mirror_add(copies[0], size, copies[k]);
+        }
+    }
+    LLAMA_LOG_INFO("%s: the gates of the experts of %zu layers have 16-bit values: %.0f MiB on each of %d NUMA node(s), for the graphs of a few tokens\n",
+            __func__, which.size(), size/1024.0/1024.0, n_nodes);
+#else
+    (void) model;
+#endif
+}
+
 // --numa-mirror: map the copies of the model files found in the given directories, one directory per extra NUMA node.
 // The matrix multiplications then read the copy that belongs to the calling thread (see ggml_numa_mirror_add).
 static void llm_numa_mirror_init(llama_model_loader & ml, llama_model & model, const std::string & dirs, bool shard) {
@@ -6484,6 +6567,9 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
         if (params.numa_mirror && params.numa_mirror[0] && !params.dry_run) {
             llm_numa_mirror_init(ml, model, params.numa_mirror, params.numa_shard);
         }
+        if (!params.dry_run && !params.vocab_only) {
+            llm_gates_as_bf16(model);
+        }
 
         const enum llama_mtp_package mtp_package = llama_model_mtp_package(&model);
         if (mtp_package == LLAMA_MTP_PACKAGE_INVALID) {
@@ -6695,6 +6781,12 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
     //
     // set input data
     //
+
+    // for the report of GGML_PROFILE: what the inputs of a batch are made of
+    int64_t t_part = batch.n_tokens > 16 ? ggml_profile_since(nullptr, 0) : 0;
+    const auto part = [&t_part] (const char * what) {
+        if (t_part) t_part = ggml_profile_since(what, t_part);
+    };
 
     const auto & hparams = lctx.model.hparams;
     const auto & cparams = lctx.cparams;
@@ -7187,6 +7279,8 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         "causal attention is not supported by this model"
     );
 
+    part("   of which, for more tokens: tokens, positions, rows of the n-gram tables");
+
     if (lctx.inp_KQ_mask || lctx.inp_KQ_mask_swa || lctx.inp_KQ_mask_swa_win) {
 #if IK_PRINT_TIMING == 2
         auto tim1 = ggml_time_us();
@@ -7264,9 +7358,16 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 const int64_t   row_base     = mask_kv_self.sink_rows;
                 const int64_t   row_end      = mask_kv_self.head_swa + n_stored;
                 const llama_pos pos_base     = mask_kv_self.pos_base_swa;
+                const llama_window_mask lines = { W_view, win_off, row_base, row_end, pos_base, (int64_t) built.window };
+                const bool one_stretch = compacted && !hparams.use_alibi && !hparams.n_attn_chunk;
                 for (int j = 0; j < n_tokens; ++j) {
                     const llama_pos    pos    = batch.pos[j];
                     const llama_seq_id seq_id = batch.seq_id[j][0];
+                    if (one_stretch) {
+                        if (data_swa_win)     lines.fill_line(data_swa_win + j*W_view, pos, -INFINITY, 0.0f);
+                        if (data_swa_win_f16) lines.fill_line(data_swa_win_f16 + j*W_view, pos, ggml_fp32_to_fp16(-INFINITY), ggml_fp32_to_fp16(0.0f));
+                        continue;
+                    }
                     for (int64_t c = 0; c < W_view; ++c) {
                         const int64_t i = win_off + c;
                         const llama_pos cell_pos = compacted
@@ -7788,6 +7889,8 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         }
     }
 
+    part("   of which, for more tokens: masks");
+
     if (cparams.embeddings && cparams.pooling_type == LLAMA_POOLING_TYPE_MEAN) {
         const int64_t n_tokens = batch.n_tokens;
 
@@ -8154,6 +8257,7 @@ static size_t llama_output_reserve(
     float * output_base = (float *) ggml_backend_buffer_get_base(lctx.buf_output);
 
     lctx.logits = has_logits ? output_base               : nullptr;
+    lctx.logits_in_place = nullptr;
     lctx.embd   = has_embd   ? output_base + logits_size : nullptr;
 
     lctx.output_size = n_outputs_max;
@@ -8685,9 +8789,11 @@ static int llama_decode_internal(
             return GGML_STATUS_FAILED;
         }
 
+        const int64_t t_lists = n_tokens > 16 ? ggml_profile_since(nullptr, 0) : 0;
         if (llm_arch_is_dsv4(lctx.model.arch) && !llama_prepare_dsv4_graph_inputs(lctx, u_batch, true, false)) {
             return GGML_STATUS_FAILED;
         }
+        if (t_lists) ggml_profile_since("   of which, for more tokens: lists and masks of the compressed rows", t_lists);
 
         // the output is always the last tensor in the graph
         struct ggml_tensor * res  = gf->nodes[gf->n_nodes - 1];
@@ -8868,6 +8974,15 @@ static int llama_decode_internal(
             }
         }
 
+        lctx.dflash.row_values.clear();
+        if (const ggml_tensor * rows = gf->nodes[gf->n_nodes - 1]; strcmp(rows->name, "draft_rows") == 0) {
+            ggml_backend_t backend_rows = ggml_backend_sched_get_tensor_backend(lctx.sched, const_cast<ggml_tensor *>(rows));
+            if (backend_rows != nullptr) {
+                lctx.dflash.row_values.resize((size_t) ggml_nelements(rows));
+                ggml_backend_tensor_get_async(backend_rows, rows, lctx.dflash.row_values.data(), 0, lctx.dflash.row_values.size()*sizeof(float));
+            }
+        }
+
         // extract logits
         {
             const bool dflash_skip_logits = (llm_arch_is_dflash_family(lctx.model.arch)
@@ -8890,7 +9005,14 @@ static int llama_decode_internal(
                 float * logits_out = lctx.logits + n_outputs_prev*n_vocab;
                 const int32_t n_outputs_new = lctx.n_outputs;
 
-                if (n_outputs_new) {
+                // LLAMA_LOGITS_IN_PLACE=0: those of the model are copied, as up to rhel8-b5495: 1.4 MB for a draft, by one thread
+                static const bool in_place = [] { const char * env = std::getenv("LLAMA_LOGITS_IN_PLACE"); return !(env && std::strcmp(env, "0") == 0); }();
+                const bool reads_once = llm_arch_is_dflash_family(lctx.model.arch) || (in_place && llm_arch_is_dsv4(lctx.model.arch) && n_tokens_all <= 16);
+                if (n_outputs_new && reads_once && n_tokens == n_tokens_all && n_outputs_prev == 0 &&
+                    res->type == GGML_TYPE_F32 && res->ne[0] == n_vocab && res->ne[1] == n_outputs_new && ggml_is_contiguous(res) &&
+                    res->data != nullptr && ggml_backend_buffer_is_host(res->view_src ? res->view_src->buffer : res->buffer)) {
+                    lctx.logits_in_place = (float *) res->data;
+                } else if (n_outputs_new) {
                     GGML_ASSERT( n_outputs_prev + n_outputs_new <= n_outputs);
                     GGML_ASSERT((n_outputs_prev + n_outputs_new)*n_vocab <= (int64_t) lctx.logits_size);
 
@@ -9243,6 +9365,7 @@ static void llama_kv_cache_defrag_internal(struct llama_context & lctx) {
 
     const uint32_t n_kv   = llama_kv_cache_cell_max(kv_self);
     const uint32_t n_used = kv_self.used;
+    kv_self.pos_forget();   // cells are moved below
 
     assert(n_used <= n_kv);
 
@@ -12586,7 +12709,25 @@ struct llama_data_write {
     virtual void write(const void * src, size_t size) = 0;
     virtual void write_tensor_data(const struct ggml_tensor * tensor, size_t offset, size_t size, int il) = 0;
     virtual size_t get_size_written() = 0;
+    // whether what is written goes nowhere: only its size is wanted
+    virtual bool only_counts() const { return false; }
     virtual ~llama_data_write() = default;
+
+    // N values for each cell of the ranges, a few cells at a time: value(cell, values)
+    template <int N, typename F>
+    void write_cells(const llama_kv_cache & kv_self, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, F && value) {
+        int32_t buf[N*256];
+        for (const auto & range : cell_ranges) {
+            for (uint32_t i = range.first; i < range.second; ) {
+                const uint32_t n = std::min<uint32_t>(256, range.second - i);
+                for (uint32_t k = 0; k < n && !only_counts(); ++k) {
+                    value(kv_self.cells[i + k], buf + N*k);
+                }
+                write(buf, sizeof(int32_t)*N*n);
+                i += n;
+            }
+        }
+    }
 
     void write_string(const std::string & str) {
         uint32_t str_size = str.size();
@@ -12645,7 +12786,7 @@ struct llama_data_write {
         write(&logits_size, sizeof(logits_size));
 
         if (logits_size) {
-            write(ctx->logits, logits_size * sizeof(float));
+            write(ctx->logits_rows(), logits_size * sizeof(float));
         }
     }
 
@@ -12661,6 +12802,12 @@ struct llama_data_write {
     }
 
     void write_kv_cache_meta(const llama_kv_cache & kv_self, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) {
+        if (seq_id != -1) {
+            // the position of each cell and, as below, that no sequences follow
+            static_assert(sizeof(llama_pos) == sizeof(int32_t) && sizeof(llama_token) == sizeof(int32_t), "written as int32");
+            write_cells<2>(kv_self, cell_ranges, [] (const llama_kv_cell & cell, int32_t * v) { v[0] = cell.pos; v[1] = 0; });
+            return;
+        }
 
         for (const auto & range : cell_ranges) {
             for (uint32_t i = range.first; i < range.second; ++i) {
@@ -13071,11 +13218,7 @@ struct llama_data_write {
 
             // the token of each saved cell: the DeepSeek-V4.1 engram reads the predecessors of a batch from the cells
             if (!dsv4_legacy_state) {
-                for (const auto & range : cell_ranges) {
-                    for (uint32_t i = range.first; i < range.second; ++i) {
-                        write(&kv_self.cells[i].tok, sizeof(llama_token));
-                    }
-                }
+                write_cells<1>(kv_self, cell_ranges, [] (const llama_kv_cell & cell, int32_t * v) { v[0] = cell.tok; });
             }
         }
     }
@@ -13165,36 +13308,12 @@ struct llama_data_write {
             return;
         }
 
-        std::vector<std::pair<uint32_t, uint32_t>> cell_ranges; // ranges, from inclusive, to exclusive
+        // the ranges of cells with this seq id (or of all that are in use, when -1), from inclusive, to exclusive
+        const std::vector<std::pair<uint32_t, uint32_t>> cell_ranges = kv_self.cells_seq_ranges(seq_id);
         uint32_t cell_count = 0;
-
-        // Count the number of cells with the specified seq_id
-        // Find all the ranges of cells with this seq id (or all, when -1)
-        uint32_t cell_range_begin = kv_self.size;
-        for (uint32_t i = 0; i < kv_self.size; ++i) {
-            const auto & cell = kv_self.cells[i];
-            if ((seq_id == -1 && !cell.is_empty()) || cell.has_seq_id(seq_id)) {
-                ++cell_count;
-                if (cell_range_begin == kv_self.size) {
-                    cell_range_begin = i;
-                }
-            } else {
-                if (cell_range_begin != kv_self.size) {
-                    cell_ranges.emplace_back(cell_range_begin, i);
-                    cell_range_begin = kv_self.size;
-                }
-            }
-        }
-        if (cell_range_begin != kv_self.size) {
-            cell_ranges.emplace_back(cell_range_begin, kv_self.size);
-        }
-
-        // DEBUG CHECK: Sum of cell counts in ranges should equal the total cell count
-        uint32_t cell_count_check = 0;
         for (const auto & range : cell_ranges) {
-            cell_count_check += range.second - range.first;
+            cell_count += range.second - range.first;
         }
-        GGML_ASSERT(cell_count == cell_count_check);
 
         // A partial state that leaves the compressed rows in place starts with the mark of the sequence as it is
         // now. Where that cannot be done the flag is dropped, and the state is an ordinary partial one.
@@ -13203,7 +13322,7 @@ struct llama_data_write {
         if (in_place) {
             llama_prefix_mark mark;
             for (const auto & range : cell_ranges) {
-                for (uint32_t i = range.first; i < range.second; ++i) {
+                for (uint32_t i = range.first; i < range.second && !only_counts(); ++i) {
                     mark.add(kv_self.cells[i].pos, kv_self.cells[i].tok);
                 }
             }
@@ -13307,6 +13426,7 @@ struct llama_data_read {
         }
 
         if (logits_size) {
+            ctx->logits_in_place = nullptr;
             read_to(ctx->logits, logits_size * sizeof(float));
         }
     }
@@ -13422,6 +13542,7 @@ struct llama_data_read {
                 read_to(&n_seq_id, sizeof(n_seq_id));
 
                 cell.pos = pos;
+                kv_self.pos_written(i, pos);
 
                 if (pos < prev_pos) {
                     kv_self.cells_disordered = true;
@@ -14274,6 +14395,8 @@ struct llama_data_write_dummy : llama_data_write {
     size_t get_size_written() override {
         return size_written;
     }
+
+    bool only_counts() const override { return true; }
 };
 
 struct llama_data_write_buffer : llama_data_write {
@@ -14285,7 +14408,16 @@ struct llama_data_write_buffer : llama_data_write {
 
     std::vector<uint8_t> aux_buffer;
 
+    // more than 1: the rows of the caches are only noted, and finish() copies them with so many threads
+    int n_threads = 1;
+    std::vector<llama_copy> copies;
+
     llama_data_write_buffer(uint8_t * p, size_t len, const llama_model & _model) : ptr(p), buf_size(len), model(_model) {}
+
+    void finish() {
+        llama_copy_all(copies, n_threads);
+        copies.clear();
+    }
 
     void write(const void * src, size_t size) override {
         if (size > buf_size) {
@@ -14301,8 +14433,12 @@ struct llama_data_write_buffer : llama_data_write {
         if (size > buf_size) {
             throw std::runtime_error("unexpectedly reached end of buffer");
         }
+        const ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
         if (tensor->extra) {
             get_tensor_data_split(tensor, offset, size, il);
+        } else if (n_threads > 1 && buf && ggml_backend_buffer_is_host(buf)) {
+            GGML_ASSERT(tensor->data && offset + size <= ggml_nbytes(tensor));
+            copies.push_back({ ptr, (const uint8_t *) tensor->data + offset, size });
         } else {
             ggml_backend_tensor_get(tensor, ptr, offset, size);
         }
@@ -14704,6 +14840,16 @@ bool llama_state_save_file(struct llama_context * ctx, const char * path_session
     }
 }
 
+// How many threads copy the state of a sequence into a checkpoint. A prompt that is read gets one after every batch: 50 to 60 ms
+// each on the 2-socket server when one thread made them. LLAMA_CKPT_THREADS=1 in the environment: one, as before.
+static int llama_state_copy_threads() {
+    static const int n = [] {
+        const char * env = getenv("LLAMA_CKPT_THREADS");
+        return env && env[0] ? std::max(1, std::min(atoi(env), 64)) : 8;
+    }();
+    return n;
+}
+
 static size_t llama_state_seq_get_data_internal(struct llama_context * ctx, llama_data_write & data_ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (!llama_state_io_supported(ctx, __func__, flags, seq_id)) {
         return 0;
@@ -14727,8 +14873,11 @@ size_t llama_state_seq_get_size(struct llama_context * ctx, llama_seq_id seq_id,
 
 size_t llama_state_seq_get_data(struct llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
     llama_data_write_buffer data_ctx(dst, size, ctx->model);
+    data_ctx.n_threads = std::min((int) ctx->cparams.n_threads_batch, llama_state_copy_threads());
     try {
-        return llama_state_seq_get_data_internal(ctx, data_ctx, seq_id, flags);
+        const size_t n = llama_state_seq_get_data_internal(ctx, data_ctx, seq_id, flags);
+        data_ctx.finish();
+        return n;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving sequence state: %s\n", __func__, err.what());
         return 0;
@@ -15044,7 +15193,7 @@ void llama_synchronize(struct llama_context * ctx) {
 float * llama_get_logits(struct llama_context * ctx) {
     llama_synchronize(ctx);
 
-    return ctx->logits;
+    return ctx->logits_rows();
 }
 
 float * llama_get_logits_ith(struct llama_context * ctx, int32_t i) {
@@ -15075,7 +15224,7 @@ float * llama_get_logits_ith(struct llama_context * ctx, int32_t i) {
             throw std::runtime_error(format("corrupt output buffer (j=%d, n_outputs=%d)", j, ctx->n_outputs));
         }
 
-        return ctx->logits + j*ctx->model.hparams.n_vocab;
+        return ctx->logits_rows() + j*ctx->model.hparams.n_vocab;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
 #ifndef NDEBUG
@@ -15090,6 +15239,26 @@ void llama_set_dflash_want_logits(struct llama_context * ctx, bool want) {
         return;
     }
     ctx->dflash.want_dspark_logits = want;
+}
+
+void llama_set_dflash_row_fn(struct llama_context * ctx, float (*fn)(const float * logits, int32_t n_vocab, float max)) {
+    if (ctx != nullptr) {
+        ctx->dflash.row_fn = fn;
+    }
+}
+
+bool llama_get_dflash_row_ith(struct llama_context * ctx, int32_t i, float * value) {
+    llama_synchronize(ctx);
+
+    if (i < 0 || (size_t) i >= ctx->output_ids.size()) {
+        return false;
+    }
+    const int32_t j = ctx->output_ids[(size_t) i];
+    if (j < 0 || (size_t) j >= ctx->dflash.row_values.size()) {
+        return false;
+    }
+    *value = ctx->dflash.row_values[(size_t) j];
+    return true;
 }
 
 llama_token llama_get_dflash_draft_token_ith(struct llama_context * ctx, int32_t i) {

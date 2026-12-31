@@ -1,6 +1,8 @@
 #include "../llama-model.h"
 #include "../llama-context.h"
 #include "../llama-build-context.h"
+#include "../llama-amx-window.h"
+#include "../llama-draft-rows.h"
 #include "../llama-dsv4.h"
 #include "../llama-spec-features-dflash.h"
 
@@ -688,6 +690,13 @@ static ggml_tensor * dsv4_build_attn(
         }
         ggml_flash_attn_ext_add_sinks(cur, sinks);
         ggml_flash_attn_ext_set_prec(cur, GGML_PREC_F32);
+        if (gf != nullptr && q->ne[1] >= 32) {
+            // a batch: all that the attention reads but its queries comes first, so that their rotation is the node right before it,
+            // and the two can be computed together (ggml_attn_joined)
+            for (int i = 1; i < GGML_MAX_SRC; ++i) {
+                if (cur->src[i] != nullptr) ggml_build_forward_expand(gf, cur->src[i]);
+            }
+        }
         if (lazy_kv) {
             // The raw rows and the compressed ones are not copied next to each other for this node: it reads them
             // where they are. With a long context that copy is all the compressed rows, at every step.
@@ -737,6 +746,19 @@ static bool hc_proj_enabled() {
     return enabled;
 }
 
+// ggml_hc_post() over the streams the sublayer started from, which nothing reads any more: their mean for the drafter and
+// what goes into the sublayer were computed before. 160 MB less to bring into the caches for 2048 tokens. GGML_HC_JOIN=0 in
+// the environment: in memory of their own, as before, to compare.
+static ggml_tensor * build_hc_post_over(ggml_context * ctx0, ggml_tensor * x, ggml_tensor * post, ggml_tensor * residual, ggml_tensor * comb) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_HC_JOIN");
+        return !(env && strcmp(env, "0") == 0);
+    }();
+    const ggml_tensor * base = residual->view_src ? residual->view_src : residual;
+    const bool ours = base->op != GGML_OP_NONE && !(base->flags & (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT)) && ggml_is_contiguous(residual);
+    return enabled && ours && !llama_supports_gpu_offload() ? ggml_hc_post_inplace(ctx0, x, post, residual, comb) : ggml_hc_post(ctx0, x, post, residual, comb);
+}
+
 static ggml_tensor * build_hc_pre(
         ggml_context * ctx0,
         llm_build_context & llm,
@@ -762,11 +784,16 @@ static ggml_tensor * build_hc_pre(
     ggml_tensor * summed = nullptr; // the streams collapsed with pre_in, when hc_proj computes it too
     // the threads llama_decode will use for this graph
     const uint32_t n_threads = nt == 1 ? llm.cparams.n_threads : llm.cparams.n_threads_batch;
-    if (nt <= 8 && n_threads >= 4 && hc_proj_enabled() &&
-        hc_fn->type == GGML_TYPE_F32 && hc_fn->ne[0] == n_embd * hc && hc_fn->ne[1] <= 64 && hc <= 8) {
-        // A few tokens and several threads: one node for the norm, the projection and the collapse, each thread
-        // on its part of x. With one thread, or many tokens, the separate nodes below are as fast or faster.
-        auto proj = ggml_hc_proj(ctx0, hc_fn, x, pre_in, norm_rms_eps);
+    // One node for the norm, the projection and the collapse. With a few tokens and several threads, each thread takes
+    // its part of every token; with a batch, tokens of its own, and the results are those of the separate nodes below
+    // to the bit. In between, or with one thread and a token, these are as fast or faster.
+    // The longer drafts that a passage of the conversation gives go by parts too.
+    const bool draft     = nt <= 16 && llama_dsv4_per_step_capture_active(llm.lctx, { LLAMA_CHECKPOINT_SPEC, 0, 0 });
+    const bool by_parts  = (nt <= 8 || draft) && n_threads >= 4 && hc_proj_enabled() &&
+        hc_fn->type == GGML_TYPE_F32 && hc_fn->ne[0] == n_embd * hc && hc_fn->ne[1] <= 64 && hc <= 8;
+    const bool by_tokens = !by_parts && nt >= 32 && nt >= 4*(int64_t) n_threads && hc_proj_enabled() && ggml_hc_proj_tokens_fits(hc_fn, x);
+    if (by_parts || by_tokens) {
+        auto proj = by_tokens ? ggml_hc_proj_tokens(ctx0, hc_fn, x, pre_in, norm_rms_eps) : ggml_hc_proj(ctx0, hc_fn, x, pre_in, norm_rms_eps);
         cb(proj, "hc_pre", il);
         if (pre_in) {
             const int64_t n_mix = hc_fn->ne[1];
@@ -1607,7 +1634,7 @@ static ggml_tensor * ds4_attention(ggml_cgraph * gf, ggml_context * ctx0, llm_bu
         attn = build_the_attn(raw_k, raw_mask, hca_mask, lctx.dsv4.cache.hca_k[il], lctx.dsv4.hca_ctx, "hca", n_hca, nullptr, nullptr);
         cb(attn, "attn_hca", il);
     } else {
-        attn = dsv4_build_attn(ctx0, hparams, cparams, q, raw_k, raw_k, raw_mask, model.layers[il].attn_sinks, kq_scale, cb, il, -1, gf);
+        attn = dsv4_build_attn(ctx0, hparams, cparams, q, raw_k, raw_k, raw_mask, model.layers[il].attn_sinks, kq_scale, cb, il, llama_amx_window_rows(hparams.n_swa, n_tokens), gf);
         cb(attn, "attn_raw", il);
     }
     ggml_build_forward_expand(gf, attn);
@@ -1618,6 +1645,7 @@ static ggml_tensor * ds4_attention(ggml_cgraph * gf, ggml_context * ctx0, llm_bu
     attn->op = GGML_OP_ROPE_BACK;
     attn->op_params[15] = 1;
     cb(attn, "attn", il);
+    attn->flags |= GGML_TENSOR_FLAG_READ_ONCE;   // by wo_a, right below
 
     const int64_t o_group_dim = layer.wo_a->ne[0];
     const int64_t n_groups = (n_head * n_embd_head) / o_group_dim;
@@ -1638,6 +1666,7 @@ static ggml_tensor * ds4_attention(ggml_cgraph * gf, ggml_context * ctx0, llm_bu
         oa = ggml_reshape_2d(ctx0, oa, o_lora_rank * n_groups, n_tokens);
     } else {
         oa = ggml_cont_2d(ctx0, oa, o_lora_rank * n_groups, n_tokens);
+        if (lctx.lora_adapters.empty()) oa->flags |= GGML_TENSOR_FLAG_READ_ONCE;   // by wo_b
     }
 
     cur = llm.llm_build_lora_mm(lctx, ctx0, layer.wo_b, oa);
@@ -2137,6 +2166,12 @@ ggml_cgraph * llm_build_context::build_dflash_dsv4() {
     ggml_build_forward_expand(gf, result);
     ggml_build_forward_expand(gf, draft_tokens);
     lctx.dflash.draft_tokens_tensor = draft_tokens;
+    if (lctx.dflash.dspark && lctx.dflash.want_dspark_logits && lctx.dflash.row_fn) {
+        // the last node: llama_decode takes its values from there
+        if (ggml_tensor * rows = llama_draft_rows(ctx0, draft_tokens, result, &lctx.dflash.row_fn)) {
+            ggml_build_forward_expand(gf, rows);
+        }
+    }
     return gf;
 }
 
@@ -2207,7 +2242,6 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
 
     const int64_t n_embd_head = hparams.n_embd_head_k(0);
     const int64_t n_embd_head_rope = hparams.n_rot;
-    const int64_t hc = hparams.dsv4_hc_mult;
 
     // n_tail > 0: only the last n_tail tokens of the segment attend, and what is returned (with *hc_pre_out, *topk_carry
     // and *cand_carry) is about them; the masks are given for them. Every token still writes its rows to the caches,
@@ -2475,11 +2509,21 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
         cb(extra_k, (tag + "_k").c_str(), il);
         cb(k_all, (tag + "_k_all").c_str(), il);
 
+        const bool cpu_alone = lctx.backends.size() == 1 && lctx.backends.front() == lctx.backend_cpu;
         ggml_tensor * kq_mask = nullptr;
         ggml_tensor * kv_idx  = nullptr;
         const int n_idx = GGML_PAD(n_swa_eff, 256);
         if (cparams.flash_attn && top_k && extra_k->ne[3] == 1 && n_idx < raw_mask->ne[0] + extra_mask->ne[0]) {
-            kv_idx = ggml_mask_to_index_topk(ctx0, raw_mask, top_k, n_visible, n_idx);
+            // The layers after an index source take its rows, and all of them see the same window: one list for them.
+            if (cpu_alone) {
+                for (ggml_tensor * t : llm.dsv41_kv_lists) {
+                    if (t->src[0] == raw_mask && t->src[1] == top_k && t->src[2] == n_visible && t->ne[0] == n_idx) kv_idx = t;
+                }
+            }
+            if (!kv_idx) {
+                kv_idx = ggml_mask_to_index_topk(ctx0, raw_mask, top_k, n_visible, n_idx);
+                llm.dsv41_kv_lists.push_back(kv_idx);
+            }
             cb(kv_idx, (tag + "_kv_idx").c_str(), il);
         } else {
             kq_mask = ggml_concat(ctx0, raw_mask, extra_mask, 0);
@@ -2487,7 +2531,6 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
         }
 
         // k_all is read by this attention node alone
-        const bool cpu_alone = lctx.backends.size() == 1 && lctx.backends.front() == lctx.backend_cpu;
         auto attn = dsv4_build_attn(ctx0, hparams, cparams, q, k_all, k_all, kq_mask,
                 model.layers[il].attn_sinks, kq_scale, cb, il, n_swa_eff, gf, kv_idx, cpu_alone);
         return attn;
@@ -2589,8 +2632,14 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
                 n_tokens > 1 ? top_k : nullptr, hca_n_visible);
         cb(attn, "attn_hca", il);
     } else {
-        attn = dsv4_build_attn(ctx0, hparams, cparams, q, raw_k, raw_k, raw_mask, model.layers[il].attn_sinks, kq_scale, cb, il, -1, gf);
+        attn = dsv4_build_attn(ctx0, hparams, cparams, q, raw_k, raw_k, raw_mask, model.layers[il].attn_sinks, kq_scale, cb, il, llama_amx_window_rows(hparams.n_swa, n_tokens), gf);
         cb(attn, "attn_raw", il);
+    }
+    if (n_tokens <= 16 && llama_dsv4_per_step_capture_active(lctx, { LLAMA_CHECKPOINT_SPEC, 0, 0 })) {
+        // a draft: its tokens become part of the text, and are computed like one or two of them, however many they are
+        ggml_tensor * fa = attn;
+        while (fa->op == GGML_OP_RESHAPE) fa = fa->src[0];
+        if (fa->op == GGML_OP_FLASH_ATTN_EXT) ggml_flash_attn_ext_set_draft(fa);
     }
     ggml_build_forward_expand(gf, attn);
 
@@ -2600,6 +2649,7 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
     attn->op = GGML_OP_ROPE_BACK;
     attn->op_params[15] = 1;
     cb(attn, "attn", il);
+    attn->flags |= GGML_TENSOR_FLAG_READ_ONCE;   // by wo_a, right below
 
     const int64_t o_group_dim = layer.wo_a->ne[0];
     const int64_t n_groups = (n_head * n_embd_head) / o_group_dim;
@@ -2620,12 +2670,13 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
         oa = ggml_reshape_2d(ctx0, oa, o_lora_rank * n_groups, n_tokens);
     } else {
         oa = ggml_cont_2d(ctx0, oa, o_lora_rank * n_groups, n_tokens);
+        if (lctx.lora_adapters.empty()) oa->flags |= GGML_TENSOR_FLAG_READ_ONCE;   // by wo_b
     }
 
     cur = llm.llm_build_lora_mm(lctx, ctx0, layer.wo_b, oa);
     cb(cur, "attn_out", il);
 
-    inpL = llm.build_mhc_post(cur, post, residual, comb, llm.n_embd, hc, true);
+    inpL = build_hc_post_over(ctx0, cur, post, residual, comb);
     cb(inpL, "hc_attn_post", il);
 
     return inpL;
@@ -3152,6 +3203,14 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
             ? layer.ffn_exp_probs_b_vl
             : layer.ffn_exp_probs_b;
         ggml_tensor * selected_experts = nullptr;
+        ggml_tensor * ffn_shexp = llm_build_ffn(ctx0, lctx, nullptr, cur,
+                layer.ffn_up_shexp, nullptr, nullptr,
+                layer.ffn_gate_shexp, nullptr, nullptr,
+                layer.ffn_down_shexp, nullptr, nullptr,
+                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, cb, il);
+        // For the few tokens of a decode it comes right after the choice of the experts, where most threads wait: what it reads is
+        // known by then and can be asked for in advance, unlike the experts (see GGML_READ_AHEAD).
+        lctx.build_before_experts = n_tokens <= 16 && lctx.backends.size() == 1 ? ffn_shexp : nullptr;
         ggml_tensor * moe_out = llm_build_moe_ffn(ctx0, lctx, cur,
                 layer.ffn_gate_inp, nullptr,
                 layer.ffn_up_exps, nullptr,
@@ -3164,14 +3223,10 @@ ggml_cgraph * llm_build_context::build_deepseek41() {
                 (enum llm_expert_gating_func_type) hparams.expert_gating_func,
                 cb, il, gf, false, layer.ffn_up_gate_exps, nullptr, nullptr, nullptr,
                 selected_experts);
+        lctx.build_before_experts = nullptr;
         ggml_build_forward_expand(gf, moe_out);
-        ggml_tensor * ffn_shexp = llm_build_ffn(ctx0, lctx, nullptr, cur,
-                layer.ffn_up_shexp, nullptr, nullptr,
-                layer.ffn_gate_shexp, nullptr, nullptr,
-                layer.ffn_down_shexp, nullptr, nullptr,
-                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, cb, il);
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
-        inpL = build_mhc_post(cur, post, residual, comb, n_embd, hc, true);
+        inpL = build_hc_post_over(ctx0, cur, post, residual, comb);
         cb(inpL, "hc_ffn_post", il);
     }
     const int32_t n_out_rows = (int32_t) inpL->ne[2];

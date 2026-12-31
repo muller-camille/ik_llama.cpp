@@ -19,7 +19,13 @@
 extern "C" {
 int  iqk_amx_bf16(void);
 void iqk_amx_enable(int on);
+void iqk_amx_mul_mode(int mode);
+void iqk_amx_mul_blocks(long w_bytes, int depth);
+void iqk_amx_thread_nodes(int nth, int n_nodes);
+void iqk_amx_from_float(const float * x, void * y, int64_t n);
 }
+bool iqk_amx_mul_mat(long Nx, long Ny, long ne00, int typeA, const void * A, long strideA,
+                     const void * B, long strideB, float * C, long stride_C, int ith, int nth);
 
 static int n_fail = 0;
 
@@ -142,6 +148,47 @@ static void check(const gemm_case & c) {
     ggml_free(s.ctx);
 }
 
+// The ways the threads can share a product: the same results, bit for bit, and nothing written next to them. The shares
+// of nth threads are computed one after the other.
+static int n_ways = 0;
+static void check_ways(int ne00, int nx, int ny, int nth) {
+    gemm_case c = { ne00, nx, ny, 1, 1 };
+    gemm_data s = build(c, false);
+    const long row_y = 2L*ne00 + 64*(ne00/32%3), gap = 7;   // the tokens need not follow each other closely
+    std::vector<char> y((size_t) row_y*ny + 64);
+    for (int t = 0; t < ny; ++t) iqk_amx_from_float((const float *) s.x->data + (size_t) t*ne00, y.data() + t*row_y, ne00);
+    std::vector<float> ref;
+    iqk_amx_enable(1);
+    // by rows, by rows and tokens, and by blocks of columns; then with the threads on 2 and 4 nodes, and other blocks
+    const struct { int mode, n_nodes; long w_bytes; int depth; } ways[] = {
+        { 0, 1, 0, 0 }, { 1, 1, 0, 0 }, { 2, 1, 0, 0 }, { 2, 2, 0, 0 }, { 1, 4, 1L << 19, 0 }, { 2, 2, 3L << 19, 16 }, { 2, 3, 1L << 18, 3 },
+        { 2, 1, 5L << 18, 8 }, { 2, 2, 7L << 18, 8 },
+    };
+    for (const auto & way : ways) {
+        const int mode = way.mode;
+        iqk_amx_mul_mode(mode);
+        iqk_amx_thread_nodes(nth, way.n_nodes);   // of no effect where the threads are not a multiple of the nodes
+        iqk_amx_mul_blocks(way.w_bytes, way.depth);
+        std::vector<float> z((size_t) (nx + gap)*ny, -7.0f);
+        for (int ith = 0; ith < nth; ++ith) {
+            if (!iqk_amx_mul_mat(nx, ny, ne00, GGML_TYPE_Q8_0_R8, s.w->data, s.w->nb[1], y.data(), row_y, z.data(), nx + gap, ith, nth)) {
+                printf("not through the tiles\n"); exit(1);
+            }
+        }
+        if (mode == 0) { ref = std::move(z); continue; }
+        ++n_ways;
+        if (memcmp(ref.data(), z.data(), z.size()*sizeof(float)) != 0) {
+            ++n_fail;
+            printf("FAIL %d x %d, %d tokens, %d shares: other bits with GGML_AMX_MUL=%d, %d nodes, %ld bytes, depth %d\n", nx, ne00, ny, nth, mode,
+                    way.n_nodes, way.w_bytes, way.depth);
+        }
+    }
+    iqk_amx_mul_mode(-1);
+    iqk_amx_mul_blocks(0, 0);
+    iqk_amx_thread_nodes(1, 1);
+    ggml_free(s.ctx);
+}
+
 static void bench(int ny, int n_threads, int repeats, int ne00 = 0, int nx = 0, int ng = 1) {
     struct mat { const char * name; int ne00, nx, ng; };
     std::vector<mat> mats = {
@@ -197,6 +244,18 @@ int main(int argc, char ** argv) {
         {   64,   32,  48, 1, 1 },
     };
     for (const auto & c : cases) check(c);
+    for (int i = 0; i < 150; ++i) {
+        auto rnd = [] (int a, int b) { return std::uniform_int_distribution<int>(a, b)(rng); };
+        check_ways(32*rnd(2, i%3 ? 40 : 180), 8*rnd(4, i%4 ? 60 : 200), rnd(48, i%5 ? 200 : 700), i%6 ? rnd(1, 12) : rnd(13, 64));
+    }
+    // the matrices of a layer of DeepSeek-V4.1 Flash, with the threads of a server
+    check_ways(5120, 1280, 256, 32);
+    check_ways(5120,  512, 300, 32);
+    check_ways(1280, 8192, 160, 32);
+    check_ways(8192, 5120,  96, 32);
+    check_ways(4096, 1024, 513,  4);
+    check_ways(2304, 5120, 256, 32);
+    printf("%d comparisons of the ways to share a product\n", n_ways);
     printf(n_fail ? "%d case(s) failed\n" : "all cases passed\n", n_fail);
     return n_fail ? 1 : 0;
 }

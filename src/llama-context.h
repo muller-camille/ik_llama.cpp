@@ -9,6 +9,8 @@
 struct llama_model;
 class llama_moe_cache;
 
+#include <algorithm>
+#include <limits>
 #include <vector>
 #include <map>
 #include <tuple>
@@ -161,6 +163,133 @@ struct llama_kv_cache {
     ggml_type type_v = GGML_TYPE_F16;
 
     std::vector<llama_kv_cell> cells;
+
+    // An upper bound of the positions in each block of pos_block cells, so that a removal only goes through the blocks
+    // that can hold what it is looking for. With a draft there is one at every step, for the refused tokens: all the
+    // cells of a context of 1,048,576 tokens are 67 MB to read, 5 ms. Empty: not known, the next removal finds them.
+    // What gives a cell a position has to call pos_written(), what moves cells or changes positions pos_forget().
+    static constexpr uint32_t pos_block = 1024;
+    mutable std::vector<llama_pos> pos_bound;
+
+    void pos_written(uint32_t i, llama_pos pos) {
+        if (!pos_bound.empty()) {
+            pos_bound[i/pos_block] = std::max(pos_bound[i/pos_block], pos);
+        }
+    }
+    void pos_forget() { pos_bound.clear(); }
+
+    // The bounds of all the blocks, found if they are not known: a block with a negative one has no cell in use. False
+    // for a recurrent model, whose cells do not work this way (see cells_seq_rm).
+    bool pos_known() const {
+        if (recurrent) {
+            return false;
+        }
+        const uint32_t n_block = (size + pos_block - 1)/pos_block;
+        if (pos_bound.size() != n_block) {
+            pos_bound.assign(n_block, -1);
+            for (uint32_t i = 0; i < size; ++i) {
+                pos_bound[i/pos_block] = std::max(pos_bound[i/pos_block], cells[i].pos);
+            }
+        }
+        return true;
+    }
+
+    // The largest position of a sequence, 0 if it has none. n_seen: how many cells were gone through, for the test
+    llama_pos cells_seq_pos_max(llama_seq_id seq_id, uint32_t * n_seen = nullptr) const {
+        const bool known = pos_known();
+        llama_pos result = 0;
+        uint32_t  seen   = 0;
+        // from the end, where the last tokens of a conversation are most of the time
+        for (uint32_t b = (size + pos_block - 1)/pos_block; b-- > 0; ) {
+            if (known && pos_bound[b] <= result) {
+                continue;
+            }
+            const uint32_t end = std::min(size, (b + 1)*pos_block);
+            for (uint32_t i = b*pos_block; i < end; ++i) {
+                if (cells[i].pos > result && cells[i].has_seq_id(seq_id)) {
+                    result = cells[i].pos;
+                }
+            }
+            seen += end - b*pos_block;
+        }
+        if (n_seen) *n_seen = seen;
+        return result;
+    }
+
+    // The cells of a sequence, or those in use if it is -1, as ranges [first, second) in rising order, no two of which
+    // touch each other
+    std::vector<std::pair<uint32_t, uint32_t>> cells_seq_ranges(llama_seq_id seq_id, uint32_t * n_seen = nullptr) const {
+        const bool known = pos_known();
+        std::vector<std::pair<uint32_t, uint32_t>> ranges;
+        uint32_t begin = size, seen = 0;
+        for (uint32_t b = 0; b < (size + pos_block - 1)/pos_block; ++b) {
+            const uint32_t end = std::min(size, (b + 1)*pos_block);
+            const bool     any = !known || pos_bound[b] >= 0;
+            for (uint32_t i = b*pos_block; i < end; ++i) {
+                if (any && (seq_id == -1 ? !cells[i].is_empty() : cells[i].has_seq_id(seq_id))) {
+                    if (begin == size) begin = i;
+                } else if (begin != size) {
+                    ranges.emplace_back(begin, i);
+                    begin = size;
+                }
+                if (!any) break;
+            }
+            if (any) seen += end - b*pos_block;
+        }
+        if (begin != size) {
+            ranges.emplace_back(begin, size);
+        }
+        if (n_seen) *n_seen = seen;
+        return ranges;
+    }
+
+    // Takes seq_id (all the sequences if it is negative) out of the cells with a position in [p0, p1), p0 >= 0. A cell
+    // left without a sequence is free. Returns the first cell that was freed, size if there is none.
+    // n_seen: how many cells were gone through, for the test
+    uint32_t cells_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1, bool reset_src, uint32_t * n_seen = nullptr) {
+        // The cells of a recurrent model are states of sequences, whose positions are written in other places. In a hybrid
+        // cache, which is what DeepSeek-V4 has, a cell is a token.
+        const bool     bounded = !recurrent;
+        const uint32_t n_block = (size + pos_block - 1)/pos_block;
+        if (bounded && pos_bound.size() != n_block) {
+            pos_bound.assign(n_block, std::numeric_limits<llama_pos>::max());
+        }
+        uint32_t first_freed = size, seen = 0;
+        for (uint32_t b = 0; b < n_block; ++b) {
+            if (bounded && pos_bound[b] < p0) {
+                continue;
+            }
+            const uint32_t end = std::min(size, (b + 1)*pos_block);
+            llama_pos bound = -1;
+            for (uint32_t i = b*pos_block; i < end; ++i) {
+                llama_kv_cell & cell = cells[i];
+                if (cell.pos >= p0 && cell.pos < p1 && (seq_id < 0 || cell.has_seq_id(seq_id))) {
+                    if (seq_id < 0) {
+                        cell.seq_id.clear();
+                    } else {
+                        cell.seq_id.erase(seq_id);
+                    }
+                    if (cell.is_empty()) {
+                        // keep count of the number of used cells
+                        if (cell.pos >= 0) used--;
+
+                        cell.pos = -1;
+                        if (reset_src) {
+                            cell.src = i;
+                        }
+                        if (first_freed == size) first_freed = i;
+                    }
+                }
+                bound = std::max(bound, cell.pos);
+            }
+            if (bounded) {
+                pos_bound[b] = bound;
+            }
+            seen += end - b*pos_block;
+        }
+        if (n_seen) *n_seen = seen;
+        return first_freed;
+    }
 
     std::vector<struct ggml_tensor *> k_l; // per layer
     std::vector<struct ggml_tensor *> v_l;
@@ -538,6 +667,12 @@ struct llama_context : public llama_graph_state {
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     size_t  logits_size = 0; // capacity (of floats) for logits
+    // The logits of a DFlash/DSpark drafter, and those of DeepSeek-V4 for the few tokens of a draft, are read right after the graph
+    // and not copied out of its memory: they are here until the next graph of this context. NULL: in logits, as in all other cases.
+    float * logits_in_place = nullptr;
+    float * logits_rows() const { return logits_in_place ? logits_in_place : logits; }
+    // while a graph is built: the node to put between the choice of the experts and the experts (llm_build_moe_ffn), or NULL
+    struct ggml_tensor * build_before_experts = nullptr;
     float * logits      = nullptr;
 
     std::vector<int32_t> output_ids; // map batch token positions to ids of the logits and embd buffers
@@ -675,7 +810,9 @@ struct llama_context : public llama_graph_state {
         int32_t visible_cross_ctx = 0;
         bool dspark = false;
         bool want_dspark_logits = false;
+        float (*row_fn)(const float * logits, int32_t n_vocab, float max) = nullptr;   // llama_set_dflash_row_fn(), see llama-draft-rows.h
 
+        std::vector<float> row_values;      // what it gave for the rows of the last batch
         std::vector<llama_token> draft_tokens;
         struct ggml_tensor * draft_tokens_tensor = nullptr;
         struct ggml_tensor * draft_lattice_tensor = nullptr;

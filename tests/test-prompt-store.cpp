@@ -47,7 +47,8 @@ static conversation make(size_t state_size, int n_ckpt) {
         server_prompt_store::ckpt_out k;
         k.pos_min = (int32_t)(rng()%1000); k.pos_max = k.pos_min + (int32_t)(rng()%100000);
         k.n_tokens = (int64_t)rng()*7; k.prompt_end = i == n_ckpt - 2; k.lcp_root = i == 1;
-        k.data = bytes(i == 1 ? 0 : 1 + rng()%70000);
+        const std::vector<uint8_t> b = bytes(i == 1 ? 0 : 1 + rng()%70000);
+        k.data.assign(b.begin(), b.end());
         c.ckpts.push_back(std::move(k));
     }
     return c;

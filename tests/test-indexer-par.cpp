@@ -2,9 +2,12 @@
 // instead of one thread per token (GGML_INDEXER_PAR=0). Both are run in a process of their own on the same
 // inputs, and they must give the same rows and groups in the same order, for every kind of mask, with groups of
 // rows and without, with rows of equal scores, with everything chosen, and with one row only.
+//
+//   test-indexer-par [k n]     part k of n, 0 <= k < n; without numbers all the cases
 
 #include "ggml.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -117,7 +120,10 @@ static std::vector<int32_t> run(const par_data & s, const par_case & c, const ch
     return res;
 }
 
+static int part = 0, n_parts = 1, n_seen = 0;
+
 static void test_case(const par_case & c) {
+    if (n_seen++ % n_parts != part) return;
     par_data s = build(c);
     const auto one  = run(s, c, "0");
     const auto all  = run(s, c, "2");
@@ -134,7 +140,12 @@ static void test_case(const par_case & c) {
     ggml_free(s.ctx);
 }
 
-int main() {
+int main(int argc, char ** argv) {
+    if (argc > 2) {
+        part    = atoi(argv[1]);
+        n_parts = std::max(1, atoi(argv[2]));
+        rng.seed(43 + part);
+    }
     for (const int n_threads : { 2, 3, 4, 8, 13, 32 }) {
         for (const int n_tok : { 1, 2, 3, 5 }) {
             if (n_tok >= n_threads) continue;

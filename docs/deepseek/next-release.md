@@ -1,5 +1,7 @@
-since: rhel8-b5475
+since: rhel8-b5504
 
-- **The experts of a prompt go through Intel AMX.** They are the largest part of the reading of a prompt, 38% of a batch. An expert that 16 tokens of a batch or more have picked is multiplied with the integer tiles of the processor. The results are the same as before bit for bit, so the text is the same. The speed is not measured yet; `GGML_AMX_EXPERTS=0` goes back, to compare. Generation does not change: it has too few tokens per expert.
-- **A token written alone has its indexer in AVX-512 again.** With the tiles of AMX it took 3.56 ms instead of 3.32 after 318,961 tokens. The batches of a prompt and the drafts keep the tiles. The same rows, so the same text.
-- Measured with `rhel8-b5474`, on a text of 318,961 tokens: read at 505.6 tokens/s instead of 457.0 with `GGML_INDEXER_AMX=0`, the same text ([measurements](https://github.com/muller-camille/ik_llama.cpp/blob/main/docs/deepseek/measurements.md#rhel8-b5474-the-indexer-through-amx)). With the drafter: 500.7 instead of 455.5, and 24.78 tokens/s generated after it.
+Two changes for the reading of a prompt, with the same tokens as before.
+
+- **The large results of the experts and of `attn_q_b` are written straight to the memory**, without `GGML_AMX_STREAM=1` having to be set. For all the large results this read a text of 318,961 tokens at 1131 tokens/s instead of 1077 (`rhel8-b5504`), but the attention and the matrix after it took a little longer, so they are left out. About 1% more is expected of that; not measured yet. `GGML_AMX_STREAM=1` in `~/.deepseek.conf` does the same as nothing and can stay; `0` goes back, `2` is for all the large results as in `rhel8-b5504`.
+- **Threads that are done early take tokens from the others in more places** (`GGML_AMX_MUL_SHARE=0` goes back): in the attention, in `attn_output_a` and `attn_output_b`, and in the shared expert with `GGML_AMX_SHARED_BF16=1`. They waited 13 to 20% of that time with every setting on (`rhel8-b5504`). Not measured yet.
+- `llama-amx-bench` lets the kernels run for longer after a comparison without AMX: the line after it was up to 20% too slow.

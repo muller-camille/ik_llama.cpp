@@ -6,6 +6,7 @@
 #include <unordered_set>
 #include <list>
 // TODO: prevent including the whole server-common.h as we only use server_tokens
+#include "server-bytes.h"
 #include "server-common.h"
 #include "server-prompt-store.h"
 
@@ -401,7 +402,7 @@ struct server_prompt_checkpoint {
     // more than llama_replay_keep() tokens (server-replay.h). Read from data, which says it too.
     bool needs_replay = false;
 
-    std::vector<uint8_t> data;
+    server_bytes data;
 
     // disk-spill location when data was offloaded (empty = resident / no spill)
     std::string spill_path;

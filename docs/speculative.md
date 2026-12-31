@@ -101,6 +101,22 @@ Example Video:
 - ngram-map-k looks for a previous matching n-gram and inserts the following m-gram but uses an internal hash-map of n-grams in the current context window.
 - ngram-mod uses a hash pool which is shared across all server slots. The hash pool is a map from n-gram hash to the next token (not the next m-gram as in ngram-map).
 
+### Copied passages (`copy`)
+
+Passages of the conversation that the model writes a second time: a file sent back with a few lines changed, a name, a path, the
+result of a tool. The last `ngram_size_n` tokens (12 by default) are looked up in the conversation, and the tokens that followed
+them there are proposed: 7, 11 with twice as many tokens found, 15 with four times as many, `n_max` at most. After a change
+4 tokens are enough near the place where the passage was left. Where the passage occurs several times, the longest match
+is taken, and what follows matches of the same length only as far as it is the same.
+
+It can be used alone, or before a drafter, `dflash` and `dspark` included, which then proposes wherever nothing is found:
+
+```
+llama-server ... -md drafter.gguf --spec-type copy:n_max=15 --spec-type dspark:n_max=4
+```
+
+It works with images in the conversation.
+
 ## Command-Line Options
 
 The canonical startup surface is repeated `--spec-type SPEC[:k=v,...]`. Legacy `--spec-stage`, `--draft-*`, `--spec-ngram-*`, `--suffix-*`, and `-mtp` flags are rejected with replacement guidance.
@@ -120,6 +136,7 @@ Each `--spec-type` entry defines one speculative stage. Repeat it to configure t
 | `ngram-map-k4v` | Use n-gram pattern matching with n-gram keys and up to four m-gram values |
 | `ngram-mod` | Use the shared n-gram hasher |
 | `suffix` | Use suffix-tree speculative decoding |
+| `copy` | Propose passages of the conversation that are being written again |
 
 Canonical stage keys:
 

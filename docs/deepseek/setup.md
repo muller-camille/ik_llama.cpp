@@ -4,7 +4,7 @@
 
 ## The packages
 
-The [releases](https://github.com/muller-camille/ik_llama.cpp/releases) named `rhel8-b<number>` are CPU-only builds for RHEL 8.10 (Linux x64, glibc 2.28). A package holds three static builds (`avx2`, `avx512`, `avx512-bf16`) and launchers that start the one matching the CPU; nothing has to be installed. The workflow is `.github/workflows/release-rhel8.yml`.
+The [releases](https://github.com/muller-camille/ik_llama.cpp/releases) named `rhel8-b<number>` are CPU-only builds for RHEL 8.10 (Linux x64, glibc 2.28). A package holds one static build, `avx512-bf16`, for Sapphire Rapids, Zen 4 and newer, and launchers that start it; nothing has to be installed. The packages up to `rhel8-b5482` also hold builds for older processors (`avx2`, `avx512`). The workflow is `.github/workflows/release-rhel8.yml`.
 
 ```
 curl -L -O https://github.com/muller-camille/ik_llama.cpp/releases/download/rhel8-b5379/ik_llama-rhel8-b5379-bin-rhel8-x64.tar.gz
@@ -32,8 +32,8 @@ What the notes of every release used to say; the notes now hold only what a rele
 
 A package is a CPU-only build for RHEL 8.10 (Linux x64, glibc 2.28), without a GPU backend:
 
-- Three static builds: `avx2` (Haswell, Zen 1 and newer), `avx512` (Cascade Lake, Ice Lake, Zen 4 and newer), `avx512-bf16` (Sapphire Rapids, Zen 4 and newer).
-- `llama-server`, `llama-cli`, ... in the top directory are launchers: they start the build that matches the CPU. Set `IK_LLAMA_VARIANT` to pick one by hand.
+- One static build: `avx512-bf16` (Sapphire Rapids, Zen 4 and newer). Up to `rhel8-b5482` there were two more: `avx2` (Haswell, Zen 1 and newer) and `avx512` (Cascade Lake, Ice Lake, Zen 4 and newer).
+- `llama-server`, `llama-cli`, ... in the top directory are launchers: they start that build, or say what the CPU lacks. A line `IK_LLAMA_VARIANT=avx512-bf16` in `~/.deepseek.conf` can stay.
 - No extra packages are needed, the OpenMP runtime is in `lib/`.
 - A build made on the machine itself with `-DGGML_NATIVE=ON` can still be faster.
 
@@ -75,7 +75,7 @@ To see where the time goes, start a tool with `GGML_PROFILE=1` in the environmen
 GGML_PROFILE=1 ./llama-server -m model.gguf ... 2> server.log    # stop it with Ctrl+C, then: grep ggml_profile server.log
 ```
 
-On a Xeon with AMX (Sapphire Rapids and later), a batch of 48 tokens or more is multiplied with the `Q8_0_R8` matrices through the AMX tiles, as bf16: about twice as fast for those products, which are a fifth of the reading of a prompt with DeepSeek-V4.1. `grep amx /proc/cpuinfo` tells whether the system gives AMX to programs; `GGML_AMX=0` in the environment turns it off. In the releases after `rhel8-b5475` the experts go through the tiles too, from 16 tokens per expert on, with the same results bit for bit (`GGML_AMX_EXPERTS=0` turns that off; not yet measured). `GGML_AMX_ATTN=1` sends the attention of a prompt batch through the tiles too (DeepSeek-V4: a third of the reading of a prompt). Measured on the 2-socket server: a prompt read at 452 tokens/s instead of 359. It is not the default: queries, cache rows and attention weights are rounded to bf16 there, the text generated after the same prompt is another one, and whether the answers are as good has not been compared. With `deepseek.sh`, a line `GGML_AMX_ATTN=1` in `~/.deepseek.conf` turns it on: the script gives every `NAME=value` line of that file to the server as an environment variable.
+On a Xeon with AMX (Sapphire Rapids and later), a batch of 48 tokens or more is multiplied with the `Q8_0_R8` matrices through the AMX tiles, as bf16: about twice as fast for those products, which are a fifth of the reading of a prompt with DeepSeek-V4.1. `grep amx /proc/cpuinfo` tells whether the system gives AMX to programs; `GGML_AMX=0` in the environment turns it off. In the releases after `rhel8-b5475` the experts go through the tiles too, from 16 tokens per expert on, with the same results bit for bit (`GGML_AMX_EXPERTS=0` turns that off): a text of 318,961 tokens read at 548 tokens/s instead of 503. `GGML_AMX_ATTN=1` sends the attention of a prompt batch through the tiles too (DeepSeek-V4: a third of the reading of a prompt). Measured on the 2-socket server: a prompt read at 452 tokens/s instead of 359. It is not the default: queries, cache rows and attention weights are rounded to bf16 there, the text generated after the same prompt is another one, and whether the answers are as good has not been compared. With `deepseek.sh`, a line `GGML_AMX_ATTN=1` in `~/.deepseek.conf` turns it on: the script gives every `NAME=value` line of that file to the server as an environment variable.
 
 `llama-server --cache-ram-dir DIR` keeps the prompt cache (the conversations the server sets aside when another one comes) as files in DIR instead of in its own memory. With DIR on a RAM disk they are still there after the server is restarted, and the conversation in each slot is added when the server stops. Off unless asked for.
 

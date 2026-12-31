@@ -13,16 +13,8 @@
 #include <random>
 #include <vector>
 
-extern "C" {
-int  iqk_amx_experts(void);
-void iqk_amx_enable(int on);
-bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11, int typeA, const void * A, long strideA, int typeB, const void * B, long strideB,
-        float * C, long nb1, long nb2, const void * vrow_mapping, int ith, int nth);
-bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int ne11, int unary_op,
-        int typeA, const void * Aup, const void * Agate, long strideA, int typeB, const void * B, long strideB,
-        const char * up_b_c, const char * gate_b_c, float * C, long nb1, long nb2, const void * vrow_mapping, float limit,
-        float situ_beta, float situ_beta_linear, int ith, int nth);
-}
+#include "../ggml/src/iqk/iqk_amx.h"
+#include "../ggml/src/iqk/iqk_mul_mat.h"
 
 static std::mt19937 rng(1234);
 
@@ -51,6 +43,15 @@ static void fill_floats(float * x, int64_t n, int64_t run) {
 }
 
 static int n_cases = 0, n_fail = 0;
+
+// Pass 0 is without the tiles, 1 with them, 2 with one of the ways to compute the products, each in turn
+static const int k_passes = 3;
+static void start_pass(int pass) {
+    static int other = 0, n_kernels = 0;
+    while (n_kernels == 0 || iqk_amx_expert_kernel(n_kernels)) ++n_kernels;
+    iqk_amx_enable(pass > 0);
+    iqk_amx_expert_kernel(pass < 2 ? -1 : other++%n_kernels);
+}
 
 static void compare(const std::vector<float> & usual, const std::vector<float> & amx, const char * what) {
     ++n_cases;
@@ -116,9 +117,9 @@ static void test_graph(int n, int n_rows, int n_experts, int n_used, int n_tok, 
     plan.work_data = (uint8_t *) (((uintptr_t) work.data() + 63) & ~(uintptr_t) 63);
 
     std::vector<std::vector<float>> usual;
-    for (int amx = 0; amx < 2; ++amx) {
+    for (int amx = 0; amx < k_passes; ++amx) {
         for (auto * t : out) memset(t->data, 0xaa, ggml_nbytes(t));
-        iqk_amx_enable(amx);
+        start_pass(amx);
         ggml_graph_compute(gf, &plan);
         for (size_t i = 0; i < out.size(); ++i) {
             std::vector<float> r((const float *) out[i]->data, (const float *) out[i]->data + ggml_nelements(out[i]));
@@ -157,17 +158,17 @@ static void test_expert(int n, int n_rows, int n_tok, int nth) {
     std::shuffle(rows.begin(), rows.end(), rng);
 
     std::vector<float> usual[2];
-    for (int amx = 0; amx < 2; ++amx) {
-        iqk_amx_enable(amx);
+    for (int amx = 0; amx < k_passes; ++amx) {
+        start_pass(amx);
         for (int kind = 0; kind < 2; ++kind) {
             std::vector<float> out((size_t) n_rows*2*ne11*n_all, -7.0f);
             const long nb1 = n_rows*sizeof(float), nb2 = nb1*2*ne11;
             for (int ith = 0; ith < nth; ++ith) {
                 const bool ok = kind == 0
                     ? iqk_mul_mat_moe(n_rows, n_tok, n, ne11, GGML_TYPE_MXFP4_R8, up->data, row_w, type_y, y.data(), row_y,
-                            out.data(), nb1, nb2, rows.data(), ith, nth)
+                            out.data(), nb1, nb2, rows.data(), ith, nth, nullptr, 0)
                     : iqk_moe_fused_up_gate(n_rows, n_tok, n, ne11, GGML_UNARY_OP_SILU, GGML_TYPE_MXFP4_R8, up->data, gate->data, row_w,
-                            type_y, y.data(), row_y, nullptr, nullptr, out.data(), nb1, nb2, rows.data(), 0, 0, 0, ith, nth);
+                            type_y, y.data(), row_y, nullptr, nullptr, out.data(), nb1, nb2, rows.data(), 0, 0, 0, ith, nth, nullptr, 0);
                 GGML_ASSERT(ok);
             }
             if (!amx) { usual[kind] = std::move(out); continue; }
@@ -175,6 +176,64 @@ static void test_expert(int n, int n_rows, int n_tok, int nth) {
             snprintf(what, sizeof(what), "one expert, %s: %d values, %d rows, %d tokens, %d shares", kind ? "up and gate" : "product", n, n_rows, n_tok, nth);
             compare(usual[kind], out, what);
         }
+    }
+    ggml_free(ctx);
+}
+
+// Q8_0_R8: 8 scales, then the 8-bit values of 32 columns of 8 rows
+static void fill_q8(ggml_tensor * t) {
+    const int64_t n = ggml_nbytes(t);
+    uint8_t * p = (uint8_t *) t->data;
+    GGML_ASSERT(n%272 == 0);
+    std::uniform_real_distribution<float> scale(-0.004f, 0.004f);
+    for (int64_t i = 0; i < n; i += 272) {
+        for (int j = 0; j < 8; ++j) ((ggml_fp16_t *) (p + i))[j] = ggml_fp32_to_fp16(rnd(0, 40) == 0 ? 0.0f : scale(rng));
+        for (int j = 16; j < 272; ++j) p[i + j] = (uint8_t) (int8_t) rnd(-127, 127);
+    }
+}
+
+// The shared expert: the shares of nth threads one after the other, and the node of a graph with a few threads
+static void test_shared(int n, int n_rows, int n_tok, int nth, int n_threads) {
+    static const ggml_unary_op ops[] = { GGML_UNARY_OP_SILU, GGML_UNARY_OP_GELU, GGML_UNARY_OP_RELU, GGML_UNARY_OP_SITU_GLU };
+    const auto type_y = ggml_internal_get_type_traits(GGML_TYPE_Q8_0_R8).vec_dot_type;
+    const size_t row_w = ggml_row_size(GGML_TYPE_Q8_0_R8, n), row_y = ggml_row_size(type_y, n);
+    ggml_init_params ip = { 2*row_w*n_rows + (2*(size_t) n + n_rows)*n_tok*4 + ((size_t) 1 << 20), nullptr, false };   // the work of the graph is in there too
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * up   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0_R8, n, n_rows);
+    ggml_tensor * gate = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0_R8, n, n_rows);
+    ggml_tensor * x    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_tok);
+    fill_q8(up);
+    fill_q8(gate);
+    fill_floats((float *) x->data, ggml_nelements(x), 32);
+    std::vector<char> y(row_y*n_tok);
+    for (int i = 0; i < n_tok; ++i) ggml_internal_get_type_traits(type_y).from_float((const float *) x->data + (size_t) n*i, y.data() + row_y*i, n);
+    const ggml_unary_op op = ops[rnd(0, 3)];
+    const float params[3] = { rnd(0, 1) ? 0.0f : 0.5f, 1.5f, rnd(0, 1) ? 0.0f : 2.0f };
+    ggml_tensor * node = ggml_fused_up_gate(ctx, up, gate, x, op);
+    memcpy(node->op_params + 1, params, sizeof(params));
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, node);
+
+    std::vector<float> usual[2];
+    for (int amx = 0; amx < k_passes; ++amx) {
+        start_pass(amx);
+        iqk_amx_thread_nodes(nth, amx);   // the shares as those of threads on one node, then on two
+        const int gap = 5;   // floats after the rows of a token that are not to be written
+        std::vector<float> out((size_t) (n_rows + gap)*n_tok, -7.0f);
+        for (int ith = 0; ith < nth; ++ith) {
+            const bool ok = iqk_moe_fused_up_gate(n_rows, n_tok, n, n_tok, op, GGML_TYPE_Q8_0_R8, up->data, gate->data, row_w, type_y, y.data(), row_y,
+                    nullptr, nullptr, out.data(), (n_rows + gap)*sizeof(float), 0, nullptr, params[0], params[1], params[2], ith, nth, nullptr, 0);
+            GGML_ASSERT(ok);
+        }
+        memset(node->data, 0xaa, ggml_nbytes(node));
+        ggml_graph_compute_with_ctx(ctx, gf, n_threads);
+        std::vector<float> r((const float *) node->data, (const float *) node->data + ggml_nelements(node));
+        if (!amx) { usual[0] = std::move(out); usual[1] = std::move(r); continue; }
+        char what[200];
+        snprintf(what, sizeof(what), "shared expert, %s: %d values, %d rows, %d tokens, %d shares", ggml_unary_op_name(op), n, n_rows, n_tok, nth);
+        compare(usual[0], out, what);
+        snprintf(what, sizeof(what), "shared expert in a graph, %s: %d values, %d rows, %d tokens, %d threads", ggml_unary_op_name(op), n, n_rows, n_tok, n_threads);
+        compare(usual[1], r, what);
     }
     ggml_free(ctx);
 }
@@ -208,6 +267,21 @@ int main(int argc, char ** argv) {
         if (!mine()) continue;
         const int n_experts = rnd(2, 24);
         test_graph(32*rnd(1, 40), 16*rnd(1, 20), n_experts, rnd(1, std::min(n_experts, 4)), rnd(1, 500), 1 + i%4);
+    }
+    // larger pieces than one per thread: more threads, and experts of very different numbers of tokens
+    for (int i = 0; i < 24; ++i) {
+        if (!mine()) continue;
+        const int n_experts = rnd(4, 40);
+        test_graph(32*rnd(8, 72), 16*rnd(16, 60), n_experts, rnd(2, 4), rnd(200, 900), 6 + 2*(i%6));
+    }
+    // the shared expert: every kind of number of tokens, then the sizes of a model for the threads of a server
+    for (int n_tok = 1; n_tok <= 300; n_tok += n_tok < 140 ? 3 : 11) {
+        if (mine()) test_shared(32*rnd(1, 24), 16*rnd(1, 20), n_tok, rnd(1, 12), rnd(1, 4));
+    }
+    for (int nth : { 1, 2, 7, 16, 31, 32, 64 }) {
+        for (int n_tok : { 64, 250, 1000 }) {
+            if (mine()) test_shared(2048 + 32*rnd(0, 3), 1152, n_tok, nth, 4);
+        }
     }
     printf("%d comparisons, %d with a difference\n", n_cases, n_fail);
     return n_fail || n_cases == 0;

@@ -76,6 +76,8 @@ add_library(${TARGET} STATIC
     ngram-cache.h
     ngram-map.cpp
     ngram-map.h
+    passages.cpp
+    passages.h
     peg-parser.cpp
     peg-parser.h
     speculative.cpp

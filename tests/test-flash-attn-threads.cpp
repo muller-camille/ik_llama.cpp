@@ -13,6 +13,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -22,6 +23,16 @@ static int n_fail = 0;
 static bool verbose = false; // name every run before it starts: shows where a hang is
 
 static std::mt19937 rng(21);
+
+// GGML_TEST_MAX_THREADS=<n>: no more than so many, for a machine with few cores where the barriers spin (GGML_NUMA_BARRIER=2)
+static const int max_threads = getenv("GGML_TEST_MAX_THREADS") ? atoi(getenv("GGML_TEST_MAX_THREADS")) : 1000;
+
+// of all the results, to compare builds
+static uint64_t hash = 0xcbf29ce484222325ull;
+static void add_to_hash(const ggml_tensor * y) {
+    const uint32_t * u = (const uint32_t *) y->data;
+    for (int64_t i = 0; i < ggml_nelements(y); ++i) hash = (hash ^ u[i])*0x100000001b3ull;
+}
 
 static ggml_tensor * new_cache(ggml_context * ctx, ggml_type type, int D, int n_kv, int n_head_kv) {
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -71,6 +82,7 @@ static void test_shape(ggml_type type_kv, int D, int n_head, int n_head_kv, int 
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, y);
         ggml_graph_compute_with_ctx(ctx, gf, n_threads);
+        add_to_hash(y);
         const float * p = (const float *) y->data;
         return std::vector<float>(p, p + ggml_nelements(y));
     };
@@ -97,6 +109,7 @@ static void test_shape(ggml_type type_kv, int D, int n_head, int n_head_kv, int 
         }
     }
     for (int n_threads : { 2, 3, 4, 5, 6, 7, 8, 12, 16 }) {
+        if (n_threads > max_threads) continue;
         if (verbose) {
             fprintf(stderr, "%s head size %d, %d heads, %d kv heads, %d query row(s), cache %d, %d threads\n",
                     ggml_type_name(type_kv), D, n_head, n_head_kv, n_q, n_kv, n_threads);
@@ -245,6 +258,7 @@ static void test_masked(ggml_type type_kv, int D, int n_head, int n_q, int n_kv,
     const double tolerance = type_kv != GGML_TYPE_F16 ? 2e-2 : D == 48 ? 1e-2 : 1e-4;
     std::string bad;
     for (int n_threads : { 1, 2, 3, 4, 7, 8, 16, 32, 64 }) {
+        if (n_threads > max_threads) continue;
         if (verbose) {
             fprintf(stderr, "masked: %s head size %d, %d heads, %d query row(s), cache %d, layout %d, %d threads\n",
                     ggml_type_name(type_kv), D, n_head, n_q, n_kv, layout, n_threads);
@@ -270,6 +284,7 @@ static void test_masked(ggml_type type_kv, int D, int n_head, int n_q, int n_kv,
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, y);
         ggml_graph_compute_with_ctx(ctx, gf, n_threads);
+        add_to_hash(y);
         const float * p = (const float *) y->data;
         double num = 0, den = 0;
         bool finite = true;
@@ -356,6 +371,7 @@ static void test_allocated(int n_q, int n_kv, int n_split) {
 
     std::string bad;
     for (int n_threads : { 1, 4, 32 }) {
+        if (n_threads > max_threads) continue;
         ggml_tensor * y_ref = attention(ctx_in, false);
         ggml_cgraph * gf_ref = ggml_new_graph(ctx_in);
         ggml_build_forward_expand(gf_ref, y_ref);
@@ -372,6 +388,7 @@ static void test_allocated(int n_q, int n_kv, int n_split) {
         std::vector<uint8_t> work(plan.work_size);
         plan.work_data = work.data();
         ggml_graph_compute(gf, &plan);
+        add_to_hash(y);
 
         const float * p = (const float *) y->data, * r = (const float *) y_ref->data;
         double num = 0, den = 0;
@@ -517,6 +534,6 @@ int main(int argc, char ** argv) {
             ++n_tests;
         }
     }
-    printf("%d of %d cases failed (%d attention nodes had their cache in two parts)\n", n_fail, n_tests, n_lazy);
+    printf("%d of %d cases failed (%d attention nodes had their cache in two parts), results %016llx\n", n_fail, n_tests, n_lazy, (unsigned long long) hash);
     return n_fail ? 1 : 0;
 }

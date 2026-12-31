@@ -32,6 +32,14 @@
 #            30,4 tokens/s ; p_min=0.5, 0.3 ou 0 donnent 30,8, 30,1 et 30,6, n_max=5 30,1 (p_min=0.3) et 28,8
 #            (p_min=0). Aucun n'est plus rapide : un pas donne plus de tokens et dure d'autant plus longtemps.
 #            Avec 1214 et son drafter (rhel8-b5450) : 26,4 ; p_min=0.5, 0.3 ou 0 donnent 26,6, 26,7 et 23,9.
+#   PASSAGES  0 par défaut. PASSAGES=15 : quand le modèle récrit un passage qui est déjà dans la conversation (un
+#            fichier renvoyé avec quelques lignes changées, un nom, un chemin, le résultat d'un outil), le serveur le
+#            retrouve et propose la suite, 7, 11 ou 15 tokens d'un coup, à la place du drafter ; partout ailleurs le
+#            drafter propose, comme avant. Le modèle vérifie toujours chaque token, comme ceux du drafter. Le texte
+#            peut différer de quelques mots, comme entre une réponse avec et sans drafter : d'autres tokens sont
+#            calculés ensemble, et leurs arrondis changent. Un nombre plus petit : pas plus de tokens que cela. Sert
+#            aussi sans drafter. Mesuré avec rhel8-b5504 sur des fichiers récrits avec un nom changé : 87 tokens/s au lieu
+#            de 55, et la même vitesse qu'avant là où rien ne se répète.
 #   MMPROJ   fichier de l'encodeur d'images dans NFS, vide par défaut : le modèle ne lit alors que du
 #            texte, et le serveur refuse une image (« image input is not supported »). DeepSeek-V4.1-Flash
 #            lit les images avec son encodeur, un fichier à part du dépôt du modèle : mmproj-F16.gguf
@@ -153,6 +161,7 @@ if [ -z "${DRAFT+x}" ]; then
     [ ! -f "$NFS/${DRAFT%.gguf}-R8.gguf" ] || DRAFT=${DRAFT%.gguf}-R8.gguf
 fi
 SPEC=${SPEC:-dspark:n_max=4}
+PASSAGES=${PASSAGES:-0}
 MMPROJ=${MMPROJ:-}
 API_KEY=${API_KEY:-}
 HOST=${HOST:-127.0.0.1}
@@ -185,6 +194,7 @@ if [ "$COPIES" = shard ]; then
 fi
 [[ $RESERVE =~ ^[0-9]+$ ]] || { echo "RESERVE est un nombre de Gio."; exit 1; }
 [[ $CACHE_RAM =~ ^[0-9]+$ ]] || { echo "CACHE_RAM est un nombre de Mio."; exit 1; }
+[[ $PASSAGES =~ ^[0-9]+$ ]] || { echo "PASSAGES est un nombre de tokens, 15 au plus, ou 0."; exit 1; }
 case $PARALLEL_TOOLS in 0|1) ;; *) echo "PARALLEL_TOOLS vaut 0 ou 1."; exit 1 ;; esac
 case $HOST in
     127.0.0.1|localhost|::1) ;;
@@ -359,6 +369,8 @@ ARGS=(-m "/mnt/ds0/$M-00001-of-00009.gguf"
 [ "$COPIES" != shard ] || ARGS+=(--numa-shard)
 [ -z "$TB" ]      || ARGS+=(-tb "$TB")
 [ -z "$API_KEY" ] || ARGS+=(--api-key "$API_KEY")
+# les passages déjà écrits d'abord, puis le drafter : le serveur les essaie dans cet ordre
+[ "$PASSAGES" = 0 ] || ARGS+=(--spec-type "copy:n_max=$PASSAGES")
 [ -z "$DRAFT" ]   || ARGS+=(-md "/mnt/ds0/$DRAFT" --spec-type "$SPEC")
 [ -z "$MMPROJ" ]  || ARGS+=(--mmproj "/mnt/ds0/$MMPROJ")
 [ -z "$CACHE_DIR" ] || ARGS+=(-cram-dir "$CACHE_DIR")

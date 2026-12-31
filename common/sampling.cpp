@@ -513,6 +513,45 @@ static bool grammar_should_apply(struct common_sampler * gsmpl) {
     return true;
 }
 
+int common_argmax(const float * x, int n) {
+    int i = 0;
+#if defined(__AVX512F__)
+    // std::max_element keeps the first of equal values and passes over what is not a number, but for x[0]
+    if (n < 64 || x[0] != x[0]) {
+        return (int)(std::max_element(x, x + n) - x);
+    }
+    __m512 m[4];
+    for (auto & v : m) v = _mm512_set1_ps(x[0]);
+    for (; i + 64 <= n; i += 64) {
+        for (int j = 0; j < 4; ++j) m[j] = _mm512_max_ps(_mm512_loadu_ps(x + i + 16*j), m[j]); // the second one if the first is a NaN
+    }
+    float best = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_max_ps(m[0], m[1]), _mm512_max_ps(m[2], m[3])));
+    for (; i < n; ++i) {
+        if (best < x[i]) best = x[i];
+    }
+    const __m512 b = _mm512_set1_ps(best);
+    for (i = 0; i + 16 <= n; i += 16) {
+        const __mmask16 k = _mm512_cmp_ps_mask(_mm512_loadu_ps(x + i), b, _CMP_EQ_OQ);
+        if (k) return i + __builtin_ctz(k);
+    }
+    while (i < n - 1 && x[i] != best) ++i;
+    return i;
+#else
+    return (int)(std::max_element(x, x + n) - x);
+#endif
+}
+
+// The most likely token, when nothing changes the logits before the choice: the same one as from the table of all the
+// candidates, without filling 12 bytes for each token of the vocabulary. Whoever asks for the candidates afterwards finds
+// this one alone, so not when probabilities are wanted.
+static bool llama_sampling_is_plain_greedy(const struct common_sampler * s, const struct llama_context * ctx_cfg) {
+    const common_params_sampling & p = s->params;
+    return p.temp == 0.0f && p.n_probs <= 0 && s->grammar == nullptr && ctx_cfg == nullptr &&
+        p.logit_bias.empty() && s->server_biases == nullptr && s->elb_states.size() <= (size_t) s->elb_idx &&
+        p.penalty_repeat == 1.0f && p.penalty_freq == 0.0f && p.penalty_present == 0.0f &&
+        common_reasoning_budget_get_state(s->rbudget) != REASONING_BUDGET_FORCING;
+}
+
 static llama_token llama_sampling_sample_impl(
                   struct common_sampler * ctx_sampling,
                   struct llama_context * ctx_main,
@@ -526,6 +565,17 @@ static llama_token llama_sampling_sample_impl(
     const float   mirostat_tau    = params.mirostat_tau;
     const float   mirostat_eta    = params.mirostat_eta;
     const float   adaptive_target = params.adaptive_target;
+
+    if (llama_sampling_is_plain_greedy(ctx_sampling, ctx_cfg)) {
+        const float * logits = llama_get_logits_ith(ctx_main, idx);
+        const llama_token best = common_argmax(logits, llama_n_vocab(llama_get_model(ctx_main)));
+        auto & cur = ctx_sampling->cur;
+        if (cur.empty()) cur.resize(1);
+        cur[0] = llama_token_data{best, logits[best], 0.0f};
+        ctx_sampling->cur_p   = { cur.data(), 1, false };
+        ctx_sampling->n_valid = 0;
+        return llama_sample_token_greedy(ctx_main, &ctx_sampling->cur_p); // counts the token
+    }
 
     std::vector<float> original_logits;
     llama_sampling_prepare(ctx_sampling, ctx_main, ctx_cfg, idx, /* grammar_first= */ grammar_first, &original_logits);
@@ -1345,12 +1395,75 @@ static float prob_avx2(int n, const float * logits, float max_val) {
     return 1.0f/sumf;
 }
 #endif
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+// prob_avx2 with the exponentials of 16 values at a time: the same operations on each value, and the same eight sums in the
+// same order, so the same result bit for bit.
+static float prob_avx512(int n, const float * logits, float max_val) {
+    const __m512 max_v = _mm512_set1_ps(max_val), r = _mm512_set1_ps(0x1.8p23f);
+    __m256 sum = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512 x = _mm512_sub_ps(_mm512_loadu_ps(logits + i), max_v);
+        const __m512 z = _mm512_fmadd_ps(x, _mm512_set1_ps(0x1.715476p+0f), r);
+        const __m512 m = _mm512_sub_ps(z, r);
+        if (_mm512_cmp_ps_mask(_mm512_abs_ps(m), _mm512_set1_ps(126), _CMP_GT_OQ)) {
+            const __m256 max_8 = _mm256_set1_ps(max_val);
+            sum = _mm256_add_ps(sum, v_expf(_mm256_sub_ps(_mm256_loadu_ps(logits + i),     max_8)));
+            sum = _mm256_add_ps(sum, v_expf(_mm256_sub_ps(_mm256_loadu_ps(logits + i + 8), max_8)));
+            continue;
+        }
+        const __m512 b = _mm512_fnmadd_ps(m, _mm512_set1_ps(0x1.7f7d1cp-20f), _mm512_fnmadd_ps(m, _mm512_set1_ps(0x1.62e4p-1f), x));
+        const __m512 k = _mm512_castsi512_ps(_mm512_add_epi32(_mm512_slli_epi32(_mm512_castps_si512(z), 23), _mm512_castps_si512(_mm512_set1_ps(1))));
+        const __m512 u = _mm512_mul_ps(b, b);
+        const __m512 j = _mm512_fmadd_ps(_mm512_fmadd_ps(
+                    _mm512_fmadd_ps(_mm512_set1_ps(0x1.0e4020p-7f), b, _mm512_set1_ps(0x1.573e2ep-5f)), u,
+                    _mm512_fmadd_ps(_mm512_set1_ps(0x1.555e66p-3f), b, _mm512_set1_ps(0x1.fffdb6p-2f))),
+                u, _mm512_mul_ps(_mm512_set1_ps(0x1.ffffecp-1f), b));
+        const __m512 e = _mm512_fmadd_ps(j, k, k);
+        sum = _mm256_add_ps(sum, _mm512_castps512_ps256(e));
+        sum = _mm256_add_ps(sum, _mm512_extractf32x8_ps(e, 1));
+    }
+    if (i + 8 <= n) {
+        sum = _mm256_add_ps(sum, v_expf(_mm256_sub_ps(_mm256_loadu_ps(logits + i), _mm256_set1_ps(max_val))));
+        i += 8;
+    }
+    float sumf = hsum_float_8(sum);
+    for (; i < n; ++i) {
+        sumf += expf(logits[i] - max_val);
+    }
+    return 1.0f/sumf;
+}
+#endif
 static float prob_scalar(int n, const float * logits, float max_val) {
     double sum_exp = 0.0;
     for (int i = 0; i < n; ++i) {
         sum_exp += exp((double)(logits[i] - max_val));
     }
     return (float)(1./sum_exp);
+}
+
+float common_prob_of_max(const float * x, int n, float max, bool by_16) {
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    if (by_16) return prob_avx512(n, x, max);
+#endif
+#if defined(__AVX2__) && defined(__FMA__) && defined(__GNUC__)
+    return prob_avx2(n, x, max);
+#endif
+    return prob_scalar(n, x, max);
+}
+
+float common_top_prob(const float * logits, int32_t n_vocab, float max) {
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    static const bool has_fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    if (has_fma) {
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+        return prob_avx512(n_vocab, logits, max);
+#else
+        return prob_avx2(n_vocab, logits, max);
+#endif
+    }
+#endif
+    return prob_scalar(n_vocab, logits, max);
 }
 
 llama_token common_sampler_sample_speculative(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, float * out_prob) {
@@ -1365,12 +1478,7 @@ llama_token common_sampler_sample_speculative(struct common_sampler * gsmpl, str
     static const bool has_avx2 = __builtin_cpu_supports("avx2");
     if (has_avx2 && common_sampler_speculative_top1_avx2(logits, n_vocab, best_id, max_val)) {
         if (out_prob) {
-            static const bool has_fma = __builtin_cpu_supports("fma");
-            if (has_fma) {
-                *out_prob = prob_avx2(n_vocab, logits, max_val);
-            } else {
-                *out_prob = prob_scalar(n_vocab, logits, max_val);
-            }
+            *out_prob = common_top_prob(logits, n_vocab, max_val);
         }
         return best_id;
     }

@@ -804,6 +804,14 @@ extern "C" {
         GGML_TENSOR_FLAG_PARAM  = 4,
         GGML_TENSOR_FLAG_LOSS   = 8, // ...defines loss for numerical optimization (multiple loss tensors add up)
         GGML_TENSOR_FLAG_CROSS_SPLIT = 16, // ...has a reader outside the graph that the backend receives
+        GGML_TENSOR_FLAG_F32_VALUES  = 32, // ...is a BF16 matrix that stands for an F32 one with the same values: ggml_mul_mat()
+                                           // multiplies it with F32 activations in F32, for the same result bit for bit
+        GGML_TENSOR_FLAG_READ_ONCE   = 64, // ...is read by one node only, the matrix product that is the next node computed: where
+                                           // that takes BF16 activations it can be written as such (ggml_results16_reader)
+        GGML_TENSOR_FLAG_MOE_CHOICE  = 128, // ...is sqrt(softplus()) of the scores of the experts: what is made from it up to the weights of
+                                           // the chosen ones is read by these nodes alone (ggml_moe_choice_find)
+        GGML_TENSOR_FLAG_MOE_SCORES  = 256, // ...is these scores, a product with the matrix of the gate, and nothing else reads them: those of
+                                           // experts that will not be chosen need not be right (ggml_moe_scores_find)
     };
 
     enum ggml_tri_type {
@@ -1364,6 +1372,32 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
 
+    // For the tests: how many nodes of an allocated graph are computed together with the one before them, the streams of the
+    // hyper-connections (GGML_HC_JOIN) and the rotations around the attention (GGML_ROPE_JOIN)
+    GGML_API int ggml_graph_n_joined(const struct ggml_cgraph * cgraph);
+
+    // The small steps of a few tokens that the threads do on the way (GGML_DRAFT_JOIN), for the tests: 1, 0, or -1 = as the
+    // environment says; and how many nodes of a graph are not computed by themselves for that reason, norms by slices included
+    GGML_API void ggml_draft_join_enable(int on);
+    GGML_API int  ggml_graph_n_draft_joined(const struct ggml_cgraph * cgraph, int n_threads);
+    // how many nodes of the graph write their result as bf16 for the product that reads it (GGML_TENSOR_FLAG_READ_ONCE)
+    GGML_API int ggml_graph_n_results16(const struct ggml_cgraph * cgraph);
+    // how many times it chooses experts in one node; and, for the tests: 1 = so, 0 = node by node, -1 = as GGML_MOE_CHOICE says
+    GGML_API int  ggml_graph_n_moe_choices(const struct ggml_cgraph * cgraph, int n_threads);
+    GGML_API void ggml_moe_choice_enable(int on);
+    GGML_API float ggml_moe_estimate_error(const float * x, int n);
+    // whether the scores of the experts for so many tokens are computed with the tiles of AMX first, and exactly for those that can be
+    // chosen only: for a gate that is a BF16 matrix with GGML_TENSOR_FLAG_F32_VALUES. The choice is the same bit for bit. For the
+    // tests: 1 = so, 0 = all of them exactly, -1 = as GGML_MOE_SCORES says; and for how many tokens it was done, how many scores
+    // were computed exactly for them
+    GGML_API bool ggml_moe_scores_by_tiles(int64_t n_embd, int64_t n_expert, int64_t n_tokens);
+    GGML_API void ggml_moe_scores_enable(int on);
+    GGML_API void ggml_moe_scores_count(int64_t * n_tokens, int64_t * n_exact);
+
+    // For the tests: what thread ith of nth would ask for in advance for a node of a graph (GGML_READ_AHEAD), run by run
+    GGML_API void ggml_read_ahead_of(const struct ggml_cgraph * cgraph, int node, int ith, int nth,
+            void (*run)(void * data, const char * p, size_t size), void * data);
+
     // argmax along rows
     GGML_API struct ggml_tensor * ggml_argmax(
             struct ggml_context * ctx,
@@ -1765,6 +1799,9 @@ extern "C" {
 
     // change the precision of a matrix multiplication
     // set to GGML_PREC_F32 for higher precision (useful for phi-2)
+    // whether this build computes the products of GGML_TENSOR_FLAG_F32_VALUES matrices
+    GGML_API bool ggml_mul_mat_f32_values_supported(void);
+
     GGML_API void ggml_mul_mat_set_prec(
             struct ggml_tensor * a,
             enum ggml_prec       prec);
@@ -2654,6 +2691,10 @@ extern "C" {
     // backend alone. Returns whether the node is of that form (and GGML_LAZY_CONCAT is not 0).
     GGML_API bool ggml_flash_attn_ext_lazy_kv(struct ggml_tensor * a);
 
+    // The query rows are those of a draft, up to 16 tokens that become part of the text: they take the way of a few rows, whose
+    // kernels do not round Q, K and V to bf16 (GGML_AMX_ATTN=1), also from 8 of them on, where a batch begins otherwise.
+    GGML_API void ggml_flash_attn_ext_set_draft(struct ggml_tensor * a);
+
     // Latent attention over a packed K/V cache with an independently-visible K/V prefix.
     // The value vector of cache row n is cache[dv_off .. dv_off+dv, n] (MLA "absorbed"
     // layout: openPangu packs [ckv|k_pe] -> dv_off=0; DeepSeek/GLM_DSA packs [k_pe|ckv]
@@ -2882,6 +2923,14 @@ extern "C" {
             struct ggml_tensor  * res,
             struct ggml_tensor  * comb);
 
+    // The same, written over res: for a contiguous res that no later node reads
+    GGML_API struct ggml_tensor * ggml_hc_post_inplace(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * post,
+            struct ggml_tensor  * res,
+            struct ggml_tensor  * comb);
+
     // What ggml_hc_pre() takes, without a normalized copy of the streams:
     //   mixes[:, t] = fn * rms_norm(x[:, :, t] taken as one vector of n_embd*S values, eps)
     // and, when pre is given, the streams collapsed with it:
@@ -2897,6 +2946,19 @@ extern "C" {
             float                 eps);
 
     GGML_API int64_t ggml_hc_proj_sum_offset(int64_t M, int64_t T);
+
+    // The same node for a batch of tokens: every thread computes whole tokens. The results are bit for bit those of
+    // ggml_rms_norm() of the streams, ggml_mul_mat() with fn and ggml_mul_multi_add() with pre. Only where
+    // ggml_hc_proj_tokens_fits(); worth it with several tokens per thread. When x is a ggml_hc_post() and its node comes right
+    // before this one, the threads compute the two together, a few tokens at a time (GGML_HC_JOIN=0 in the environment: one
+    // node after the other).
+    GGML_API bool ggml_hc_proj_tokens_fits(const struct ggml_tensor * fn, const struct ggml_tensor * x);
+    GGML_API struct ggml_tensor * ggml_hc_proj_tokens(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * fn,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * pre,
+            float                 eps);
 
     GGML_API struct ggml_tensor * ggml_mask_to_index(
             struct ggml_context * ctx,

@@ -27,6 +27,34 @@ struct llama_dflash_window_update {
         size_t append_floats = 0;
 };
 
+// What changed in the window of the drafter since its cache was brought up to date. With one draft per step that is the
+// rows of one step. Where something else proposes the tokens for a while (passages of the conversation), the rows of
+// all these steps: the cache of a full window looks the same with and without the ones in between.
+struct llama_dflash_window_change {
+        int32_t keep_rows = 0;
+        int32_t append_rows = 0;
+        bool replace = false;
+};
+
+// One more step of n_rows rows. pending: whether the cache does not have `before` yet. window_rows: the rows of the
+// window before this step. Many rows are not worth keeping apart: the cache is then filled again from the window.
+static inline llama_dflash_window_change llama_dflash_add_to_window_change(
+                const llama_dflash_window_change & before,
+                bool pending,
+                int32_t cross_ctx,
+                int32_t window_rows,
+                int32_t n_rows) {
+        llama_dflash_window_change change;
+        change.append_rows = n_rows + (pending ? before.append_rows : 0);
+        change.keep_rows   = std::min(pending ? before.keep_rows : window_rows, cross_ctx - change.append_rows);
+        if (pending && (before.replace || change.append_rows > cross_ctx/2)) {
+                change.append_rows = std::min(window_rows, cross_ctx - n_rows) + n_rows;
+                change.keep_rows   = 0;
+                change.replace     = true;
+        }
+        return change;
+}
+
 struct llama_dflash_kv_cache_transition {
         bool cache_up_to_date = false;
         bool rebuild_cache = false;

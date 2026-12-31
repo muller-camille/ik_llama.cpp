@@ -7,7 +7,7 @@
 // iqk_share_steal): second part. There the values are compared, bit for bit and for any number of tokens, with
 // the ones the same number of threads gives when every thread keeps to its own rows: the activation does not
 // round alike for the last rows of a range, so one thread is not the reference. The experts of a few tokens
-// are in the same graphs: their rows are not shared, and the switch must change nothing for them.
+// are in the same graphs: their rows are shared in another way (test-expert-runs), and the switch must change nothing for them.
 
 #include "ggml.h"
 #include "../ggml/src/iqk/iqk_mul_mat.h"
@@ -201,6 +201,46 @@ int main() {
         ggml_free(ctx);
     }
     printf("%d of %d runs of the fused up and gate product and of the experts differ from the result without sharing\n", n_fail2, n_runs2);
+    // A matrix in groups, each with its own part of the input (attn_output_a of DeepSeek-V4: 8 times 1024 rows of 4096 values):
+    // bit for bit what the same threads give without sharing. With 12 threads it is not shared.
+    int n_fail3 = 0, n_runs3 = 0;
+    const long stolen_before = iqk_share_stolen();
+    for (int n_tok : { 1, 2, 3, 5, 8, 9 }) {
+        const int n = 4096, n_rows = 1024, n_groups = 8;
+        ggml_init_params ip = { (size_t) 96 << 20, nullptr, false };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0_R8, n, n_rows, n_groups);
+        std::vector<float> f((size_t) n*n_rows);
+        for (int g = 0; g < n_groups; ++g) {
+            for (auto & v : f) v = 0.05f*((int) (rng() % 2001) - 1000)/1000;
+            ggml_quantize_chunk(w->type, f.data(), (char *) w->data + g*w->nb[2], 0, n_rows, n, nullptr, nullptr);
+        }
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, n_tok, n_groups);
+        for (int64_t i = 0; i < ggml_nelements(x); ++i) ((float *) x->data)[i] = nd(rng);
+        ggml_tensor * y = ggml_mul_mat(ctx, w, x);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, y);
+        for (int n_threads : { 8, 16, 32, 12, 64 }) {
+            std::vector<float> ref;
+            for (int rep = 0; rep < 5; ++rep) {
+                iqk_share_enable(rep > 0);
+                memset(y->data, 0xaa, ggml_nbytes(y));
+                ggml_graph_compute_with_ctx(ctx, gf, n_threads);
+                const float * p = (const float *) y->data;
+                if (rep == 0) { ref.assign(p, p + ggml_nelements(y)); continue; }
+                ++n_runs3;
+                if (memcmp(p, ref.data(), ggml_nbytes(y)) != 0) {
+                    fprintf(stderr, "FAILED: a matrix in %d groups, %d token(s), %d threads: other values than without sharing\n", n_groups, n_tok, n_threads);
+                    n_fail3++;
+                }
+            }
+        }
+        iqk_share_enable(-1);
+        ggml_free(ctx);
+    }
+    const long stolen_groups = iqk_share_stolen() - stolen_before;
+    printf("%d of %d runs of a matrix in groups differ from the result without sharing, %ld units taken from another thread\n", n_fail3, n_runs3, stolen_groups);
+    n_fail2 += n_fail3 + (stolen_groups == 0);
     // a comparison that no thread ever took a row for would say nothing
     const long n_stolen = iqk_share_stolen();
     printf("%ld units of 16 rows were computed by another thread than the one that had them\n", n_stolen);

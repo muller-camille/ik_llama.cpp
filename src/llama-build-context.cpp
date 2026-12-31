@@ -1787,6 +1787,17 @@ llm_expert_gating_func_type   gating_op,
     int64_t n_tokens = cur->ne[1];
     bool weight_before_ffn = lctx.model.arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
 
+    const bool one_node = gating_op == LLM_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS && exp_probs_b != nullptr && selected_experts == nullptr && norm_w &&
+            (llm_arch_is_dsv4(lctx.model.arch) || lctx.model.hparams.dflash_dsv4);
+    if (il >= 0 && il < (int) lctx.model.layers.size() && lctx.lora_adapters.empty() &&
+            (n_tokens <= 16 || (one_node && !gate_inp_b && ggml_moe_scores_by_tiles(n_embd, n_expert, n_tokens)))) {
+        // the same values in half the memory, where the model has them (llm_gates_as_bf16). In a batch for the tiles of AMX, which take
+        // them as they are; for the usual product they would have to be widened, which takes longer than reading them
+        const auto & layer = lctx.model.layers[il];
+        if (gate_inp && gate_inp == layer.ffn_gate_inp && layer.ffn_gate_inp_bf16 && !lctx.model.hadamard_rotation(gate_inp)) {
+            gate_inp = layer.ffn_gate_inp_bf16;
+        }
+    }
     ggml_tensor * logits = gate_inp ? llm_build_lora_mm(lctx, ctx, gate_inp, cur) : input_logits; // [n_expert, n_tokens]
     cb(logits, "ffn_moe_logits", il);
 
@@ -1823,6 +1834,14 @@ llm_expert_gating_func_type   gating_op,
             GGML_ABORT("fatal error");
     }
     cb(probs, "ffn_moe_probs", il);
+    if (one_node) {
+        // probs, their sum with the bias, and the weights before they are divided are read right here only
+        probs->flags |= GGML_TENSOR_FLAG_MOE_CHOICE;
+        // and so are the scores
+        if (gate_inp && !gate_inp_b && logits->op == GGML_OP_MUL_MAT && lctx.lora_adapters.empty()) {
+            logits->flags |= GGML_TENSOR_FLAG_MOE_SCORES;
+        }
+    }
 
     // add experts selection bias - introduced in DeepSeek V3
     // leave probs unbiased as it's later used to get expert weights
@@ -1891,6 +1910,9 @@ llm_expert_gating_func_type   gating_op,
 
     if (graph) {
         ggml_build_forward_expand(graph, weights);
+        if (lctx.build_before_experts) {
+            ggml_build_forward_expand(graph, lctx.build_before_experts);
+        }
     }
 
     ggml_tensor * cache_ids = nullptr;

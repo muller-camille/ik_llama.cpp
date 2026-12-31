@@ -3,6 +3,7 @@
 #include "server-queue.h"
 #include "server-progress.h"
 #include "server-replay.h"
+#include "server-ckpt-lcp.h"
 #include "speculative.h"
 #include "json-schema-to-grammar.h"
 #include <nlohmann/json_fwd.hpp>
@@ -130,6 +131,8 @@ struct server_slot {
     void prompt_load(server_prompt_cache& prompt_cache, const server_tokens& tokens, float min_reusable_fraction, bool use_lcp = false);
 
     llama_pos checkpoint_pos = -1;
+    server_ckpt_plan ckpt_plan;     // lcp, while a prompt is read: which checkpoints are worth making
+    int ckpt_plan_task = -1;        // the request it is for
     bool do_checkpoint = false;
     bool do_checkpoint_lcp = false; // the checkpoint asked for is an lcp root
     bool do_rewind_chekpoint = false;
@@ -431,6 +434,8 @@ struct server_context {
     void apply_checkpoint(server_slot & slot);
 
     void create_checkpoint_at_interval(server_slot & slot);
+
+    bool checkpoint_stays(server_slot & slot, llama_pos pos);
 
     void release_slot_after_final_response(server_slot & slot);
 };

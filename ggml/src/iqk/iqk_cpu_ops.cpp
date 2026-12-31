@@ -427,7 +427,8 @@ void iqk_openai_experts(struct ggml_tensor * topk, struct ggml_tensor * softmax,
     }
 }
 
-void iqk_mul_multi_add(struct ggml_tensor * dst, int ith, int nth) {
+// The elements [k0, k1) of the rows [first, last)
+static void mul_multi_add_part(struct ggml_tensor * dst, int first, int last, int k0, int k1) {
     auto src0 = dst->src[0];
     auto src1 = dst->src[1];
     GGML_ASSERT(src0->type == GGML_TYPE_F32);
@@ -441,13 +442,7 @@ void iqk_mul_multi_add(struct ggml_tensor * dst, int ith, int nth) {
     GGML_ASSERT(src0->ne[3] == 1);
     GGML_ASSERT(src1->ne[0] == 1);
 
-    int nrows = dst->ne[1];
-    int npt   = (nrows + nth - 1)/nth;
-    int first = ith*npt;
-    int last  = std::min(nrows, first + npt);
-
     int ne01 = src0->ne[1];
-    int ne00 = src0->ne[0];
 
     auto src2 = dst->src[2];
     auto src3 = dst->src[3];
@@ -467,14 +462,14 @@ void iqk_mul_multi_add(struct ggml_tensor * dst, int ith, int nth) {
             auto x1 = (const float *)c1;
             auto ids = (const int *)(cids + ir*src3->nb[1]);
             float s = scales[ids[0]] * x1[0];
-            for (int k = 0; k < ne00; ++k) y[k] = x0[k] * s;
+            for (int k = k0; k < k1; ++k) y[k] = x0[k] * s;
             for (int j = 1; j < ne01; ++j) {
                 c0 += src0->nb[1];
                 c1 += src1->nb[1];
                 x0 = (const float *)c0;
                 x1 = (const float *)c1;
                 s  = x1[0] * scales[ids[j]];
-                for (int k = 0; k < ne00; ++k) y[k] += x0[k] * s;
+                for (int k = k0; k < k1; ++k) y[k] += x0[k] * s;
             }
         }
 
@@ -489,15 +484,26 @@ void iqk_mul_multi_add(struct ggml_tensor * dst, int ith, int nth) {
         auto  y = (     float *)cy;
         auto x0 = (const float *)c0;
         auto x1 = (const float *)c1;
-        for (int k = 0; k < ne00; ++k) y[k] = x0[k] * x1[0];
+        for (int k = k0; k < k1; ++k) y[k] = x0[k] * x1[0];
         for (int j = 1; j < ne01; ++j) {
             c0 += src0->nb[1];
             c1 += src1->nb[1];
             x0 = (const float *)c0;
             x1 = (const float *)c1;
-            for (int k = 0; k < ne00; ++k) y[k] += x0[k] * x1[0];
+            for (int k = k0; k < k1; ++k) y[k] += x0[k] * x1[0];
         }
     }
+}
+
+void iqk_mul_multi_add(struct ggml_tensor * dst, int ith, int nth) {
+    int nrows = dst->ne[1];
+    int npt   = (nrows + nth - 1)/nth;
+    int first = ith*npt;
+    mul_multi_add_part(dst, first, std::min(nrows, first + npt), 0, dst->ne[0]);
+}
+
+void iqk_mul_multi_add_slice(struct ggml_tensor * dst, int first, int last) {
+    mul_multi_add_part(dst, 0, dst->ne[1], first, last);
 }
 
 namespace {
