@@ -438,6 +438,9 @@ public:
     // for compatibility with speculative decoding, ctx shift, slot save/load
     const std::vector<llama_token>& get_text_tokens() const;
 
+    // the same with an image encoder loaded: the places of an image are LLAMA_TOKEN_NULL
+    const std::vector<llama_token>& get_tokens_with_media() const { return tokens; }
+
     // for compatibility with speculative decoding
     void set_token(llama_pos pos, llama_token id);
 

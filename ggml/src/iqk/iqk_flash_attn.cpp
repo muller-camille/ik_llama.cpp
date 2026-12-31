@@ -117,6 +117,8 @@ inline void finish_qkv(int Dv, float M, float S, const float * sink, float * Rac
 constexpr int    k_fa_seen_max_runs   = 4;
 constexpr int    k_fa_seen_max_pieces = k_fa_seen_max_runs + 1;   // a run may span the two parts of K
 constexpr int    k_fa_seen_max_q      = 8;     // query rows: with 8 and more, K is repacked for all the threads
+constexpr int    k_fa_draft_max_q     = 17;    // the same for those of a draft (ggml_flash_attn_ext_set_draft)
+inline int fa_max_q(int draft) { return draft ? k_fa_draft_max_q : k_fa_seen_max_q; }
 constexpr int    k_fa_seen_max_rows   = 8192;  // of the cache: the mask is scanned by every thread
 constexpr int    k_fa_seen_max_groups = 8;     // of rows
 constexpr int    k_fa_listed_ahead    = 8;     // rows of a list asked for before they are copied
@@ -742,7 +744,7 @@ static bool fa_plan_make(fa_plan & p, int type_k, int type_v, int R, bool listed
     p.h0   = p.node*p.H;
     if (p.n > k_fa_plan_max_threads || R*neq1*p.H < p.n) return false;
 
-    fa_plan_costs c[k_fa_seen_max_groups*k_fa_seen_max_q];
+    fa_plan_costs c[k_fa_seen_max_groups*k_fa_draft_max_q];
     const double head_us = (Dk + Dv)/k_fa_products_per_us, row_us = k_fa_us_per_row_kb*row_bytes*(k_is_v ? 1 : 2)/1024;
     if (!listed) {
         for (int r = 0; r < R; ++r) {
@@ -848,6 +850,8 @@ bool fa_plan_run(const fa_grid_args & a, const fa_plan & p, const iqk_fa_progres
         slot(p.me)->store(node | uint32_t(pos), std::memory_order_release);
     }
 
+    iqk_fa_rows * const after = progress.rows && progress.rows->after ? progress.rows : nullptr;
+    if (after) after->few = 2;
     // The query rows and heads u = t*H + h of which this thread has part u%R, those that are ready first
     static thread_local std::vector<int> todo;
     todo.clear();
@@ -881,6 +885,7 @@ bool fa_plan_run(const fa_grid_args & a, const fa_plan & p, const iqk_fa_progres
                 accumulate_qkv(Dv, M, S, P[Dv], P[Dv + 1], acc, P);
             }
             finish_qkv(Dv, M, S, a.sinks ? a.sinks + p.h0 + h : nullptr, acc);
+            if (after) after->after(after->ctx_after, t, acc, a.nb1, 1);
             prof.lap(4);
         }
         if (left < todo.size()) {
@@ -1094,7 +1099,7 @@ size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nth) {
     auto V = dst->src[2];
     auto indexer = dst->src[5];
     // must cover the entries of iqk_fa_seen_rows and of iqk_fa_listed_rows in iqk_flash_attn_noalibi
-    if (Q->ne[3] == 1 && K->ne[3] == 1 && V->ne[3] == 1 && K->ne[2] == 1 && V->ne[2] == 1 && Q->ne[1] < k_fa_seen_max_q) {
+    if (Q->ne[3] == 1 && K->ne[3] == 1 && V->ne[3] == 1 && K->ne[2] == 1 && V->ne[2] == 1 && Q->ne[1] < fa_max_q(dst->op_params[5])) {
         size_t size_thread = fa_seen_thread_size(int(V->ne[0]), int(Q->ne[1]), int(Q->ne[2]), nth);
         if (indexer && indexer->type == GGML_TYPE_I32) {
             size_thread += fa_listed_gather_size(int(indexer->ne[0]),
@@ -1264,7 +1269,7 @@ static fa_way fa_grid_way(const ggml_tensor * indexer, const char * mask, int st
 extern "C" IQK_API bool iqk_fa_ahead_init(struct iqk_fa_ahead * out, const struct ggml_tensor * node, const struct iqk_fa_two_parts * two, int ith, int nth) {
     const ggml_tensor * q = node->src[0], * k = node->src[1], * v = node->src[2], * mask = node->src[3], * indexer = node->src[5];
     // only what is sure to go this way, with one row to read where K and V are the same
-    if (q->ne[1] >= k_fa_seen_max_q || q->ne[3] != 1 || k->ne[2] != 1 || k->ne[3] != 1 || v->ne[2] != 1 || v->ne[3] != 1 || !iqk_fa_skip_masked() ||
+    if (q->ne[1] >= fa_max_q(node->op_params[5]) || q->ne[3] != 1 || k->ne[2] != 1 || k->ne[3] != 1 || v->ne[2] != 1 || v->ne[3] != 1 || !iqk_fa_skip_masked() ||
         fa_env_row_groups() < 0 || k->type != v->type || !are_kv_types_supported(k->type, v->type) || k->ne[0] != v->ne[0] ||
         (!two && (k->data != v->data || k->nb[1] != v->nb[1])) || (mask && mask->type != GGML_TYPE_F16)) return false;
     const int Dk = k->ne[0], nek1 = k->ne[1], neq1 = q->ne[1];
@@ -1339,9 +1344,9 @@ extern "C" IQK_API const char * iqk_fa_ahead_next(struct iqk_fa_ahead * s) {
 }
 
 static bool fa_tiles(const ggml_tensor * indexer, int neq3, int nek3, int nev3, int nek2, int neq1, int nek1, int type_k, int type_v,
-        bool same_rows, int Dk, int Dv, float softcap) {
+        bool same_rows, int Dk, int Dv, float softcap, int max_q) {
     return indexer && indexer->type == GGML_TYPE_I32 && indexer->ne[0] < nek1 && neq3 == 1 && nek3 == 1 && nev3 == 1 &&
-        nek2 == 1 && neq1 >= k_fa_seen_max_q && iqk_amx_attn() && iqk_amx_attn_fits(type_k, type_v, same_rows, Dk, Dv, softcap);
+        nek2 == 1 && neq1 >= max_q && iqk_amx_attn() && iqk_amx_attn_fits(type_k, type_v, same_rows, Dk, Dv, softcap);
 }
 
 extern "C" IQK_API bool iqk_fa_through_tiles(const struct ggml_tensor * node) {
@@ -1353,7 +1358,7 @@ extern "C" IQK_API bool iqk_fa_through_tiles(const struct ggml_tensor * node) {
     if (node->op_params[4] == GGML_FLASH_ATTN_EXT_IQK_DISABLED || q->type != GGML_TYPE_F32 || (mask && mask->type != GGML_TYPE_F16) || max_bias > 0 ||
         !are_kv_types_supported(k->type, v->type) || !fa_kernel_available(k->type, v->type, k->ne[0], v->ne[0])) return false;
     return fa_tiles(node->src[5], q->ne[3], k->ne[3], v->ne[3], k->ne[2], q->ne[1], k->ne[1], k->type, v->type,
-            k->data == v->data && k->nb[1] == v->nb[1], k->ne[0], v->ne[0], softcap);
+            k->data == v->data && k->nb[1] == v->nb[1], k->ne[0], v->ne[0], softcap, fa_max_q(node->op_params[5]));
 }
 
 // TODO: get the ggml_type enum here without pollution
@@ -1397,11 +1402,12 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
     // One K/V head and few query rows: the rows in view, on a grid of threads (see fa_grid_run). Every thread
     // finds the same rows and the same grid, so they all take this way or none does. It is also the only way that
     // reads K in two parts that were not put together: when it cannot, the caller is told so.
-    const bool grid = neq3 == 1 && nek3 == 1 && nev3 == 1 && nek2 == 1 && nev2 == 1 && neq1 < k_fa_seen_max_q &&
+    const int  max_q = fa_max_q(progress ? progress->draft : 0);
+    const bool grid = neq3 == 1 && nek3 == 1 && nev3 == 1 && nek2 == 1 && nev2 == 1 && neq1 < max_q &&
         iqk_fa_skip_masked() && are_kv_types_supported(ggml_type(int_type_k_in), ggml_type(int_type_v));
     // A batch of tokens, one K/V head in f16, K and V the same rows, a list of rows per token: through the tiles of AMX
     // when asked for (GGML_AMX_ATTN=1), also with the rows in two parts. Every thread gets the same answer here.
-    const bool tiles = fa_tiles(indexer, neq3, nek3, nev3, nek2, neq1, nek1, int_type_k_in, int_type_v, k == v && stride_k == stride_v, Dk, Dv, softcap);
+    const bool tiles = fa_tiles(indexer, neq3, nek3, nev3, nek2, neq1, nek1, int_type_k_in, int_type_v, k == v && stride_k == stride_v, Dk, Dv, softcap, max_q);
     if (rows_fn && !tiles) GGML_ABORT("the rows of the attention are to be changed on the way, but it does not go through the tiles");
     if (two_parts && !grid && !tiles) return false;
     struct batch_timer {
@@ -1409,7 +1415,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
         uint64_t  t0;
         batch_timer(fa_stat * stat) : stat(stat), t0(stat ? fa_now_ns() : 0) {}
         ~batch_timer() { if (stat) stat->add(fa_now_ns() - t0); }
-    } timer(ith == 0 && neq1 >= k_fa_seen_max_q ? &fa_batch_stats[tiles ? k_fa_batch_tiles : k_fa_batch_other] : nullptr);
+    } timer(ith == 0 && neq1 >= max_q ? &fa_batch_stats[tiles ? k_fa_batch_tiles : k_fa_batch_other] : nullptr);
     if (grid) {
         fa_grid_args a = { int_type_k_in, int_type_v, Dk, Dv, neq1, neq2, 0, nbq2, stride_q, ne1, nb1,
             (const char *)q, (const float *)sinks, scale, softcap, qkv, (char *)work_buffer_in,
@@ -1428,7 +1434,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
             const uint64_t t0 = ith == 0 ? fa_now_ns() : 0;
             a.mask_stride = stride_m;
             fa_plan plan;
-            const bool planned = progress && progress->slots && fa_plan_make(plan, int_type_k_in, int_type_v, w.R, w.listed, w.n_first, w.n_blocks(), indexer, (const char *)mask, stride_m,
+            const bool planned = progress && progress->slots && progress->node && fa_plan_make(plan, int_type_k_in, int_type_v, w.R, w.listed, w.n_first, w.n_blocks(), indexer, (const char *)mask, stride_m,
                     row_size_k, rows.k_is_v(), Dk, Dv, neq1, neq2, nek1, ith, nth);
             const bool ok = planned ? w.listed ?
                 iqk_fa_listed_rows(a, plan, *progress, indexer, rows, row_size_k, row_size_v, (const char *)mask, stride_m) :

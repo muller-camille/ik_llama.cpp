@@ -1,8 +1,7 @@
-since: rhel8-b5500
+since: rhel8-b5501
 
-Three changes for reading a prompt. The same tokens as before with the same settings. Not measured yet.
+Two changes that give the same tokens as before with the same settings, and one on request. Not measured yet.
 
-- **The inputs of the experts are asked for ahead** (`GGML_AMX_TOKENS_AHEAD=0` goes back). An expert reads the tokens that picked it, which lie anywhere among those of the batch, 8 of them side by side. With `GGML_AMX_EXPERTS_BF16=1` that was 20% of the time of the experts, over four times as long as in 8 bits for twice the bytes. The same for the other matrix products of a batch. The work space of the graphs is in pages of 2 MB.
-- **The indexer goes through its keys once for all the tokens of a thread** (`GGML_INDEXER_ONE_PASS=0` goes back) instead of 4 to 5 times, and keeps the rows that can still be chosen instead of every score. The same rows in the same order.
-- **The experts are chosen with Intel AMX** (`GGML_MOE_SCORES=0` goes back): the 384 scores of a token to within a bound, then exactly for those that can be among the 6 chosen. The same experts and weights bit for bit.
-- `llama-amx-bench` compares the three with what was there before, and has the work space in large pages, as the server.
+- **On request, passages that the model writes a second time are proposed 7 to 15 tokens at a time** (`PASSAGES=15` in `~/.deepseek.conf` or in front of `deepseek.sh`): a file sent back with a few lines changed, a name, a path, the result of a tool. Everywhere else the drafter proposes, as before. The model still verifies every token; the text can differ in some words, as between an answer with and without a drafter. `VARS=PASSAGES=15 ./profil.sh` measures it on a file that the model writes again with a name changed, and after a short question, where nothing repeats.
+- **The threads meet less often in a draft** (`GGML_DRAFT_JOIN=0` goes back): the sum of the experts, the shared expert and the hyper-connections in one operation, the norms by slices, the rotation inside the attention, one copy less.
+- **In a prompt batch, threads that are done early take tokens from the others** (`GGML_AMX_MUL_SHARE=0` goes back) in `attn_q_b` and `ffn_down_shexp`, where they waited up to 22% of the time.

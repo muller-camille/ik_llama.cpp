@@ -243,6 +243,7 @@ static void usual_ways() {
     iqk_amx_expert_kernel(-1);
     iqk_amx_mul_mode(-1);
     iqk_amx_mul_blocks(0, 0);
+    iqk_amx_mul_share_enable(-1);
 }
 
 static ggml_tensor * tensor(ggml_context * ctx, arena & mem, ggml_type type, int64_t n0, int64_t n1, int64_t n2 = 1) {
@@ -330,14 +331,15 @@ static void matrix(const char * name, int n, int n_rows, int n_groups) {
         graphs.push_back(graph_of(ctx, node, result));
     }
     const auto with = [] (int mode, long w_bytes, int depth) {
-        return [=] { at_hand(true, 0); iqk_amx_mul_mode(mode); iqk_amx_mul_blocks(w_bytes, depth); };
+        return [=] { at_hand(true, 0); iqk_amx_mul_mode(mode); iqk_amx_mul_blocks(w_bytes, depth); iqk_amx_mul_share_enable(1); };
     };
     std::vector<way> ways;
-    add_at_hand(ways, [] { iqk_amx_mul_mode(2); iqk_amx_mul_blocks(0, 0); });
+    add_at_hand(ways, [] { iqk_amx_mul_mode(2); iqk_amx_mul_blocks(0, 0); iqk_amx_mul_share_enable(1); });
     ways.push_back({ "256 columns at a time, 1.5 MB of weights in the L2 cache", with(2, 3L << 19, 8) });
     ways.push_back({ "512 columns, 1.5 MB",                                      with(2, 3L << 19, 16) });
     ways.push_back({ "256 columns, 1.75 MB",                                     with(2, 7L << 18, 8) });
-    ways.push_back({ "512 columns, 1.75 MB",                                     with(2, 7L << 18, 16) });
+    ways.push_back({ "every thread its part and no more, as up to rhel8-b5501 (GGML_AMX_MUL_SHARE=0)",
+        [] { at_hand(true, 0); iqk_amx_mul_mode(2); iqk_amx_mul_blocks(0, 0); iqk_amx_mul_share_enable(0); } });
     if (check) ways.push_back({ "by rows, as up to rhel8-b5485",                 with(0, 0, 0) });
     ways.push_back({ "without AMX", [] { iqk_amx_enable(0); }, false });
     compare(name, graphs, ways, node);

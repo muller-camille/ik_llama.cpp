@@ -265,7 +265,7 @@ void iqk_hc_proj_parts(int ne0, int first, int last, int64_t T, const char * fn,
         double * part, float * sum, const struct iqk_hc_streams * make) {
     constexpr int S = 4, M = k_rows;
     const int n = last - first, n64 = n & ~63, n_left = n - n64;
-    for (int64_t t = 0; t < T*(M + 1); ++t) part[t] = 0.0;
+    for (int64_t t = 0; t < T*(M + 2); ++t) part[t] = 0.0;
     if (n <= 0) return;
     // The weights of the thread are 24 short runs per stream, which no hardware prefetcher follows: those of a stream are
     // asked for while the one before it is computed.
@@ -287,6 +287,7 @@ void iqk_hc_proj_parts(int ne0, int first, int last, int64_t T, const char * fn,
         } else if (sum) {
             collapse(ne0, first, last, S, xt, pt, st);
         }
+        if (sum) part[t*(M + 2) + M + 1] = sum_sq_16(n, st + first);
     }
     // The last columns, fewer than 64 for each stream, are added one after the other. By rows that is a chain of up to 48
     // additions for each of them; here one column gives its product to all the rows at once, in the same order.
@@ -302,7 +303,7 @@ void iqk_hc_proj_parts(int ne0, int first, int last, int64_t T, const char * fn,
         }
         for (int64_t t = 0; t < T; ++t) {
             const float * xs = x + ((size_t)t*S + s)*ne0 + first;
-            double      * pt = part + t*(M + 1);
+            double      * pt = part + t*(M + 2);
             alignas(64) float d[M];
             for (int m = 0; m < M; m += 6) {
                 dots_6(n64, weights(s, m), fn_nb1, xs, d + m);

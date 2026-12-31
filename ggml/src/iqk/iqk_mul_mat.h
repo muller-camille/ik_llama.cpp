@@ -89,6 +89,9 @@ IQK_API int  iqk_share_unit_rows(long Nx, long Ny, long ne00, int typeA, int typ
 IQK_API void iqk_share_open(void * slots, int ith, uint32_t id, uint32_t first, uint32_t end);
 IQK_API int  iqk_share_take(void * slots, int ith, int want, uint32_t * first);
 IQK_API int  iqk_share_steal(void * slots, int from, int want, uint32_t * id, uint32_t * first);
+// how many units thread `from` has left, at this moment; and iqk_share_steal() with units of one block, of `block` units each
+IQK_API int  iqk_share_left(void * slots, int from);
+IQK_API int  iqk_share_steal_within(void * slots, int from, int want, int block, uint32_t * id, uint32_t * first);
 IQK_API bool iqk_moe_fused_up_gate_rows(long first_row, long n_rows, long run_end_row, int goes_on,
         long Ny, long ne00, int ne11, int unary_op,
         int typeA, const void * Aup, const void * Agate, long strideA,
@@ -133,9 +136,12 @@ struct iqk_fa_two_parts {
 // all of it (see "The plan" in iqk_flash_attn.cpp): one slot of IQK_PROGRESS_SLOT_SIZE bytes per thread, all zero before the
 // graph, holding a 64-bit value that only grows. node: larger than for the nodes before it in the graph, and not 0.
 #define IQK_PROGRESS_SLOT_SIZE 128
+struct iqk_fa_rows;
 struct iqk_fa_progress {
     void   * slots;
     uint32_t node;
+    struct iqk_fa_rows * rows;   // NULL, or what is to be done to each result once it is put together (its member few says if it was)
+    int draft;                   // ggml_flash_attn_ext_set_draft()
 };
 // -1: as GGML_FA_PLAN says (0: without the plan, n > 1: as if the threads were spread over n NUMA nodes); for the tests
 IQK_API void iqk_fa_plan_enable(int mode);
@@ -198,7 +204,7 @@ IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float max_bias,
                             // not NULL, only where iqk_fa_through_tiles() is true: what is done to the rows of a token before
                             // and after (iqk_amx.h)
                             const struct iqk_fa_rows * rows,
-                            const struct iqk_fa_progress * progress);  // NULL: the threads wait at the barrier
+                            const struct iqk_fa_progress * progress);  // NULL, or no slots: the threads wait at the barrier
 
 // Whether iqk_flash_attn_noalibi() computes this attention through the tiles of AMX, each token by itself from its query rows to
 // its result. The same for all the threads.

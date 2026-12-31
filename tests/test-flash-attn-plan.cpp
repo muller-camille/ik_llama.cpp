@@ -2,7 +2,7 @@
 // that it replaces: every bit has to be the same, for every number of threads, with the threads on one node or as if they
 // were on two, for rows in view by the mask, with it and a list, or with lists that do not name the same rows.
 //
-//   test-flash-attn-plan [part of 4]     without a number: all of them
+//   test-flash-attn-plan [part of 4]     without a number: all of them; up to 16 tokens, a long draft
 //
 // GGML_FA_ROW_GROUPS=<n> gives the nodes n ranges of rows: with 2 and more they go by the plan when the threads can be shared out so.
 
@@ -26,7 +26,7 @@ enum { BY_MASK, LISTS, LISTS_AND_MASK, UNEVEN_LISTS, N_KINDS };
 static const char * const k_kinds[N_KINDS] = { "by the mask", "lists", "lists and mask", "uneven lists" };
 
 static int  n_graphs = 0, n_fail = 0;
-static long n_values = 0, n_other = 0, n_sign = 0;
+static long n_values = 0, n_other = 0, n_sign = 0, n_long = 0;   // n_long: nodes of long drafts that went by the plan
 
 static void test(const shape & s, int kind, int n_tok, int n_kv, bool sinks, bool two_parts) {
     ggml_init_params ip = { (size_t) 96 << 20, nullptr, false };
@@ -92,6 +92,10 @@ static void test(const shape & s, int kind, int n_tok, int n_kv, bool sinks, boo
     y2->src[5] = list;
     if (two_parts) ggml_flash_attn_ext_lazy_kv(y2);
     ggml_cgraph * gf = ggml_new_graph(ctx);
+    if (n_tok >= 8) { // a long draft: without this it would go the way of a batch
+        ggml_flash_attn_ext_set_draft(y);
+        ggml_flash_attn_ext_set_draft(y2);
+    }
     ggml_build_forward_expand(gf, y);
     ggml_build_forward_expand(gf, y2);
 
@@ -102,11 +106,13 @@ static void test(const shape & s, int kind, int n_tok, int n_kv, bool sinks, boo
         std::vector<float> ref[2];
         for (int mode : { 0, 1, 2 }) {
             iqk_fa_plan_enable(mode);
+            const long before = iqk_fa_plan_nodes();
             // nothing may count on what was there before
             memset(work.data(), 0xff, work.size());
             memset(y->data, 0xff, ggml_nbytes(y));
             memset(y2->data, 0xff, ggml_nbytes(y2));
             ggml_graph_compute(gf, &plan);
+            if (n_tok >= 8) n_long += iqk_fa_plan_nodes() - before;
             for (int i = 0; i < 2; ++i) {
                 const ggml_tensor * r = i ? y2 : y;
                 const float * p = (const float *) r->data;
@@ -133,7 +139,7 @@ int main(int argc, char ** argv) {
     const int part = argc > 1 ? atoi(argv[1]) : -1;
     const shape shapes[] = { { GGML_TYPE_F16, 512, 64 }, { GGML_TYPE_F16, 128, 16 }, { GGML_TYPE_F16, 64, 12 }, { GGML_TYPE_Q8_0, 64, 8 } };   // the last one: never by the plan
     int n = 0;
-    for (const auto & s : shapes) for (int kind = 0; kind < N_KINDS; ++kind) for (int n_tok : { 1, 2, 3, 5, 7 }) for (int n_kv : { 512, 2048 }) {
+    for (const auto & s : shapes) for (int kind = 0; kind < N_KINDS; ++kind) for (int n_tok : { 1, 2, 3, 5, 7, 12, 16 }) for (int n_kv : { 512, 2048 }) {
         const bool mine = part < 0 || n % 4 == part;
         const uint32_t seed = 1000 + n++;
         if (!mine) continue;
@@ -141,6 +147,7 @@ int main(int argc, char ** argv) {
         test(s, kind, n_tok, n_kv, n % 3 == 0, n % 2 == 0);
     }
     const long planned = iqk_fa_plan_nodes();
-    printf("%d of %d attentions differ (%ld of %ld values, and %ld by the sign of a zero); %ld went by the plan\n", n_fail, n_graphs, n_other, n_values, n_sign, planned);
-    return n_fail > 0 || planned < n_graphs/16 ? 1 : 0;
+    printf("%d of %d attentions differ (%ld of %ld values, and %ld by the sign of a zero); %ld went by the plan, %ld of them long drafts\n",
+        n_fail, n_graphs, n_other, n_values, n_sign, planned, n_long);
+    return n_fail > 0 || planned < n_graphs/16 || n_long == 0 ? 1 : 0;
 }

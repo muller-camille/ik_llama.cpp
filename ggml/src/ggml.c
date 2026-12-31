@@ -11637,8 +11637,33 @@ struct ggml_tensor * ggml_hc_post_inplace(
     return result;
 }
 
+// Small steps of a draft, a few tokens, that the threads do on the way instead of meeting for each of them:
+//  - the sum of the experts, the shared expert added to it, and the streams of the hyper-connections made of the result
+//    (ggml_sums_joined): three nodes in which every thread has the same slice of each token;
+//  - the norm of what goes into the next sublayer, by slices too: its sum of squares is known (ggml_norm_sum_known);
+//  - the rotation of the results of the attention, by the thread that puts a result together (ggml_attn_joined);
+//  - the copy of the result of attn_output_a: the next product reads it where it is (ggml_cont_left_out).
+// The values are the same bit for bit. GGML_DRAFT_JOIN=0 in the environment: each step by itself, as up to rhel8-b5501.
+static atomic_int ggml_draft_join_forced = -1;
+
+void ggml_draft_join_enable(int on) {
+    atomic_store_explicit(&ggml_draft_join_forced, on, memory_order_relaxed);
+}
+
+static bool ggml_draft_join_enabled(void) {
+    static int enabled = -1;
+    const int forced = atomic_load_explicit(&ggml_draft_join_forced, memory_order_relaxed);
+    if (forced >= 0) return forced != 0;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_DRAFT_JOIN");
+        enabled = !(env && strcmp(env, "0") == 0);
+    }
+    return enabled;
+}
+
 int64_t ggml_hc_proj_sum_offset(int64_t M, int64_t T) {
-    return GGML_PAD(M*T, 16); // the sum starts on a cache line of its own
+    // after the mixes comes the mean square of each sum (ggml_norm_sum_known); the sums start on a cache line of their own
+    return GGML_PAD(M*T + T, 16);
 }
 
 // GGML_HC_JOIN=0 in the environment: the streams are all written before they are read, to compare
@@ -11680,6 +11705,16 @@ struct ggml_tensor * ggml_hc_proj(
     if (x->op == GGML_OP_HC_POST && ggml_hc_join_enabled()) {
         // what x is made from has to be in memory until this node is computed: see ggml_hc_joined_proj()
         for (int i = 0; i < 4; ++i) result->src[3 + i] = x->src[i];
+        // and what the nodes before it read, see ggml_sums_joined()
+        const struct ggml_tensor * add = x->src[0];
+        if (add->op == GGML_OP_ADD && T <= 16) {   // for a batch that is 300 MB more to keep, and nothing to join
+            const struct ggml_tensor * sum = add->src[0]->op == GGML_OP_MUL_MULTI_ADD ? add->src[0] : add->src[0]->view_src;
+            if (sum && sum->op == GGML_OP_MUL_MULTI_ADD) {
+                result->src[7] = sum->src[0];
+                result->src[8] = sum->src[1];
+                result->src[9] = add->src[1];
+            }
+        }
     }
     memcpy(result->op_params, &eps, sizeof(eps));
 
@@ -11708,6 +11743,9 @@ static inline bool ggml_hc_proj_by_tokens(const struct ggml_tensor * node) {
     return node->op_params[1] != 0;
 }
 
+static int ggml_next_computed(const struct ggml_cgraph * cgraph, int i);
+static inline bool ggml_mul_multi_add_by_slices(const struct ggml_tensor * node, int nth);
+
 // The hc_proj that is the next node computed after node i, an hc_post, and reads its result: i if there is none, or none that
 // can write it on the way. It has the inputs of the hc_post among its own, so nothing was put in their place.
 static int ggml_hc_joined_proj(const struct ggml_cgraph * cgraph, int i) {
@@ -11722,6 +11760,63 @@ static int ggml_hc_joined_proj(const struct ggml_cgraph * cgraph, int i) {
         if (!proj->src[3 + k] || proj->src[3 + k] != node->src[k]) return i;
     }
     return j;
+}
+
+// Whether a and b have no byte in common, or are the same rows at the same place: what a thread writes to its slice of one is not
+// what another thread still has to read of the other.
+static bool ggml_slices_apart(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+    const char * a0 = (const char *) a->data, * b0 = (const char *) b->data;
+    if (a0 + ggml_nbytes(a) <= b0 || b0 + ggml_nbytes(b) <= a0) return true;
+    return a0 == b0 && a->ne[0] == b->ne[0] && a->nb[0] == b->nb[0] && a->nb[1] == b->nb[1] && a->ne[2] == 1 && b->ne[2] == 1;
+}
+
+struct ggml_sum_join {
+    struct ggml_tensor * add, * post, * proj;   // the nodes after the weighted sum
+    int last;                                   // proj, or the node that was asked for where there is nothing to join
+};
+
+// i: the weighted sum of the experts of a few tokens. The same for all the threads.
+static struct ggml_sum_join ggml_sums_joined(const struct ggml_cgraph * cgraph, int i, int nth) {
+    const struct ggml_sum_join none = { NULL, NULL, NULL, i };
+    const struct ggml_tensor * sum = cgraph->nodes[i];
+    if (sum->op != GGML_OP_MUL_MULTI_ADD || !ggml_draft_join_enabled() || !ggml_mul_multi_add_by_slices(sum, nth) || sum->src[2] || sum->src[3] ||
+        sum->ne[2] != 1 || sum->ne[3] != 1 || sum->ne[1] >= nth) return none;
+    struct ggml_sum_join s;
+    const int j = ggml_next_computed(cgraph, i);
+    if (j >= cgraph->n_nodes) return none;
+    s.add = cgraph->nodes[j];
+    const struct ggml_tensor * a = s.add->src[0], * b = s.add->src[1];
+    if (s.add->op != GGML_OP_ADD || s.add->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(s.add, a) || !ggml_are_same_shape(a, b) || !ggml_are_same_shape(a, sum) ||
+        a->data != sum->data || a->nb[1] != sum->nb[1] ||
+        a->nb[0] != sizeof(float) || b->nb[0] != sizeof(float) || s.add->nb[0] != sizeof(float)) return none;
+    const int k = ggml_next_computed(cgraph, j);
+    if (k >= cgraph->n_nodes || cgraph->nodes[k]->op != GGML_OP_HC_POST) return none;
+    s.post = cgraph->nodes[k];
+    const struct ggml_tensor * in = s.post->src[0];
+    if (in->data != s.add->data || !ggml_are_same_shape(in, s.add) || in->nb[1] != s.add->nb[1]) return none;
+    s.last = ggml_hc_joined_proj(cgraph, k);
+    if (s.last <= k) return none;
+    s.proj = cgraph->nodes[s.last];
+    if (ggml_hc_proj_by_tokens(s.proj)) return none;
+    // a thread may be done with all of it before another one has begun
+    const struct ggml_tensor * read[] = { sum->src[0], sum->src[1], sum, b, s.add };
+    for (int r = 0; r < 5; ++r) {
+        if (!ggml_slices_apart(s.post, read[r]) || !ggml_slices_apart(s.proj, read[r]) || (r < 4 && !ggml_slices_apart(s.add, read[r]))) return none;
+    }
+    return s;
+}
+
+// The node whose rows t the hyper-connections made on the way, if this is the norm of them: ggml_hc_proj left their mean squares
+// after its mixes. The threads then share the values of each row, which they have just written.
+static const struct ggml_tensor * ggml_norm_sum_known(const struct ggml_tensor * node, int nth) {
+    if (node->op != GGML_OP_FUSED_RMS_NORM || !node->src[1] || node->op_params[1] > 1 || nth < 2 || !ggml_draft_join_enabled()) return NULL;
+    const struct ggml_tensor * x = node->src[0], * proj = x->view_src;
+    if (!proj || proj->op != GGML_OP_HC_PROJ || !proj->src[2] || ggml_hc_proj_by_tokens(proj)) return NULL;
+    const int64_t M = proj->src[0]->ne[1], ne0 = proj->src[1]->ne[0], T = proj->src[1]->ne[2];
+    return T < nth && ne0 >= 1024 && x->view_offs == ggml_hc_proj_sum_offset(M, T)*sizeof(float) && x->type == GGML_TYPE_F32 && x->ne[0] == ne0 &&
+        x->ne[1] == T && x->ne[2] == 1 && x->ne[3] == 1 && x->nb[0] == sizeof(float) && x->nb[1] == ne0*sizeof(float) &&
+        node->src[1]->nb[0] == sizeof(float) && node->nb[0] == sizeof(float) ? proj : NULL;
 }
 
 struct ggml_tensor * ggml_mask_to_index(
@@ -12232,6 +12327,11 @@ struct ggml_tensor * ggml_flash_attn_ext(
     result->src[3] = mask;
 
     return result;
+}
+
+void ggml_flash_attn_ext_set_draft(struct ggml_tensor * a) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT && a->src[0]->ne[1] <= 16);
+    ggml_set_op_params_i32(a, 5, 1);
 }
 
 void ggml_flash_attn_ext_set_prec(
@@ -14641,6 +14741,16 @@ static inline bool ggml_mul_multi_add_by_slices(const struct ggml_tensor * node,
     return node->ne[1] < nth && a->ne[0] >= 1024 && ggml_nelements(a) >= 16384 && ggml_share_slices_enabled();
 }
 
+// the values [first, last) of every row
+static void ggml_add_slice(struct ggml_tensor * dst, int first, int last) {
+    const struct ggml_tensor * a = dst->src[0], * b = dst->src[1];
+    for (int64_t i3 = 0; i3 < dst->ne[3] && first < last; ++i3) for (int64_t i2 = 0; i2 < dst->ne[2]; ++i2) for (int64_t i1 = 0; i1 < dst->ne[1]; ++i1) {
+        ggml_vec_add_f32(last - first, (float *) ((char *) dst->data + i3*dst->nb[3] + i2*dst->nb[2] + i1*dst->nb[1]) + first,
+                (const float *) ((const char *) a->data + i3*a->nb[3] + i2*a->nb[2] + i1*a->nb[1]) + first,
+                (const float *) ((const char *) b->data + i3*b->nb[3] + i2*b->nb[2] + i1*b->nb[1]) + first);
+    }
+}
+
 static void ggml_compute_forward_add_f32(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst) {
@@ -14663,11 +14773,7 @@ static void ggml_compute_forward_add_f32(
     if (ggml_add_by_slices(dst, nth)) {
         int first, last;
         ggml_hc_slice((int)ne0, ith, nth, &first, &last);
-        for (int64_t i3 = 0; i3 < ne3 && first < last; ++i3) for (int64_t i2 = 0; i2 < ne2; ++i2) for (int64_t i1 = 0; i1 < ne1; ++i1) {
-            ggml_vec_add_f32(last - first, (float *) ((char *) dst->data + i3*nb3 + i2*nb2 + i1*nb1) + first,
-                    (const float *) ((const char *) src0->data + i3*nb03 + i2*nb02 + i1*nb01) + first,
-                    (const float *) ((const char *) src1->data + i3*nb13 + i2*nb12 + i1*nb11) + first);
-        }
+        ggml_add_slice(dst, first, last);
         return;
     }
 
@@ -19417,12 +19523,29 @@ static void ggml_compute_forward_fused_rms_norm_f32(
         return;
     }
 
+    const float * c = (float *) src1->data;
+
+    const struct ggml_tensor * proj = ggml_norm_sum_known(dst, nth);
+    if (proj) {
+        const float * means = (const float *) proj->data + proj->src[0]->ne[1]*ne01;
+        int k0, k1;
+        ggml_hc_slice((int)ne00, ith, nth, &k0, &k1);
+        for (int64_t t = 0; t < ne01; ++t) {
+            const float * x = (const float *) ((const char *) src0->data + t*nb01);
+                  float * y = (float *) ((char *) dst->data + t*nb1);
+            const float mean = means[t];
+            const float scale = 1.0f/sqrtf(mean + eps);
+            for (int j = k0; j < k1; ++j) {
+                y[j] = scale * c[j] * x[j];
+            }
+        }
+        return;
+    }
+
     int nrows = ne03*ne02*ne01;
     int nrows_per_thread = (nrows + nth - 1)/nth;
     int first = ith*nrows_per_thread;
     int last  = MIN(nrows, first + nrows_per_thread);
-
-    const float * c = (float *) src1->data;
 
     for (int ir = first; ir < last; ++ir) {
         int i03 = ir/(ne01*ne02);
@@ -20000,10 +20123,12 @@ static void ggml_mul_mat_groups_share_run(const struct ggml_compute_params * par
 #define GGML_PREPARE_VALUES 512
 
 // y16: NULL, or where the same values go as bf16, for the experts that take them so (iqk_moe_wants_bf16)
+// pieces: NULL, or the permuted tensor that x would be the copy of: the pieces of a row of x are where it says (ggml_cont_left_out)
 static void ggml_prepare_rows(ggml_from_float_t from_float, enum ggml_type to, const struct ggml_tensor * x, char * y, size_t row_size, int ith, int nth,
-        char * y16, size_t row_size16) {
+        char * y16, size_t row_size16, const struct ggml_tensor * pieces) {
     const int64_t n = x->ne[0], ne1 = x->ne[1], ne2 = x->ne[2], n_rows = ggml_nrows(x);
     const bool parts = to == GGML_TYPE_Q8_2_X4 && n_rows < nth && n >= 2*GGML_PREPARE_VALUES;
+    GGML_ASSERT(!pieces || parts);
     const int64_t per_row = parts ? n/GGML_PREPARE_VALUES : 1;       // the last part of a row has what is over, too
     const int64_t n_parts = n_rows*per_row;
     // whole rows: as many for every thread as the threads that take them up expect, see iqk_amx_token_order
@@ -20012,7 +20137,9 @@ static void ggml_prepare_rows(ggml_from_float_t from_float, enum ggml_type to, c
     for (int64_t p = first; p < last; ++p) {
         const int64_t r = p/per_row, i = p - r*per_row, c = i*GGML_PREPARE_VALUES;
         const int64_t i3 = r/(ne1*ne2), i2 = (r - i3*ne1*ne2)/ne1, i1 = r - i3*ne1*ne2 - i2*ne1;
-        const float * from = (const float *)((const char *)x->data + i3*x->nb[3] + i2*x->nb[2] + i1*x->nb[1]) + c;
+        const float * from = pieces ?
+            (const float *)((const char *)pieces->data + i1*pieces->nb[2] + c/pieces->ne[0]*pieces->nb[1]) + c%pieces->ne[0] :
+            (const float *)((const char *)x->data + i3*x->nb[3] + i2*x->nb[2] + i1*x->nb[1]) + c;
         const int64_t count = i + 1 < per_row ? GGML_PREPARE_VALUES : n - c;
         from_float(from, y + r*row_size + (c > 0 ? ggml_row_size(to, c) : 0), count);
 #if GGML_USE_IQK_MULMAT
@@ -20088,6 +20215,34 @@ static bool ggml_cont_results16_fits(const struct ggml_tensor * dst) {
     return x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && x->ne[3] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1 &&
         x->ne[0]*x->ne[1] == dst->ne[0] && x->ne[2] == dst->ne[1] && x->ne[0] % 32 == 0 && dst->nb[1] == dst->ne[0]*sizeof(float) &&
         dst->data != x->data;
+}
+
+// Node i, a copy of the same kind for a few tokens: whether it is not made, because the product that comes next, its only reader,
+// turns the values into what its kernels read from where they are (ggml_prepare_rows). All the threads are done with that before
+// one of them writes a result, which may lie where the values were.
+static bool ggml_cont_left_out(const struct ggml_cgraph * cgraph, int i, int nth) {
+#if GGML_USE_IQK_MULMAT
+    const struct ggml_tensor * y = cgraph->nodes[i];
+    if (y->op != GGML_OP_CONT || !(y->flags & GGML_TENSOR_FLAG_READ_ONCE) || (y->flags & GGML_TENSOR_FLAG_OUTPUT) || y->type != GGML_TYPE_F32 ||
+        y->ne[1] >= nth || y->ne[0] < 2*GGML_PREPARE_VALUES || y->ne[0] % GGML_PREPARE_VALUES != 0 || !ggml_cont_results16_fits(y) ||
+        y->src[0]->ne[0] % GGML_PREPARE_VALUES != 0 || !ggml_draft_join_enabled()) return false;
+    const int j = ggml_next_computed(cgraph, i);
+    if (j >= cgraph->n_nodes) return false;
+    const struct ggml_tensor * m = cgraph->nodes[j];
+    return m->op == GGML_OP_MUL_MAT && m->src[1] == y && m->src[0]->type == GGML_TYPE_Q8_0_R8 && m->type == GGML_TYPE_F32 &&
+        ggml_mul_mat_vec_dot_type(m->src[0], y->ne[1], GGML_OP_MUL_MAT) == GGML_TYPE_Q8_2_X4;
+#else
+    UNUSED(cgraph); UNUSED(i); UNUSED(nth);
+    return false;
+#endif
+}
+
+// for the product that is node i: what the copy that was left out right before it would have been made of, or NULL
+static const struct ggml_tensor * ggml_pieces_of(const struct ggml_cgraph * cgraph, int i, int nth) {
+    if (!cgraph) return NULL;
+    int j = i - 1;
+    while (j >= 0 && ggml_is_noop(cgraph->nodes[j])) --j;
+    return j >= 0 && cgraph->nodes[j] == cgraph->nodes[i]->src[1] && ggml_cont_left_out(cgraph, j, nth) ? cgraph->nodes[j]->src[0] : NULL;
 }
 
 static void ggml_compute_forward_cont_results16(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
@@ -20197,7 +20352,7 @@ static int ggml_compute_forward_mul_mat(
         if (ready) {
         } else if (src1->type == GGML_TYPE_F32 && vec_dot_type == GGML_TYPE_Q8_2_X4) {
             done = true;
-            ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, NULL, 0);
+            ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, NULL, 0, ggml_pieces_of(cgraph, node_n, nth));
         } else {
             done = true;
             char * work_buffer = wdata;// + ne13*nbw3 + ith*ne10*sizeof(float);
@@ -20619,7 +20774,7 @@ static void ggml_compute_forward_mul_mat_id(
         assert(params->wsize >= nbw1*ne11*ne12*ne13);
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
 
-        ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, wdata16, row_size16);
+        ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, wdata16, row_size16, NULL);
     }
 
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id)*ne12 + (i1)]
@@ -21035,7 +21190,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
         assert(params->wsize >= nbw1*ne11*ne12*ne13);
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
 
-        ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, wdata16, row_size16);
+        ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, wdata16, row_size16, NULL);
     }
 
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id)*ne12 + (i1)]
@@ -21345,7 +21500,7 @@ static void ggml_compute_forward_mul_mat_up_gate(
     assert(params->wsize >= nbw1*ne11*ne12*ne13);
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
 
-    ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, NULL, 0);
+    ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, NULL, 0, NULL);
 
     // For a few tokens the weights come from memory, and not at the same speed for every thread at every
     // moment: the threads take rows from each other as for the other matrices (see ggml_mul_mat_share_init).
@@ -25777,7 +25932,7 @@ static void ggml_compute_forward_grouped_topk(
 static void ggml_compute_forward_flash_attn_ext_f16(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst,
-        const struct iqk_fa_rows * rows) {
+        struct iqk_fa_rows * rows) {
 
     const struct ggml_tensor * q     = dst->src[0];
     const struct ggml_tensor * k     = dst->src[1];
@@ -25873,7 +26028,10 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         two_parts.k1      = k_cat->src[1]->data;
         two_parts.stride1 = (long)k_cat->src[1]->nb[2];
     }
-    const struct iqk_fa_progress progress = { params->shared->progress, params->node };
+    // for a few tokens the rows are changed only if the threads go by the plan
+    struct iqk_fa_rows * few = rows && rows->few ? rows : NULL;
+    const struct iqk_fa_progress progress = { params->shared->progress, params->node, few, dst->op_params[5] };
+    if (few) rows = NULL;
     for (int attempt = 0; attempt < (k_cat != NULL ? 2 : 1); ++attempt) {
         const bool through = k_cat != NULL && attempt == 0;
         if (use_iqk_fa && iqk_flash_attn_noalibi(q->type, mask ? mask->type : GGML_TYPE_F16, max_bias,
@@ -25886,7 +26044,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
                     q->data, k->data, v->data, mask ? mask->data : NULL, sinks ? sinks->data : NULL,
                     scale, softcap, (float *)dst->data,
                     params->wdata, (barrier_t)ggml_barrier, (void *)params->shared, ith, nth, dst->op_params[4],
-                    dst->src[5], through ? &two_parts : NULL, rows, progress.slots && progress.node ? &progress : NULL)) return;
+                    dst->src[5], through ? &two_parts : NULL, rows, &progress)) return;
         if (through) {
             ggml_compute_forward_concat_now(params, k_cat);
             ggml_barrier(params->shared);
@@ -26097,7 +26255,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 static void ggml_compute_forward_flash_attn_ext(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst,
-        const struct iqk_fa_rows * rows) {
+        struct iqk_fa_rows * rows) {
     switch (dst->op_params[3]) {
         case GGML_PREC_DEFAULT:
         case GGML_PREC_F32:
@@ -26121,6 +26279,8 @@ struct ggml_attn_join {
     struct ggml_tensor * rope, * fa, * back;   // rope or back can be NULL
     int last;                                  // the last of these nodes; the one that was asked for where there is nothing to join
     const struct ggml_tensor * reader;         // the product that takes the results as bf16, or NULL (ggml_results16_reader)
+    bool few;                                  // a few tokens, not through the tiles: the results are rotated back if they are put
+                                               // together one by one (fa_plan_run in iqk_flash_attn.cpp), else by the node that does it
 };
 
 // Whether a rope node in place changes the rows of all the tokens and heads that are at data, and does not read its positions
@@ -26140,15 +26300,25 @@ static struct ggml_attn_join ggml_attn_joined(const struct ggml_cgraph * cgraph,
         const char * env = getenv("GGML_ROPE_JOIN");
         enabled = !(env && strcmp(env, "0") == 0);
     }
-    const struct ggml_attn_join none = { NULL, NULL, NULL, i, NULL };
+    const struct ggml_attn_join none = { NULL, NULL, NULL, i, NULL, false };
     struct ggml_tensor * node = cgraph->nodes[i];
     if (!enabled || (node->op != GGML_OP_ROPE && node->op != GGML_OP_FLASH_ATTN_EXT)) return none;
     const int j = node->op == GGML_OP_ROPE ? ggml_next_computed(cgraph, i) : i;
     if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_FLASH_ATTN_EXT) return none;
-    struct ggml_attn_join a = { j > i ? node : NULL, cgraph->nodes[j], NULL, j, NULL };
+    struct ggml_attn_join a = { j > i ? node : NULL, cgraph->nodes[j], NULL, j, NULL, false };
 #if GGML_USE_IQK_MULMAT
     const struct ggml_tensor * q = a.fa->src[0], * fa = a.fa;
-    if (!iqk_fa_through_tiles(fa)) return none;
+    if (!iqk_fa_through_tiles(fa)) {
+        // only the way back: the queries of a head are read by several threads. From 8 tokens on that are not a draft it is a batch.
+        if (a.rope || q->ne[1] >= (fa->op_params[5] ? 17 : 8) || !ggml_draft_join_enabled()) return none;
+        const int k = ggml_next_computed(cgraph, j);
+        if (k >= cgraph->n_nodes || cgraph->nodes[k]->op != GGML_OP_ROPE_BACK ||
+            !ggml_attn_rope_fits(cgraph->nodes[k], fa, fa->data, fa->ne[0], fa->ne[1], fa->ne[2], fa->nb[1], fa->nb[2])) return none;
+        a.back = cgraph->nodes[k];
+        a.last = k;
+        a.few  = true;
+        return a;
+    }
     if (a.rope && !ggml_attn_rope_fits(a.rope, fa, q->data, q->ne[0], q->ne[2], q->ne[1], q->nb[2], q->nb[1])) return none;
     const int k = ggml_next_computed(cgraph, j);
     if (k < cgraph->n_nodes && cgraph->nodes[k]->op == GGML_OP_ROPE_BACK &&
@@ -26185,10 +26355,32 @@ int ggml_graph_n_results16(const struct ggml_cgraph * cgraph) {
     return n;
 }
 
+int ggml_graph_n_draft_joined(const struct ggml_cgraph * cgraph, int n_threads) {
+    int n = 0;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const struct ggml_attn_join a = ggml_attn_joined(cgraph, i);
+        const struct ggml_sum_join  s = ggml_sums_joined(cgraph, i, n_threads);
+        n += (a.last > i && a.few) + 3*(s.last > i) + (ggml_norm_sum_known(cgraph->nodes[i], n_threads) != NULL) + ggml_cont_left_out(cgraph, i, n_threads);
+        i = MAX(i, MAX(s.last, a.last));
+    }
+    return n;
+}
+
 static void ggml_compute_forward_attn_joined(const struct ggml_compute_params * params, const struct ggml_attn_join * a) {
 #if GGML_USE_IQK_MULMAT
     struct ggml_rope_rows before, after;
-    struct iqk_fa_rows rows = { NULL, NULL, &before, &after, a->reader != NULL };
+    struct iqk_fa_rows rows = { NULL, NULL, &before, &after, a->reader != NULL, 0 };
+    if (a->few) {
+        // all the threads find the same: whether the results are rotated back when the node is done
+        if (ggml_rope_rows_init(&after, a->back)) rows.after = ggml_rope_rows_apply;
+        rows.few = 1;
+        ggml_compute_forward_flash_attn_ext(params, a->fa, &rows);
+        if (rows.few != 2) {
+            ggml_barrier(params->shared);
+            ggml_compute_forward_rope_back(params, a->back);
+        }
+        return;
+    }
     if (a->reader && params->ith == 0) params->shared->results16 = a->reader;
     if (a->rope && ggml_rope_rows_init(&before, a->rope)) rows.before = ggml_rope_rows_apply;
     if (a->back && ggml_rope_rows_init(&after,  a->back)) rows.after  = ggml_rope_rows_apply;
@@ -27792,10 +27984,10 @@ static void ggml_compute_forward_hc_pre(
 
 // ggml_compute_forward_hc_proj
 
-// What a thread finds for one token: M partial products and the partial sum of squares, as doubles. The
-// values of a thread end a cache line before those of the next one.
+// What a thread finds for one token: M partial products, the partial sum of squares, and that of the collapsed streams,
+// as doubles. The values of a thread end a cache line before those of the next one.
 static inline size_t ggml_hc_proj_part_size(int64_t M, int64_t T) {
-    return GGML_PAD((size_t)T*(M + 1), 8) + 8;
+    return GGML_PAD((size_t)T*(M + 2), 8) + 8;
 }
 
 // mixes = fn * rms_norm(x) is computed as (fn * x) * scale, so that the normalized streams are never written.
@@ -27857,7 +28049,7 @@ static void ggml_compute_forward_hc_proj_f32(
     GGML_ASSERT(!post);
     const int n = last - first;
     if (n <= 0) {
-        memset(part, 0, T*(M + 1)*sizeof(double));
+        memset(part, 0, T*(M + 2)*sizeof(double));
         return;
     }
 
@@ -27881,12 +28073,12 @@ static void ggml_compute_forward_hc_proj_f32(
         GGML_HC_PROJ_PREFETCH(k);
     }
 
-    memset(part, 0, T*(M + 1)*sizeof(double));
+    memset(part, 0, T*(M + 2)*sizeof(double));
 
     for (int s = 0; s < S; ++s) {
         const float * xs = (const float *)((const char *)x->data + s*x->nb[1]) + first; // of token 0
         for (int64_t t = 0; t < T; ++t) {
-            part[t*(M + 1) + M] += ggml_vec_sum_sq_f32(n, (const float *)((const char *)xs + t*x->nb[2]));
+            part[t*(M + 2) + M] += ggml_vec_sum_sq_f32(n, (const float *)((const char *)xs + t*x->nb[2]));
         }
         for (int m = 0; m < M; ++m) {
             const int k = s*M + m;
@@ -27898,7 +28090,7 @@ static void ggml_compute_forward_hc_proj_f32(
             for (int64_t t = 0; t < T; ++t) {
                 float d;
                 ggml_vec_dot_f32(n, &d, 0, wr, 0, (const float *)((const char *)xs + t*x->nb[2]), 0, 1);
-                part[t*(M + 1) + m] += (double)d;
+                part[t*(M + 2) + m] += (double)d;
             }
         }
     }
@@ -27921,8 +28113,20 @@ static void ggml_compute_forward_hc_proj_f32(
                     for (int k = 0; k < n; ++k) y[k] += xs[k] * ps;
                 }
             }
+            part[t*(M + 2) + M + 1] = ggml_vec_sum_sq_f32(n, y);
         }
     }
+}
+
+// The mean square of a row, as the norm of the row computes it, from its sum of squares added up in another order. Both sums are
+// of positive doubles, less than n roundings away from the exact one: unless a border between two floats lies in between,
+// they give the same float. Where one does, the sum is computed as the norm does it.
+static float ggml_mean_square(double sum, int64_t n, const float * x) {
+    const double off = sum*(2.0*n*DBL_EPSILON);
+    const float  a = (sum - off)/n, b = (sum + off)/n;
+    if (a == b) return a;
+    const ggml_float exact = ggml_vec_sum_sq_f32(n, x);
+    return exact/n;
 }
 
 // thread 0 alone, when every thread is done with the node: params->nth is the number of threads that were
@@ -27943,14 +28147,16 @@ static void ggml_compute_forward_hc_proj_tail(
     const size_t part_size = ggml_hc_proj_part_size(M, T);
     const double * part = (const double *)params->wdata;
 
+    const int64_t ne0 = x->ne[0];
+    const float * sum = dst->src[2] ? (const float *)dst->data + ggml_hc_proj_sum_offset(M, T) : NULL;
     for (int64_t t = 0; t < T; ++t) {
-        double acc[65];
-        for (int m = 0; m <= M; ++m) {
+        double acc[66];
+        for (int m = 0; m <= M + 1; ++m) {
             acc[m] = 0.0;
         }
         for (int ith = 0; ith < params->nth; ++ith) {
-            const double * pt = part + ith*part_size + t*(M + 1);
-            for (int m = 0; m <= M; ++m) {
+            const double * pt = part + ith*part_size + t*(M + 2);
+            for (int m = 0; m <= M + 1; ++m) {
                 acc[m] += pt[m];
             }
         }
@@ -27960,6 +28166,9 @@ static void ggml_compute_forward_hc_proj_tail(
         float * y = (float *)dst->data + t*M;
         for (int m = 0; m < M; ++m) {
             y[m] = (float)(acc[m]*(double)scale);
+        }
+        if (sum) {
+            ((float *)dst->data)[M*T + t] = ggml_mean_square(acc[M + 1], ne0, sum + t*ne0);
         }
     }
 }
@@ -27975,6 +28184,20 @@ static void ggml_compute_forward_hc_proj(
         default:
             GGML_ABORT("fatal error");
     }
+}
+
+// the slice of this thread of the four nodes, one after the other
+static void ggml_compute_forward_sums_joined(const struct ggml_compute_params * params, struct ggml_tensor * sum, const struct ggml_sum_join * s) {
+#if GGML_USE_IQK_MULMAT
+    int first, last;
+    ggml_hc_slice((int)sum->ne[0], params->ith, params->nth, &first, &last);
+    iqk_mul_multi_add_slice(sum, first, last);
+    ggml_add_slice(s->add, first, last);
+    ggml_compute_forward_hc_proj(params, s->proj, s->post);
+#else
+    UNUSED(params); UNUSED(sum); UNUSED(s);
+    GGML_ABORT("fatal error");
+#endif
 }
 
 static void ggml_compute_forward_visible_mask(const struct ggml_compute_params * params,
@@ -30219,6 +30442,11 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_MUL_MULTI_ADD:
             {
+                const struct ggml_sum_join join = ggml_sums_joined(cgraph, i, params->nth);
+                if (join.last > i && params->nth == params->shared->n_threads) {
+                    ggml_compute_forward_sums_joined(params, tensor, &join);
+                    return join.last;
+                }
                 if (ggml_mul_multi_add_by_slices(tensor, params->nth)) {
                     int first, last;
                     ggml_hc_slice((int)tensor->ne[0], params->ith, params->nth, &first, &last);
@@ -33158,9 +33386,10 @@ static struct ggml_prof_group * ggml_prof_begin(const struct ggml_cgraph * cgrap
         if (g->op && g->label && g->n_run && g->bytes && g->start_ns && g->time) {
             for (int i = 0; i < n_nodes; ++i) {
                 g->op[i]    = (uint16_t)cgraph->nodes[i]->op;
-                const int j = ggml_hc_joined_proj(cgraph, i);
+                const struct ggml_sum_join s = ggml_sums_joined(cgraph, i, n_threads);
+                const int j = s.last > i ? s.last : ggml_hc_joined_proj(cgraph, i);
                 const struct ggml_attn_join a = ggml_attn_joined(cgraph, i);
-                g->label[i] = (uint16_t)(a.last == i ? ggml_prof_label(cgraph->nodes[j], j > i ? "+ HC_PROJ " : "") :
+                g->label[i] = (uint16_t)(a.last == i ? ggml_prof_label(cgraph->nodes[j], s.last > i ? "+ ADD + HC_POST + HC_PROJ " : j > i ? "+ HC_PROJ " : "") :
                     ggml_prof_label(a.fa, !a.rope ? "+ ROPE_BACK " : a.back ? "+ FLASH_ATTN_EXT + ROPE_BACK " : "+ FLASH_ATTN_EXT "));
             }
             if (g_prof_n_groups++ == 0) {
@@ -33424,7 +33653,7 @@ static inline bool ggml_node_is_serial(const struct ggml_tensor * node, int nth)
             return ggml_nelements(node) <= 32768;
         case GGML_OP_RMS_NORM:
         case GGML_OP_FUSED_RMS_NORM:
-            return ggml_nelements(node) <= 32768 && !ggml_norm_by_rows(node, nth);
+            return ggml_nelements(node) <= 32768 && !ggml_norm_by_rows(node, nth) && !ggml_norm_sum_known(node, nth);
         case GGML_OP_HC_POST:
             // Not the 20480 values of the streams of a DeepSeek-V4 token: when their turn comes they are in no
             // cache any more, and one thread waits for the memory much longer than 32 threads do.
@@ -33763,6 +33992,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
         if (ggml_is_noop(node)) continue;
+        if (node->op == GGML_OP_CONT && ggml_cont_left_out(cgraph, node_n, params.nth)) continue;
 
         if (serial_nodes && ggml_node_is_serial(node, params.nth)) {
             if (state->ith == 0) {
@@ -33830,12 +34060,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             prof_t = prof_t2;
             if (state->ith == 0) {
                 prof->n_run[prof_node]++;
-                prof->bytes[prof_node] += ggml_prof_weight_bytes(node->op == GGML_OP_HC_POST ? cgraph->nodes[node_n] : node);
+                prof->bytes[prof_node] += ggml_prof_weight_bytes(node->op == GGML_OP_HC_POST || node->op == GGML_OP_MUL_MULTI_ADD ? cgraph->nodes[node_n] : node);
             }
         }
 
-        // the hc_proj that was computed here, by itself or with the hc_post before it
-        struct ggml_tensor * proj = node->op == GGML_OP_HC_POST ? cgraph->nodes[node_n] : node;
+        // the hc_proj that was computed here, by itself or with the hc_post, and the sums, before it
+        struct ggml_tensor * proj = node->op == GGML_OP_HC_POST || node->op == GGML_OP_MUL_MULTI_ADD ? cgraph->nodes[node_n] : node;
         if (proj->op == GGML_OP_HC_PROJ && !ggml_hc_proj_by_tokens(proj)) {
             // the threads left partial results: thread 0 adds them up, the way it computes a serial node
             if (state->ith == 0) {

@@ -97,6 +97,12 @@
 #                n'est plus le même, l'empreinte non plus
 #              - hors de la liste : GGML_AMX_STREAM=1 écrit les plus gros résultats d'un lot directement en mémoire, si
 #                llama-amx-bench dit que c'est plus rapide ; même texte
+#              - GGML_DRAFT_JOIN=0 : les threads se rejoignent après chaque petite étape d'un brouillon, comme jusqu'à
+#                rhel8-b5501, au lieu d'en faire quatre au passage (à la génération : MUL_MULTI_ADD, ADD, HC_POST + HC_PROJ,
+#                FUSED_RMS_NORM attn_norm et ffn_norm, ROPE_BACK, CONT attn_wo_a) ; même texte
+#              - GGML_AMX_MUL_SHARE=0 : dans un lot, chaque thread calcule sa part d'une matrice et rien de plus, comme jusqu'à
+#                rhel8-b5501, au lieu de prendre des tokens aux autres quand il a fini (attn_q_b et ffn_down_shexp, à la
+#                lecture) ; même texte
 #              - GGML_MOE_CHOICE=0 : les experts sont choisis en six étapes, comme jusqu'à rhel8-b5496 (lignes UNARY
 #                ffn_moe_probs, ARGSORT et SUM_ROWS, à la génération) ; même texte
 #              - GGML_RESULTS_BF16=0, avec GGML_AMX_ATTN=1 : les résultats de l'attention d'un lot écrits en 32 bits, comme
@@ -142,9 +148,14 @@
 #              (n_max : la longueur d'un brouillon ; p_min : le drafter coupe un brouillon au premier token
 #              dont il est sûr à moins de p_min, 0,75 si rien n'est dit). Ces passes ne se font qu'avec le
 #              drafter, et le tableau final dit pour chacune la durée d'un pas et les tokens qu'il donne.
+#              PASSAGES=15 propose les passages déjà écrits dans la conversation quand le modèle les récrit (voir
+#              deepseek.sh). Cette passe se fait deux fois : après la question courte, où rien ne se répète, et quand
+#              le modèle récrit un fichier avec un nom changé (COPIE), chaque fois à côté de sa passe de référence.
 #              (VARS="GGML_INDEXER_512=0" n'en essaie qu'un ; VARS= ne mesure que les nombres de threads)
 #   ESSAIS     requêtes par passe, 5 par défaut ; LECTURES, lectures d'un texte neuf parmi elles, 3 ;
 #              N_PREDICT, tokens produits par requête, 200
+#   COPIE      1 = une passe de référence de plus : le modèle récrit un de ces scripts, un nom changé partout, N_COPIE
+#              tokens par essai (600 par défaut). Elle se fait d'elle-même quand PASSAGES=... est dans VARS
 #   CONTEXTE   taille du texte long en tokens, 16000 par défaut ; CONTEXTE=0 saute les passes au texte long
 #   UBATCH     tokens du prompt lus ensemble dans toutes les passes, 2048 par défaut comme deepseek.sh
 #   SANS_DRAFTER  0 = seulement les passes avec le drafter (pour comparer ses réglages)
@@ -257,11 +268,17 @@ CONTEXTE=${CONTEXTE:-16000}
 CTX=${CTX:-131072}
 UBATCH=${UBATCH:-2048}
 SPEC=${SPEC:-dspark:n_max=4}
+PASSAGES=${PASSAGES:-0}
 API_KEY=mesure         # clé du serveur que ce script lance pour lui seul, sur 127.0.0.1
 PORT=${PORT_MESURE:-8080}
 ESSAIS=${ESSAIS:-5}
 LECTURES=${LECTURES:-3}
 N_PREDICT=${N_PREDICT:-200}
+N_COPIE=${N_COPIE:-600}
+case " $VARS " in
+    *" PASSAGES="*) COPIE=${COPIE:-1} ;;
+    *)              COPIE=${COPIE:-0} ;;
+esac
 OUT=$PWD/profil-resultat.txt
 LOG=/tmp/profil-llama-$$.log
 
@@ -277,8 +294,8 @@ fi
 for n in $THREADS; do
     [[ $n =~ ^[1-9][0-9]*(/[1-9][0-9]*)?$ ]] || { echo "THREADS=$THREADS : des nombres de threads séparés par des espaces, 32 ou 32/64."; exit 1; }
 done
-for n in "$ESSAIS" "$LECTURES" "$N_PREDICT"; do
-    [[ $n =~ ^[1-9][0-9]*$ ]] || { echo "ESSAIS, LECTURES et N_PREDICT sont des nombres, au moins 1."; exit 1; }
+for n in "$ESSAIS" "$LECTURES" "$N_PREDICT" "$N_COPIE"; do
+    [[ $n =~ ^[1-9][0-9]*$ ]] || { echo "ESSAIS, LECTURES, N_PREDICT et N_COPIE sont des nombres, au moins 1."; exit 1; }
 done
 [ "$LECTURES" -le "$ESSAIS" ] || LECTURES=$ESSAIS
 IK_DIR=$(cd "$IK_DIR" && pwd)
@@ -311,6 +328,8 @@ conclure() {
             mode = ($2 == "oui" ? "avec le drafter" : "sans drafter")
             if ($3 == "court") {
                 retenir(mode ", question courte, tokens/s produits", $1, $7)
+            } else if ($3 == "copie") {
+                retenir(mode ", fichier récrit, tokens/s produits", $1, $7)
             } else {
                 retenir(mode ", texte long, tokens/s lus", $1, $6)
                 retenir(mode ", après le texte long, tokens/s produits", $1, $7)
@@ -353,7 +372,8 @@ conclure() {
                     print "=== un réglage changé à la fois, à côté de la passe de référence (mêmes threads, même contexte)"
                     titre = 1
                 }
-                printf "%s, %s :", f[4], (f[2] == "oui" ? "avec le drafter" : "sans drafter")
+                printf "%s, %s%s :", f[4], (f[2] == "oui" ? "avec le drafter" : "sans drafter"),
+                    (f[3] == "copie" ? ", fichier récrit" : (f[3] == "court" ? ", question courte" : ""))
                 if (lecture) printf " lu à %s au lieu de %s (%s)", f[6], ref_lecture[cle], ecart(f[6], ref_lecture[cle])
                 if (lecture && sortie) printf " ;"
                 if (sortie) printf " produit à %s au lieu de %s (%s)", f[7], ref_sortie[cle], ecart(f[7], ref_sortie[cle])
@@ -395,8 +415,16 @@ if [ -n "$DRAFT" ]; then
     DRAFTERS+=("$DRAFT")
     NOM_DRAFT=$(basename "$DRAFT")
 fi
+# -1 : un fichier que le modèle récrit
 CONTEXTES="0"
 [ "$CONTEXTE" -le 0 ] || CONTEXTES="0 $CONTEXTE"
+# contextes_de <réglage> : où ce réglage se mesure
+contextes_de() {
+    case $1 in
+        PASSAGES=*) echo "0 -1" ;;
+        *)          echo "${CONTEXTES##* }" ;;
+    esac
+}
 # un réglage qui ne joue qu'avec le drafter (SPEC=..., LLAMA_GRAPH_SLOTS=0) ne se mesure qu'avec lui : une passe, et aucune sans drafter
 N_VARS=0
 for var in $VARS; do
@@ -404,11 +432,12 @@ for var in $VARS; do
         case $var in
             SPEC=*|LLAMA_GRAPH_SLOTS=*) [ -n "$draft" ] || continue ;;
         esac
-        N_VARS=$((N_VARS + 1))
+        N_VARS=$((N_VARS + $(set -- $(contextes_de "$var"); echo $#)))
     done
 done
 N_THREADS=$(set -- $THREADS; echo $#)
-N_PASSES=$(( ${#DRAFTERS[@]} * N_THREADS * $(set -- $CONTEXTES; echo $#) + N_VARS ))
+N_COPIES=$(( COPIE == 1 ? ${#DRAFTERS[@]} : 0 ))   # les passes de référence où un fichier est récrit
+N_PASSES=$(( ${#DRAFTERS[@]} * N_THREADS * $(set -- $CONTEXTES; echo $#) + N_COPIES + N_VARS ))
 # durée : par passe le chargement et les essais (20 tokens/s), plus les lectures du texte long (250 tokens/s)
 S_COURTE=$(( 40 + ESSAIS*N_PREDICT/20 ))
 S_LONGUE=$(( S_COURTE + LECTURES*CONTEXTE/250 ))
@@ -417,6 +446,7 @@ if [ "$CONTEXTE" -gt 0 ]; then
 else
     S_TOTAL=$(( N_PASSES*S_COURTE ))
 fi
+S_TOTAL=$(( S_TOTAL + N_COPIES*(40 + ESSAIS*(N_COPIE/20 + 8)) ))
 if [ "$S_TOTAL" -ge 5400 ]; then
     DUREE="$(( (S_TOTAL + 900)/1800 / 2 )) h$([ $(( (S_TOTAL + 900)/1800 % 2 )) -eq 1 ] && echo " 30" || true)"
 else
@@ -447,6 +477,18 @@ SUJETS=("the history of Paris" "how a steam engine works" "the life of a honey b
 TITRES=("The History of Paris" "How a Steam Engine Works" "The Life of a Honey Bee" "The Rules of Chess"
         "The Making of Bread" "The Water Cycle" "The Building of a Cathedral" "The Travels of Marco Polo")
 
+# les essais où un fichier est récrit : le script, le nom à changer et le nouveau
+COPIES_DE=("mesure.sh MODEL MODEL_FILE" "drafter.sh IK_DIR VERSION_DIR" "harness.sh SERVEUR SERVER_URL"
+           "recompresser.sh NEW NEW_FILE" "charger-deepseek.sh DRAFT DRAFT_FILE")
+# recrire <essai> : la demande de cet essai, déjà échappée pour JSON. Le texte du script à partir de ses réglages.
+recrire() {
+    local fichier ancien nouveau
+    read -r fichier ancien nouveau <<< "${COPIES_DE[$(( ($1 - 1) % ${#COPIES_DE[@]} ))]}"
+    printf 'Here is the file %s:\\n\\n```bash\\n' "$fichier"
+    awk '/^set -e/ { ici = 1 } ici && ++n <= 110' "$ICI/$fichier" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\t/\\t/g' | awk '{ printf "%s\\n", $0 }'
+    printf '```\\n\\nThe same file, with the variable %s renamed to %s everywhere and nothing else changed:\\n\\n```bash\\n' "$ancien" "$nouveau"
+}
+
 # remplir <tokens> : un texte d'à peu près cette longueur, en paragraphes numérotés (85 tokens environ chacun),
 # déjà échappé pour JSON
 remplir() {
@@ -461,7 +503,7 @@ remplir() {
 # <ms par pas> <tokens par pas> : la ligne de la passe dans le tableau final
 resumer() {
     RESUME+=("$(printf '%7s  %-7s  %-8s  %-30s  %6s  %8s  %7s  %7s  %7s  %5s  %7s  %7s' "$1" "$([ -n "$2" ] && echo oui || echo non)" \
-        "$([ "$3" -gt 0 ] && echo long || echo court)" "${4:--}" "$5" "$6" "$7" "$8" "$9" "${10}" "${11:--}" "${12:--}")")
+        "$([ "$3" -gt 0 ] && echo long || { [ "$3" -lt 0 ] && echo copie || echo court; })" "${4:--}" "$5" "$6" "$7" "$8" "$9" "${10}" "${11:--}" "${12:--}")")
 }
 
 # stats <valeurs> : moyenne, plus bas, plus haut, nombre
@@ -471,7 +513,8 @@ stats() {
 }
 
 N_PASSE=0
-# passe <threads, a ou a/b> <drafter ou vide> <tokens de texte avant la question, ou 0> [VARIABLE=valeur]
+# passe <threads, a ou a/b> <drafter ou vide> <tokens de texte avant la question, 0, ou -1 : un fichier récrit>
+#       [VARIABLE=valeur]
 passe() {
     local t=$1 draft=$2 contexte=$3 var=${4:-} pret=0 v i rep texte invite
     local lu="-" lecture="-" moyenne="-" accepte="-" ms_pas="-" tok_pas="-"
@@ -491,6 +534,12 @@ passe() {
     case $var in
         SPEC=*) spec=${var#SPEC=} ;;
     esac
+    # les passages déjà écrits, proposés avant le drafter : PASSAGES, ou un PASSAGES=<n> parmi les réglages
+    local passages=$PASSAGES
+    case $var in
+        PASSAGES=*) passages=${var#PASSAGES=} ;;
+    esac
+    [ "$passages" = 0 ] || args+=(--spec-type "copy:n_max=$passages")
     [ -z "$draft" ]  || args+=(-md "$draft" --spec-type "$spec")
     # la taille des lots du prompt, une option du serveur : celle de UBATCH, ou d'un UBATCH=<n> parmi les réglages
     v=$UBATCH
@@ -503,6 +552,8 @@ passe() {
     echo "== passe $N_PASSE sur $N_PASSES"
     if [ "$contexte" -gt 0 ]; then
         dire "=== $(en_clair "$t"), drafter : $([ -n "$draft" ] && echo "$NOM_DRAFT" || echo aucun), contexte long${var:+, $var}"
+    elif [ "$contexte" -lt 0 ]; then
+        dire "=== $(en_clair "$t"), drafter : $([ -n "$draft" ] && echo "$NOM_DRAFT" || echo aucun), fichier récrit${var:+, $var}"
     else
         dire "=== $(en_clair "$t"), drafter : $([ -n "$draft" ] && echo "$NOM_DRAFT" || echo aucun)${var:+, $var}"
     fi
@@ -544,10 +595,14 @@ passe() {
                 printf 'Volume %d.\\n\\n' "$k"
                 remplir "$contexte"
             fi
-            printf 'Write a long essay about %s.\\n\\n' "${SUJETS[$s]}"
+            if [ "$contexte" -lt 0 ]; then
+                recrire "$i"
+            else
+                printf 'Write a long essay about %s.\\n\\n' "${SUJETS[$s]}"
+            fi
             # after a long text, the title of the essay: without it the model goes on with the text
             [ "$contexte" -le 0 ] || printf '# %s\\n\\n' "${TITRES[$s]}"
-            printf '","n_predict":%d,"temperature":0,"cache_prompt":true}' "$N_PREDICT"
+            printf '","n_predict":%d,"temperature":0,"cache_prompt":true}' "$([ "$contexte" -lt 0 ] && echo "$N_COPIE" || echo "$N_PREDICT")"
         } > "$invite"
         rep=$(curl -s "http://127.0.0.1:$PORT/completion" -H "Content-Type: application/json" -H "Authorization: Bearer $API_KEY" \
                 -d @"$invite" || true)
@@ -573,7 +628,9 @@ passe() {
         if [ -z "$v" ]; then
             dire "essai $i : pas de réponse"
         else
-            dire "essai $i : $(printf '%.2f' "$v") tokens/s (${SUJETS[$s]})"
+            texte=${SUJETS[$s]}
+            [ "$contexte" -ge 0 ] || texte=${COPIES_DE[$(( (i - 1) % ${#COPIES_DE[@]} ))]%% *}
+            dire "essai $i : $(printf '%.2f' "$v") tokens/s ($texte), ${pn:-?} tokens"
             valeurs+=("$v")
         fi
         if [ "$i" = 1 ]; then
@@ -603,18 +660,30 @@ passe() {
         dire "pages du modèle, serveur en marche : $(grep -E '^(ShmemHugePages|ShmemPmdMapped)' /proc/meminfo | tr -s ' ' | paste -sd ';')"
     fi
     arreter   # le tableau est écrit à l'arrêt du serveur
-    grep -E "draft acceptance rate|statistics ${spec%%:*}:" "$LOG" | tail -2 >> "$OUT" || true
-    if [ -n "$draft" ]; then
+    local proposeurs=()
+    [ "$passages" = 0 ] || proposeurs+=(copy)
+    [ -z "$draft" ] || proposeurs+=("${spec%%:*}")
+    grep "draft acceptance rate" "$LOG" | tail -1 >> "$OUT" || true
+    for v in ${proposeurs[@]+"${proposeurs[@]}"}; do
+        grep "statistics $v:" "$LOG" | tail -1 >> "$OUT" || true
+    done
+    if [ ${#proposeurs[@]} -gt 0 ]; then
         accepte=$(grep -o "draft acceptance rate = [0-9.]*" "$LOG" | tail -1 | awk '{ printf "%.0f%%", 100*$NF }' || true)
         accepte=${accepte:--}
         # Sur toute la passe : les pas du drafter, ce qu'ils durent et ce qu'ils donnent. Les tokens/s en sont le
         # quotient ; la durée d'un pas tient au réglage, les tokens par pas à ce que le modèle accepte du texte.
-        stat=$(grep "statistics ${spec%%:*}:" "$LOG" | tail -1 || true)
-        pas=$(echo "$stat" | grep -o '#gen drafts = [0-9]*' | grep -o '[0-9]*$' || true)
-        gen=$(echo "$stat" | grep -o '#gen tokens = [0-9]*' | grep -o '[0-9]*$' || true)
-        acc=$(echo "$stat" | grep -o '#acc tokens = [0-9]*' | grep -o '[0-9]*$' || true)
-        # dur(b,g,a) : le deuxième temps est celui que le drafter a mis à proposer
-        dur=$(echo "$stat" | sed -n 's/.*dur(b,g,a) = [0-9.]*, \([0-9.]*\),.*/\1/p')
+        # Avec PASSAGES, un pas est celui des passages ou celui du drafter : les deux s'ajoutent.
+        pas=0; gen=0; acc=0; dur=0
+        local fois proposes acceptes temps
+        for v in "${proposeurs[@]}"; do
+            stat=$(grep "statistics $v:" "$LOG" | tail -1 || true)
+            # dur(b,g,a) : le deuxième temps est celui qu'il a mis à proposer
+            read -r fois proposes acceptes temps <<< "$(echo "$stat" | sed -n 's/.*#gen drafts = \([0-9]*\),.*#gen tokens = \([0-9]*\), #acc tokens = \([0-9]*\).*dur(b,g,a) = [0-9.]*, \([0-9.]*\),.*/\1 \2 \3 \4/p')"
+            pas=$((pas + ${fois:-0})); gen=$((gen + ${proposes:-0})); acc=$((acc + ${acceptes:-0}))
+            dur=$(awk -v a="$dur" -v b="${temps:-0}" 'BEGIN { printf "%.3f", a + b }')
+            [ ${#proposeurs[@]} -lt 2 ] ||
+                dire "$([ "$v" = copy ] && echo "passages déjà écrits" || echo "drafter") : ${fois:-0} fois, ${proposes:-0} tokens proposés, ${acceptes:-0} acceptés"
+        done
         if [ "${pas:-0}" -gt 0 ] && [ "$tok_total" -gt 0 ]; then
             ms_pas=$(awk -v m="$ms_total" -v p="$pas" 'BEGIN { printf "%.1f", m/p }')
             tok_pas=$(awk -v n="$tok_total" -v p="$pas" 'BEGIN { printf "%.2f", n/p }')
@@ -640,6 +709,7 @@ for draft in "${DRAFTERS[@]}"; do
     for contexte in $CONTEXTES; do
         passe "$(reference "$draft")" "$draft" "$contexte" || true
     done
+    [ "$COPIE" != 1 ] || passe "$(reference "$draft")" "$draft" -1 || true
 done
 # 2. les autres nombres de threads
 for t in $THREADS; do
@@ -650,13 +720,15 @@ for t in $THREADS; do
         done
     done
 done
-# 3. un réglage changé à la fois, après le texte long (la question courte si CONTEXTE=0)
+# 3. un réglage changé à la fois, après le texte long (la question courte si CONTEXTE=0 ; PASSAGES, voir contextes_de)
 for var in $VARS; do
     for draft in "${DRAFTERS[@]}"; do
         case $var in
             SPEC=*|LLAMA_GRAPH_SLOTS=*) [ -n "$draft" ] || continue ;;
         esac
-        passe "$(reference "$draft")" "$draft" "${CONTEXTES##* }" "$var" || true
+        for contexte in $(contextes_de "$var"); do
+            passe "$(reference "$draft")" "$draft" "$contexte" "$var" || true
+        done
     done
 done
 

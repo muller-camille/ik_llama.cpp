@@ -45,6 +45,9 @@ IQK_API void iqk_amx_enable(int on);
 // How the threads share a product: 0 = by rows, 1 = by rows and tokens, 2 = and by blocks of columns; -1 = as
 // GGML_AMX_MUL in the environment says, 2 if it says nothing. The results are the same bit for bit.
 IQK_API void iqk_amx_mul_mode(int mode);
+// Whether the threads take tokens from each other in the products of a batch: 1, 0, or -1 = as GGML_AMX_MUL_SHARE in the
+// environment says, 1 if it says nothing. The results are the same bit for bit.
+IQK_API void iqk_amx_mul_share_enable(int on);
 
 // for llama-amx-bench: bytes of converted weights kept in the L2 cache, and blocks of 32 columns at a time; 0 = the usual ones
 IQK_API void iqk_amx_mul_blocks(long w_bytes, int depth);
@@ -119,6 +122,9 @@ struct iqk_fa_rows {
     // 1: the results are wanted as bf16, rounded after what `after` does to them. The rows of a token are then half as far apart,
     // from the same place on. A token whose list names no row gets zeros.
     int bf16;
+    // For a few tokens, not through the tiles: 1, `after` is asked for if the threads go by the plan (iqk_flash_attn.cpp), which
+    // leaves 2 here when it was done for every row.
+    int few;
 };
 
 // Whether the attention of a batch, and the copies that ask for it, write their results as bf16 where only a product through the
@@ -292,4 +298,11 @@ IQK_API int iqk_amx_attn_fits(int type_k, int type_v, int same_rows, int Dk, int
 // strideB bytes apart. False if this is not a product for the tiles (then nothing was computed).
 bool iqk_amx_mul_mat(long Nx, long Ny, long ne00, int typeA, const void * A, long strideA,
                      const void * B, long strideB, float * C, long stride_C, int ith, int nth);
+
+// The same product with threads that take tokens from each other, called as iqk_mul_mat_share_init() and _run() are: each thread
+// opens its own part, false for all of them if this product is not shared; and, after a barrier, computes its own with steal = 0,
+// then with steal = 1 what others have not begun.
+bool iqk_amx_mul_share_init(void * slots, long Nx, long Ny, long ne00, int typeA, int ith, int nth);
+void iqk_amx_mul_share_run(void * slots, int steal, long Nx, long Ny, long ne00, const void * A, long strideA,
+                           const void * B, long strideB, float * C, long stride_C, int ith, int nth);
 #endif

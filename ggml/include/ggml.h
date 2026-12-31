@@ -1375,6 +1375,11 @@ extern "C" {
     // For the tests: how many nodes of an allocated graph are computed together with the one before them, the streams of the
     // hyper-connections (GGML_HC_JOIN) and the rotations around the attention (GGML_ROPE_JOIN)
     GGML_API int ggml_graph_n_joined(const struct ggml_cgraph * cgraph);
+
+    // The small steps of a few tokens that the threads do on the way (GGML_DRAFT_JOIN), for the tests: 1, 0, or -1 = as the
+    // environment says; and how many nodes of a graph are not computed by themselves for that reason, norms by slices included
+    GGML_API void ggml_draft_join_enable(int on);
+    GGML_API int  ggml_graph_n_draft_joined(const struct ggml_cgraph * cgraph, int n_threads);
     // how many nodes of the graph write their result as bf16 for the product that reads it (GGML_TENSOR_FLAG_READ_ONCE)
     GGML_API int ggml_graph_n_results16(const struct ggml_cgraph * cgraph);
     // how many times it chooses experts in one node; and, for the tests: 1 = so, 0 = node by node, -1 = as GGML_MOE_CHOICE says
@@ -2685,6 +2690,10 @@ extern "C" {
     // nothing but this attention node reads the concatenation, and only when the graph is computed by the CPU
     // backend alone. Returns whether the node is of that form (and GGML_LAZY_CONCAT is not 0).
     GGML_API bool ggml_flash_attn_ext_lazy_kv(struct ggml_tensor * a);
+
+    // The query rows are those of a draft, up to 16 tokens that become part of the text: they take the way of a few rows, whose
+    // kernels do not round Q, K and V to bf16 (GGML_AMX_ATTN=1), also from 8 of them on, where a batch begins otherwise.
+    GGML_API void ggml_flash_attn_ext_set_draft(struct ggml_tensor * a);
 
     // Latent attention over a packed K/V cache with an independently-visible K/V prefix.
     // The value vector of cache row n is cache[dv_off .. dv_off+dv, n] (MLA "absorbed"

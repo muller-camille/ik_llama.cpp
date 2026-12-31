@@ -180,6 +180,9 @@ set_tests_properties(test-indexer-topk-other-way PROPERTIES ENVIRONMENT "GGML_IN
 # the products of a batch through the tiles of AMX, where the machine has them
 llama_build(test-amx-gemm.cpp)
 llama_test(test-amx-gemm)
+# the threads of a batch take tokens from each other
+llama_build(test-amx-share.cpp)
+llama_test(test-amx-share)
 # the experts of a mixture through the same tiles, against the usual kernels: the same results, bit for bit
 # the experts of a batch with bf16 values, on request
 llama_build(test-amx-experts-bf16.cpp)
@@ -199,6 +202,14 @@ llama_test(test-results16)
 # how sure a drafter is of its tokens, computed with its graph
 llama_build(test-draft-rows.cpp)
 llama_test(test-draft-rows)
+
+# the small steps of a draft that the threads do on the way, against one after the other
+llama_build(test-draft-join.cpp)
+llama_test(test-draft-join)
+
+# passages of the conversation proposed a second time, and the drafter that catches up afterwards
+llama_build(test-passages.cpp)
+llama_test(test-passages)
 
 # the choice of the experts in one node
 llama_build(test-moe-choice.cpp)

@@ -787,7 +787,9 @@ static ggml_tensor * build_hc_pre(
     // One node for the norm, the projection and the collapse. With a few tokens and several threads, each thread takes
     // its part of every token; with a batch, tokens of its own, and the results are those of the separate nodes below
     // to the bit. In between, or with one thread and a token, these are as fast or faster.
-    const bool by_parts  = nt <= 8 && n_threads >= 4 && hc_proj_enabled() &&
+    // The longer drafts that a passage of the conversation gives go by parts too.
+    const bool draft     = nt <= 16 && llama_dsv4_per_step_capture_active(llm.lctx, { LLAMA_CHECKPOINT_SPEC, 0, 0 });
+    const bool by_parts  = (nt <= 8 || draft) && n_threads >= 4 && hc_proj_enabled() &&
         hc_fn->type == GGML_TYPE_F32 && hc_fn->ne[0] == n_embd * hc && hc_fn->ne[1] <= 64 && hc <= 8;
     const bool by_tokens = !by_parts && nt >= 32 && nt >= 4*(int64_t) n_threads && hc_proj_enabled() && ggml_hc_proj_tokens_fits(hc_fn, x);
     if (by_parts || by_tokens) {
@@ -2632,6 +2634,12 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
     } else {
         attn = dsv4_build_attn(ctx0, hparams, cparams, q, raw_k, raw_k, raw_mask, model.layers[il].attn_sinks, kq_scale, cb, il, llama_amx_window_rows(hparams.n_swa, n_tokens), gf);
         cb(attn, "attn_raw", il);
+    }
+    if (n_tokens <= 16 && llama_dsv4_per_step_capture_active(lctx, { LLAMA_CHECKPOINT_SPEC, 0, 0 })) {
+        // a draft: its tokens become part of the text, and are computed like one or two of them, however many they are
+        ggml_tensor * fa = attn;
+        while (fa->op == GGML_OP_RESHAPE) fa = fa->src[0];
+        if (fa->op == GGML_OP_FLASH_ATTN_EXT) ggml_flash_attn_ext_set_draft(fa);
     }
     ggml_build_forward_expand(gf, attn);
 

@@ -20,14 +20,15 @@
 #include <exception>
 #include <unordered_map>
 
-// DFlash/DSpark (draft model family) and MTP stages work with multimodal
+// DFlash/DSpark (draft model family) and MTP stages work with multimodal, and so do copied passages, which leave out the
+// places of the images
 static bool server_speculative_multimodal_supported(const common_params_speculative & params) {
     const auto stages = params.get_resolved_stages();
     if (stages.empty()) {
         return true;
     }
     for (const auto & stage : stages) {
-        if (stage.type != COMMON_SPECULATIVE_TYPE_MTP &&
+        if (stage.type != COMMON_SPECULATIVE_TYPE_MTP && stage.type != COMMON_SPECULATIVE_TYPE_COPY &&
                 !common_speculative_type_is_dflash_family(stage.type)) {
             return false;
         }
@@ -124,6 +125,20 @@ static bool server_response_needs_chat_parse(oaicompat_type oaicompat) {
 
 static bool server_speculative_uses_target_features(const common_params_speculative & spec) {
     return spec.uses_target_features();
+}
+
+// The text that the stages of a chain look at: none for a drafter alone, which reads the state of the model. Images are
+// LLAMA_TOKEN_NULL in it.
+static const llama_tokens & server_speculative_text(const server_slot & slot) {
+    static const llama_tokens none;
+    const auto & spec = slot.params.speculative;
+    if (spec.has_stage_type(COMMON_SPECULATIVE_TYPE_COPY)) {
+        return slot.cache_tokens.get_tokens_with_media();
+    }
+    if (!spec.has_composite_stage_chain() && (spec.has_dflash_family_stage() || slot.uses_mtp())) {
+        return none;
+    }
+    return slot.cache_tokens.get_text_tokens();
 }
 
 static bool server_speculative_requires_single_slot(const common_params_speculative & spec) {
@@ -3933,13 +3948,7 @@ void server_context::add_sampled_tokens() {
                 GGML_ABORT("not supported by multimodal");
             }
 
-            static const llama_tokens empty_prompt;
-            // DFlash/DSpark drafts ignore the text stream, so skip it when mtmd is loaded
-            const llama_tokens & cached_text_tokens = slot.params.speculative.has_dflash_family_stage()
-                ? empty_prompt
-                : slot.uses_mtp() && !slot.params.speculative.has_composite_stage_chain()
-                    ? empty_prompt
-                    : slot.cache_tokens.get_text_tokens();
+            const llama_tokens & cached_text_tokens = server_speculative_text(slot);
 
             auto & params_spec = slot.params.speculative;
             // KV positions: after the server-wide system prompt (ikawrakow/ik_llama.cpp#3067)
@@ -5672,14 +5681,7 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
             }
 
             if (slot.n_decoded == 0 && slot.can_speculate()) {
-                static const llama_tokens empty_prompt;
-                // DFlash/DSpark drafts ignore the text stream, so skip it when mtmd is loaded
-                const llama_tokens & spec_prompt = slot.params.speculative.has_dflash_family_stage()
-                    ? empty_prompt
-                    : slot.uses_mtp() && !slot.params.speculative.has_composite_stage_chain()
-                        ? empty_prompt
-                        : slot.cache_tokens.get_text_tokens();
-                common_speculative_begin(slot.spec, spec_prompt);
+                common_speculative_begin(slot.spec, server_speculative_text(slot));
             }
 
             if (slot.i_batch_dft.size() > 0) {

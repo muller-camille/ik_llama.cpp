@@ -4,6 +4,7 @@
 //
 
 #include "iqk_amx.h"
+#include "iqk_mul_mat.h"     // the ranges that threads take work from
 
 #include "ggml.h"
 #include "ggml-quants.h"   // the layouts of the quantized blocks
@@ -748,88 +749,227 @@ void product(long x0, long x1, long t0, long t1, long ne00, const char * A, long
 }
 
 
-// The same as product(), as a plan says. Every sum is made of the same instructions in the same order whatever the plan is,
-// one for each block of 32 columns: the results do not depend on it, bit for bit. depth: the blocks of 32 columns that are
-// taken for all the rows before the next ones, so that the tokens stay in the L1 cache.
-// The tokens are those of the lots of 32 named by lots[0 .. n_lots), of ny in all.
-void product_by_plan(long x0, long x1, const int * lots, long n_lots, long ny, long ne00, const char * A, long strideA,
-                     const char * B, long strideB, float * C, long stride_C, const MulPlan & plan, int depth) {
-    if (x0 >= x1 || n_lots <= 0) return;
-    const long n_blk = plan.n_blk < 1 ? 1 : plan.n_blk;
-    const long rows  = ((x1 - x0 + n_blk - 1)/n_blk + 31) & ~31L;
-    const int  nb_max = (int)(plan.kc/32);
+// A product as a plan says, block of rows by block of rows. Every sum is made of the same instructions in the same order whatever
+// the plan is, one for each block of 32 columns: the results do not depend on it, bit for bit, nor on the thread.
+struct PlannedProduct {
+    long ne00, ny;
+    const char * A; long strideA;
+    const char * B; long strideB;
+    float * C; long stride_C;
+    MulPlan plan;
+    int  depth;          // the blocks of 32 columns taken for all the rows before the next ones, so that the tokens stay in the L1 cache
+    bool past_caches;    // the results written past the caches (GGML_AMX_STREAM=1)
 
-    auto & buf = buffers();
-    char * w   = grow(buf.w, (size_t)rows*plan.kc*2);
-    // the tokens at hand, packed, and their sums between two blocks of columns: 32 x 32 for each unit of 32 rows
-    char * packed = grow(buf.a, (size_t)2048*nb_max + (size_t)4096*(rows/32));
-    float * acc   = (float *)(packed + (size_t)2048*nb_max);
-
-    const int  ahead = tiles_ahead();
-    const bool past_caches = streams() && ((uintptr_t)(C + x0) | (uintptr_t)stride_C*sizeof(float)) % 64 == 0;
-    const bool prof = iqk_amx_phases_on();
+    int      ahead    = tiles_ahead();
+    bool     prof     = iqk_amx_phases_on();
     uint64_t ticks[3] = {}, last = prof ? __rdtsc() : 0;
-    const auto lap = [&] (int phase) {
+    // the weights at hand: rows [xb, xb + nr), columns from k0 on, 32*nb of them
+    char  * w = nullptr, * packed = nullptr;
+    float * acc = nullptr;   // the sums of the tokens at hand between two blocks of columns: 32 x 32 for each unit of 32 rows
+    long xb = -1, k0 = 0;
+    int  nr = 0, nu = 0, nb = 0;
+
+    void lap(int phase) {
         if (!prof) return;
         const uint64_t t = __rdtsc();
         ticks[phase] += t - last;
         last = t;
-    };
-
-    for (long xb = x0; xb < x1; xb += rows) {
-        const int nr = (int)(x1 - xb < rows ? x1 - xb : rows);
-        const int nu = (nr + 31)/32;
-        for (long k0 = 0; k0 < ne00; k0 += plan.kc) {
-            const int nb = (int)((ne00 - k0 < plan.kc ? ne00 - k0 : plan.kc)/32);
-            convert_q8_0_r8(A + (size_t)xb*strideA, strideA, nr, 2*nu, (int)(k0/32), nb, w);
-            lap(0);
-            for (long l = 0; l < n_lots; ++l) {
-                const long t = 32L*lots[l];
-                const int nt = (int)(ny - t < 32 ? ny - t : 32);
-                pack_tokens(B + (size_t)t*strideB + 2*k0, strideB, nt, nb, packed);
-                lap(1);
-                float * ct = C + (size_t)t*stride_C + xb;
-                const int step = depth > 0 && nb > depth + depth/2 ? depth : nb;
-                for (int b0 = 0; b0 < nb; b0 += step) {
-                    const int  n1    = nb - b0 < step ? nb - b0 : step;
-                    const bool first = b0 == 0, final = b0 + n1 == nb;
-                    for (int u = 0; u < nu; ++u) {
-                        const int nx = nr - 32*u < 32 ? nr - 32*u : 32;
-                        const char * w0 = w + (size_t)(2*u)*nb*1024 + (size_t)1024*b0;
-                        const char * w1 = w0 + (size_t)nb*1024;
-                        float * c = ct + 32*u, * ac = acc + (size_t)1024*u;
-                        const bool whole = nt == 32 && nx == 32;
-                        const float * from = first ? (k0 > 0 ? (whole ? c : ac) : nullptr) : ac;
-                        if (first && k0 > 0 && !whole) {
-                            // the results a thread may write are fewer than 32 x 32: through a copy
-                            memset(ac, 0, 4096);
-                            for (int i = 0; i < nt; ++i) memcpy(ac + 32*i, c + (size_t)i*stride_C, nx*sizeof(float));
-                        }
-                        const bool streamed = past_caches && final && whole && k0 + plan.kc >= ne00;
-                        float * to = final && whole && !streamed ? c : ac;
-                        // after the last rows come the next blocks of columns of the first ones, or these again for the next tokens
-                        const char * next = u + 1 < nu ? w1 + (size_t)nb*1024 : final ? w : w + (size_t)1024*(b0 + n1);
-                        product_packed(packed + (size_t)2048*b0, w0, w1, n1, from, from == c ? stride_C : 32, to, to == c ? stride_C : 32, ahead, next);
-                        if (streamed) {
-                            t_streamed += 4096;
-                            for (int i = 0; i < 32; ++i) {
-                                _mm512_stream_ps(c + (size_t)i*stride_C, _mm512_load_ps(ac + 32*i));
-                                _mm512_stream_ps(c + (size_t)i*stride_C + 16, _mm512_load_ps(ac + 32*i + 16));
-                            }
-                        } else if (final && !whole) {
-                            for (int i = 0; i < nt; ++i) memcpy(c + (size_t)i*stride_C, ac + 32*i, nx*sizeof(float));
-                        }
-                    }
+    }
+    void room(long rows) {
+        const int nb_max = (int)(plan.kc/32);
+        auto & buf = buffers();
+        w      = grow(buf.w, (size_t)rows*plan.kc*2);
+        packed = grow(buf.a, (size_t)2048*nb_max + (size_t)4096*(rows/32));
+        acc    = (float *)(packed + (size_t)2048*nb_max);
+    }
+    void weights(long xb_, int nr_, long k0_) {
+        xb = xb_; nr = nr_; k0 = k0_;
+        nu = (nr + 31)/32;
+        nb = (int)((ne00 - k0 < plan.kc ? ne00 - k0 : plan.kc)/32);
+        convert_q8_0_r8(A + (size_t)xb*strideA, strideA, nr, 2*nu, (int)(k0/32), nb, w);
+        lap(0);
+    }
+    // the weights at hand by 32 tokens from t on
+    void tokens(long t) {
+        const int nt = (int)(ny - t < 32 ? ny - t : 32);
+        pack_tokens(B + (size_t)t*strideB + 2*k0, strideB, nt, nb, packed);
+        lap(1);
+        float * ct = C + (size_t)t*stride_C + xb;
+        const int step = depth > 0 && nb > depth + depth/2 ? depth : nb;
+        for (int b0 = 0; b0 < nb; b0 += step) {
+            const int  n1    = nb - b0 < step ? nb - b0 : step;
+            const bool first = b0 == 0, final = b0 + n1 == nb;
+            for (int u = 0; u < nu; ++u) {
+                const int nx = nr - 32*u < 32 ? nr - 32*u : 32;
+                const char * w0 = w + (size_t)(2*u)*nb*1024 + (size_t)1024*b0;
+                const char * w1 = w0 + (size_t)nb*1024;
+                float * c = ct + 32*u, * ac = acc + (size_t)1024*u;
+                const bool whole = nt == 32 && nx == 32;
+                const float * from = first ? (k0 > 0 ? (whole ? c : ac) : nullptr) : ac;
+                if (first && k0 > 0 && !whole) {
+                    // the results a thread may write are fewer than 32 x 32: through a copy
+                    memset(ac, 0, 4096);
+                    for (int i = 0; i < nt; ++i) memcpy(ac + 32*i, c + (size_t)i*stride_C, nx*sizeof(float));
                 }
-                lap(2);
+                const bool streamed = past_caches && final && whole && k0 + plan.kc >= ne00;
+                float * to = final && whole && !streamed ? c : ac;
+                // after the last rows come the next blocks of columns of the first ones, or these again for the next tokens
+                const char * next = u + 1 < nu ? w1 + (size_t)nb*1024 : final ? w : w + (size_t)1024*(b0 + n1);
+                product_packed(packed + (size_t)2048*b0, w0, w1, n1, from, from == c ? stride_C : 32, to, to == c ? stride_C : 32, ahead, next);
+                if (streamed) {
+                    t_streamed += 4096;
+                    for (int i = 0; i < 32; ++i) {
+                        _mm512_stream_ps(c + (size_t)i*stride_C, _mm512_load_ps(ac + 32*i));
+                        _mm512_stream_ps(c + (size_t)i*stride_C + 16, _mm512_load_ps(ac + 32*i + 16));
+                    }
+                } else if (final && !whole) {
+                    for (int i = 0; i < nt; ++i) memcpy(c + (size_t)i*stride_C, ac + 32*i, nx*sizeof(float));
+                }
             }
         }
+        lap(2);
     }
-    if (past_caches) _mm_sfence();
-    if (past_caches) count_streamed();
-    if (prof) iqk_amx_phases_add(IQK_AMX_MUL_PHASES, ticks, 3, 32*n_lots);
+    // n_tokens: as if each had been by all the rows of a thread
+    void done(long n_tokens) {
+        if (past_caches) _mm_sfence();
+        if (past_caches) count_streamed();
+        if (prof) iqk_amx_phases_add(IQK_AMX_MUL_PHASES, ticks, 3, n_tokens);
+    }
+};
+
+inline long plan_rows(long n_rows, const MulPlan & plan) {
+    const long n_blk = plan.n_blk < 1 ? 1 : plan.n_blk;
+    return ((n_rows + n_blk - 1)/n_blk + 31) & ~31L;
 }
 
+inline bool past_the_caches(const float * c, long stride_C) {
+    return streams() && ((uintptr_t)c | (uintptr_t)stride_C*sizeof(float)) % 64 == 0;
+}
+
+// Rows [x0, x1) by the tokens of the lots of 32 named by lots[0 .. n_lots), of ny in all.
+void product_by_plan(long x0, long x1, const int * lots, long n_lots, long ny, long ne00, const char * A, long strideA,
+                     const char * B, long strideB, float * C, long stride_C, const MulPlan & plan, int depth) {
+    if (x0 >= x1 || n_lots <= 0) return;
+    const long rows = plan_rows(x1 - x0, plan);
+    PlannedProduct p = { ne00, ny, A, strideA, B, strideB, C, stride_C, plan, depth, past_the_caches(C + x0, stride_C) };
+    p.room(rows);
+    for (long xb = x0; xb < x1; xb += rows) {
+        for (long k0 = 0; k0 < ne00; k0 += plan.kc) {
+            p.weights(xb, (int)(x1 - xb < rows ? x1 - xb : rows), k0);
+            for (long l = 0; l < n_lots; ++l) p.tokens(32L*lots[l]);
+        }
+    }
+    p.done(32*n_lots);
+}
+
+// The part of a thread, by its rank: rows [x0, x1), and lots [l0, l0 + n_lots) of the order in which the threads take the tokens
+struct MulPart {
+    long x0, x1, l0, n_lots;
+};
+
+MulPart mul_part(long Nx, long Ny, const MulPlan & plan, int rank, int nth) {
+    const int parts_x = nth/plan.parts_t;
+    long x, nx, t, nt;
+    split((Nx + 31)/32, rank%parts_x, parts_x, x, nx);
+    split((Ny + 31)/32, rank/parts_x, plan.parts_t, t, nt);
+    return { 32*x, 32*(x + nx) < Nx ? 32*(x + nx) : Nx, t, nt };
+}
+
+// Threads that take tokens from each other. The parts of a plan are equal, and still the threads of a batch waited 22% of
+// attn_q_b for the last one, 36 ms of 2.1 s for 2048 tokens (rhel8-b5497): each result is written to memory, which does not take
+// it from all of them at the same speed. So a part is cut into units: a block of rows by k_unit_lots lots of 32 tokens, block after
+// block. A thread takes its own from the front, with the weights of the block at hand; one that is done takes some from the
+// end of the thread that has most left, and converts the weights for them. Only where a pass takes all the columns: with several
+// of them the sums of a pass wait in the results for the next one. GGML_AMX_MUL_SHARE=0 in the environment: every thread its
+// part and no more.
+constexpr long k_unit_lots  = 2;
+constexpr int  k_least_left = 4;   // units: with fewer, their thread is done before another one has converted the weights
+std::atomic<int> g_mul_share_forced{-1};
+
+bool mul_share_on() {
+    static const bool on = [] { const char * env = getenv("GGML_AMX_MUL_SHARE"); return !(env && env[0] == '0'); }();
+    const int forced = g_mul_share_forced.load(std::memory_order_relaxed);
+    return forced < 0 ? on : forced != 0;
+}
+
+inline long units_of_block(const MulPart & part) { return (part.n_lots + k_unit_lots - 1)/k_unit_lots; }
+
+inline long units_of(const MulPart & part, const MulPlan & plan) {
+    if (part.x0 >= part.x1 || part.n_lots <= 0) return 0;
+    const long rows = plan_rows(part.x1 - part.x0, plan);
+    return (part.x1 - part.x0 + rows - 1)/rows*units_of_block(part);
+}
+
+}
+
+void iqk_amx_mul_share_enable(int on) {
+    g_mul_share_forced.store(on, std::memory_order_relaxed);
+}
+
+bool iqk_amx_mul_share_init(void * slots, long Nx, long Ny, long ne00, int typeA, int ith, int nth) {
+    if (nth < 2 || !mul_share_on() || mul_mode() < 1 || !iqk_amx_wanted(typeA, Nx, Ny, ne00)) return false;
+    const MulPlan plan = mul_plan(Nx, Ny, ne00, nth, nodes_of(nth));
+    if (plan.kc < ne00) return false;
+    // the same answer for all the threads: from the smallest part there is
+    const double per_thread = (double)Nx*Ny*ne00/nth;
+    if (per_thread < 1e8 || units_of(mul_part(Nx, Ny, plan, 0, nth), plan) < 2*k_least_left) return false;
+    iqk_share_open(slots, ith, 0, 0, (uint32_t)units_of(mul_part(Nx, Ny, plan, iqk_amx_thread_rank(ith, nth), nth), plan));
+    return true;
+}
+
+void iqk_amx_mul_share_run(void * slots, int steal, long Nx, long Ny, long ne00, const void * A, long strideA,
+                           const void * B, long strideB, float * C, long stride_C, int ith, int nth) {
+    const MulPlan plan = mul_plan(Nx, Ny, ne00, nth, nodes_of(nth));
+    auto & buf = buffers();
+    int * lots = (int *)grow(buf.o, (size_t)((Ny + 31)/32)*sizeof(int));
+    iqk_amx_token_order(Ny, 32, nth, lots);
+    PlannedProduct p = { ne00, Ny, (const char *)A, strideA, (const char *)B, strideB, C, stride_C, plan,
+                         mul_mode() > 1 ? mul_depth(ne00) : 0, past_the_caches(C, stride_C) };
+    bool ready = false;
+    long n_tokens = 0;
+    const auto compute = [&] (const MulPart & part, long first, long n) {
+        const long rows = plan_rows(part.x1 - part.x0, plan), per_block = units_of_block(part);
+        if (!ready) {
+            const long parts_x = nth/plan.parts_t;
+            p.room(plan_rows(32*(((Nx + 31)/32 + parts_x - 1)/parts_x), plan));   // those of the largest part
+            configure_tiles();
+            ready = true;
+        }
+        for (long u = first; u < first + n; ++u) {
+            const long xb = part.x0 + u/per_block*rows, l0 = u%per_block*k_unit_lots;
+            if (p.xb != xb) p.weights(xb, (int)(part.x1 - xb < rows ? part.x1 - xb : rows), 0);
+            for (long l = l0; l < l0 + k_unit_lots && l < part.n_lots; ++l) {
+                p.tokens(32L*lots[part.l0 + l]);
+                n_tokens += 32;
+            }
+        }
+    };
+    if (!steal) {
+        const MulPart mine = mul_part(Nx, Ny, plan, iqk_amx_thread_rank(ith, nth), nth);
+        uint32_t first;
+        for (int n; (n = iqk_share_take(slots, ith, 1, &first)) > 0; ) compute(mine, first, n);
+    } else {
+        for (;;) {
+            // whoever has most left; of those with as much, the first one after this thread on the same node
+            int from = -1, most = 0;
+            const int n_nodes = nodes_of(nth);
+            for (int far = 0; far < n_nodes; ++far) for (int k = far; k < nth; k += n_nodes) {
+                const int other = (ith + k)%nth, left = other == ith ? 0 : iqk_share_left(slots, other);
+                if (left > most) { most = left; from = other; }
+            }
+            if (most < k_least_left) break;
+            const MulPart theirs = mul_part(Nx, Ny, plan, iqk_amx_thread_rank(from, nth), nth);
+            // half of it at most, all of one block of rows
+            uint32_t id, first;
+            const int n = iqk_share_steal_within(slots, from, most/2, (int)units_of_block(theirs), &id, &first);
+            if (n > 0) compute(theirs, first, n);
+        }
+    }
+    if (ready) {
+        _tile_release();
+        const long n_blk = plan.n_blk < 1 ? 1 : plan.n_blk;
+        p.done((n_tokens + n_blk - 1)/n_blk);
+    }
 }
 
 bool iqk_amx_mul_mat(long Nx, long Ny, long ne00, int typeA, const void * A, long strideA,
@@ -839,17 +979,13 @@ bool iqk_amx_mul_mat(long Nx, long Ny, long ne00, int typeA, const void * A, lon
     if (const int mode = mul_mode(); mode > 0) {
         // a group of threads on the same tokens is on one node, and has those that the threads of this node prepared
         const MulPlan plan = mul_plan(Nx, Ny, ne00, nth, nodes_of(nth));
-        const int parts_x = nth/plan.parts_t, rank = iqk_amx_thread_rank(ith, nth);
-        long x, nx, t, nt;
-        split((Nx + 31)/32, rank%parts_x, parts_x, x, nx);
-        split((Ny + 31)/32, rank/parts_x, plan.parts_t, t, nt);
-        if (nx <= 0 || nt <= 0) return true;
-        const long x1 = 32*(x + nx) < Nx ? 32*(x + nx) : Nx;
+        const MulPart part = mul_part(Nx, Ny, plan, iqk_amx_thread_rank(ith, nth), nth);
+        if (part.x0 >= part.x1 || part.n_lots <= 0) return true;
         auto & buf = buffers();
         int * lots = (int *)grow(buf.o, (size_t)((Ny + 31)/32)*sizeof(int));
         iqk_amx_token_order(Ny, 32, nth, lots);
         configure_tiles();
-        product_by_plan(32*x, x1, lots + t, nt, Ny, ne00, (const char *)A, strideA, (const char *)B, strideB, C, stride_C, plan,
+        product_by_plan(part.x0, part.x1, lots + part.l0, part.n_lots, Ny, ne00, (const char *)A, strideA, (const char *)B, strideB, C, stride_C, plan,
                         mode > 1 ? mul_depth(ne00) : 0);
         _tile_release();
         return true;
@@ -2527,6 +2663,9 @@ int  iqk_amx_thread_rank(int ith, int) { return ith; }
 void iqk_amx_token_order(long, int, int, int *) {}
 void iqk_amx_from_float(const float *, void *, int64_t) {}
 bool iqk_amx_mul_mat(long, long, long, int, const void *, long, const void *, long, float *, long, int, int) { return false; }
+void iqk_amx_mul_share_enable(int) {}
+bool iqk_amx_mul_share_init(void *, long, long, long, int, int, int) { return false; }
+void iqk_amx_mul_share_run(void *, int, long, long, long, const void *, long, const void *, long, float *, long, int, int) {}
 int  iqk_amx_attn(void) { return 0; }
 void iqk_amx_attn_enable(int) {}
 void iqk_amx_attn_reuse(int) {}

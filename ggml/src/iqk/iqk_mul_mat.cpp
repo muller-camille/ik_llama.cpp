@@ -980,6 +980,12 @@ int share_unit_rows(long Nx, long Ny, int typeA, int typeB, long strideA, int nt
 
 extern "C" IQK_API bool iqk_mul_mat_share_init(void * vslots, long Nx, long Ny, long ne00, int typeA, long strideA, int typeB, int ith, int nth) {
     auto & mine = ((ShareSlot *)vslots)[ith].range;
+    if (typeB == GGML_TYPE_BF16) {
+        // a batch of tokens through the tiles of AMX
+        if (iqk_amx_mul_share_init(vslots, Nx, Ny, ne00, typeA, ith, nth)) return true;
+        mine.store(0, std::memory_order_release);
+        return false;
+    }
     const int rows = share_unit_rows(Nx, Ny, typeA, typeB, strideA, nth);
     MulMat mm;
     if (!rows || !MulMat::prepare(typeA, typeB, ne00, mm, Ny)) {
@@ -1006,6 +1012,10 @@ extern "C" IQK_API bool iqk_mul_mat_share_run(void * vslots, int steal, long Nx,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
         float * C, long stride_C, int ith, int nth) {
+    if (typeB == GGML_TYPE_BF16) {
+        iqk_amx_mul_share_run(vslots, steal, Nx, Ny, ne00, A, strideA, B, strideB, C, stride_C, ith, nth);
+        return true;
+    }
     auto slots = (ShareSlot *)vslots;
     const int rows = share_unit_rows(Nx, Ny, typeA, typeB, strideA, nth);
     if (!rows) {
@@ -1730,6 +1740,27 @@ extern "C" IQK_API int iqk_share_steal(void * vslots, int from, int want, uint32
         const uint32_t next = run_next(r), end = run_end(r);
         if (next >= end) return 0;
         const uint32_t n = std::min<uint32_t>(std::max(1, want), end - next);
+        if (theirs.compare_exchange_weak(r, run_pack(run_id(r), next, end - n), std::memory_order_acq_rel, std::memory_order_acquire)) {
+            *id = run_id(r);
+            *first = end - n;
+            g_share_stolen.fetch_add(n, std::memory_order_relaxed);
+            return (int)n;
+        }
+    }
+}
+
+extern "C" IQK_API int iqk_share_left(void * vslots, int from) {
+    const uint64_t r = ((ShareSlot *)vslots)[from].range.load(std::memory_order_relaxed);
+    return run_next(r) < run_end(r) ? (int)(run_end(r) - run_next(r)) : 0;
+}
+
+extern "C" IQK_API int iqk_share_steal_within(void * vslots, int from, int want, int block, uint32_t * id, uint32_t * first) {
+    auto & theirs = ((ShareSlot *)vslots)[from].range;
+    uint64_t r = theirs.load(std::memory_order_acquire);
+    for (;;) {
+        const uint32_t next = run_next(r), end = run_end(r);
+        if (next >= end) return 0;
+        const uint32_t n = std::min<uint32_t>({ (uint32_t)std::max(1, want), end - next, (end - 1)%(uint32_t)block + 1 });
         if (theirs.compare_exchange_weak(r, run_pack(run_id(r), next, end - n), std::memory_order_acq_rel, std::memory_order_acquire)) {
             *id = run_id(r);
             *first = end - n;
@@ -3538,6 +3569,9 @@ extern "C" IQK_API int iqk_share_take(void *, int, int, uint32_t *) {
 extern "C" IQK_API int iqk_share_steal(void *, int, int, uint32_t *, uint32_t *) {
     return 0;
 }
+
+extern "C" IQK_API int iqk_share_left(void *, int) { return 0; }
+extern "C" IQK_API int iqk_share_steal_within(void *, int, int, int, uint32_t *, uint32_t *) { return 0; }
 
 extern "C" IQK_API bool iqk_moe_through_amx(long, long, long, int, int) { return false; }
 extern "C" IQK_API bool iqk_moe_wants_bf16(long, long, int, int) { return false; }
