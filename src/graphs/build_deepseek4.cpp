@@ -1,12 +1,10 @@
 #include "../llama-model.h"
 #include "../llama-context.h"
 #include "../llama-build-context.h"
+#include "../llama-amx-window.h"
 #include "../llama-draft-rows.h"
 #include "../llama-dsv4.h"
 #include "../llama-spec-features-dflash.h"
-#if GGML_USE_IQK_MULMAT
-#include "iqk/iqk_amx.h"
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -594,20 +592,6 @@ static ggml_tensor * dsv4_repeat_streams(ggml_context * ctx, ggml_tensor * t, in
 
     GGML_ASSERT(t->ne[3] == 1);
     return ggml_repeat_4d(ctx, t, t->ne[0], t->ne[1], t->ne[2], n_stream);
-}
-
-// Layers without compressed rows, 0 and 1 of DeepSeek-V4.1, see the rows of the sliding window alone. They have no list of rows, and in
-// a batch their attention does not go through the tiles of AMX as that of the other layers does (GGML_AMX_ATTN=1). With
-// GGML_AMX_WINDOW=1 they get one, made from the mask: the scores and the sums are then rounded as in the other layers, and
-// the text after a prompt is another one. The rows of the list, or -1 for none.
-static int dsv4_window_list(const llama_hparams & hparams, int64_t n_tokens) {
-#if GGML_USE_IQK_MULMAT
-    static const bool on = [] { const char * env = getenv("GGML_AMX_WINDOW"); return env && atoi(env) > 0; }();
-    if (on && n_tokens >= 32 && hparams.n_swa > 0 && iqk_amx_attn()) return (int) hparams.n_swa;
-#else
-    GGML_UNUSED(hparams); GGML_UNUSED(n_tokens);
-#endif
-    return -1;
 }
 
 static ggml_tensor * dsv4_build_attn(
@@ -1648,7 +1632,7 @@ static ggml_tensor * ds4_attention(ggml_cgraph * gf, ggml_context * ctx0, llm_bu
         attn = build_the_attn(raw_k, raw_mask, hca_mask, lctx.dsv4.cache.hca_k[il], lctx.dsv4.hca_ctx, "hca", n_hca, nullptr, nullptr);
         cb(attn, "attn_hca", il);
     } else {
-        attn = dsv4_build_attn(ctx0, hparams, cparams, q, raw_k, raw_k, raw_mask, model.layers[il].attn_sinks, kq_scale, cb, il, dsv4_window_list(hparams, n_tokens), gf);
+        attn = dsv4_build_attn(ctx0, hparams, cparams, q, raw_k, raw_k, raw_mask, model.layers[il].attn_sinks, kq_scale, cb, il, llama_amx_window_rows(hparams.n_swa, n_tokens), gf);
         cb(attn, "attn_raw", il);
     }
     ggml_build_forward_expand(gf, attn);
@@ -2646,7 +2630,7 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
                 n_tokens > 1 ? top_k : nullptr, hca_n_visible);
         cb(attn, "attn_hca", il);
     } else {
-        attn = dsv4_build_attn(ctx0, hparams, cparams, q, raw_k, raw_k, raw_mask, model.layers[il].attn_sinks, kq_scale, cb, il, dsv4_window_list(hparams, n_tokens), gf);
+        attn = dsv4_build_attn(ctx0, hparams, cparams, q, raw_k, raw_k, raw_mask, model.layers[il].attn_sinks, kq_scale, cb, il, llama_amx_window_rows(hparams.n_swa, n_tokens), gf);
         cb(attn, "attn_raw", il);
     }
     ggml_build_forward_expand(gf, attn);

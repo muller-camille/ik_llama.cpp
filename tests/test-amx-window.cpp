@@ -1,10 +1,10 @@
 // The attention of a batch on a sliding window, layers 0 and 1 of DeepSeek-V4.1, through the tiles of AMX with a list of rows made from
-// the mask (GGML_AMX_WINDOW=1, dsv4_window_list in src/graphs/build_deepseek4.cpp), against sums written out here in double
+// the mask (GGML_AMX_WINDOW=1, src/llama-amx-window.h), against sums written out here in double
 // precision: as near as the rounding of the scores and the weights to bf16 allows, and the same for any number of threads.
 // Random numbers, no model. Does nothing where there is no AMX.
 
 #include "ggml.h"
-#include "../ggml/src/iqk/iqk_amx.h"
+#include "../src/llama-amx-window.h"
 
 #include <algorithm>
 #include <cmath>
@@ -19,6 +19,16 @@ int main() {
     if (!iqk_amx_attn() || !iqk_amx_attn_fits(GGML_TYPE_F16, GGML_TYPE_F16, 1, D, D, 0.0f)) {
         printf("no AMX-BF16 here: nothing to test\n");
         return 0;
+    }
+    // the switch, as the graph of the model asks for it: only for a batch, and only with the attention through AMX
+    setenv("GGML_AMX_WINDOW", "1", 1);
+    const bool batch = llama_amx_window_rows(n_win, 2048) == n_win, few = llama_amx_window_rows(n_win, 4) == -1, none = llama_amx_window_rows(0, 2048) == -1;
+    iqk_amx_attn_enable(0);
+    const bool off = llama_amx_window_rows(n_win, 2048) == -1;
+    iqk_amx_attn_enable(1);
+    if (!batch || !few || !none || !off) {
+        printf("FAILED: GGML_AMX_WINDOW=1 is not followed (%d %d %d %d)\n", batch, few, none, off);
+        return 1;
     }
     std::mt19937 rng(5);
     std::normal_distribution<float> g(0, 1);
