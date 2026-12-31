@@ -38,7 +38,8 @@
 #            drafter propose, comme avant. Le modèle vérifie toujours chaque token, comme ceux du drafter. Le texte
 #            peut différer de quelques mots, comme entre une réponse avec et sans drafter : d'autres tokens sont
 #            calculés ensemble, et leurs arrondis changent. Un nombre plus petit : pas plus de tokens que cela. Sert
-#            aussi sans drafter. Pas encore mesuré : VARS=PASSAGES=15 ./profil.sh le mesure.
+#            aussi sans drafter. Mesuré avec rhel8-b5504 sur des fichiers récrits avec un nom changé : 87 tokens/s au lieu
+#            de 55, et la même vitesse qu'avant là où rien ne se répète.
 #   MMPROJ   fichier de l'encodeur d'images dans NFS, vide par défaut : le modèle ne lit alors que du
 #            texte, et le serveur refuse une image (« image input is not supported »). DeepSeek-V4.1-Flash
 #            lit les images avec son encodeur, un fichier à part du dépôt du modèle : mmproj-F16.gguf

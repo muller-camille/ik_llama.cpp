@@ -557,6 +557,68 @@ A batch of 2048 tokens takes 2,638 ms instead of 3,396:
 
 **`GGML_AMX_STREAM=1` on the model**, the same day, with `GGML_AMX_EXPERTS_BF16=1` in both passes: the long text read at 947.5 tokens/s instead of 946.6, 29.83 tokens/s generated after it instead of 29.93, `attn_q_b` 163 ms per batch in both, the same fingerprint `d20cf6dbd10d`. The short text gives `37f9babf3536` with the experts in bf16 as well. The option acts only on results that start on a cache line, which in this release was a matter of chance, and nothing said how many did: this measurement does not tell what it gives where it acts.
 
+## `rhel8-b5504`: a prompt read 13% faster, 19% with the results past the caches
+
+31 Dec, 32 threads, DSpark, `CONTEXTE=400000`, `CTX=1048576`, 5 tries, the long text read once per pass, with the settings now in `~/.deepseek.conf`: `GGML_AMX_ATTN=1` and `GGML_AMX_EXPERTS_BF16=1`. `rhel8-b5500`, `rhel8-b5501` and `rhel8-b5503` were not measured on their own. `rhel8-b5497` is given with the same settings.
+
+| | `rhel8-b5497` | `rhel8-b5504` |
+|---|---|---|
+| The text of 318,961 tokens read, tokens/s | 950.4 | 1076.5 |
+| Time to read it | 336 s | 296 s |
+| Generated after it (lowest, highest try) | 30.08 (27.67, 32.11) | 31.02 (29.07, 32.34) |
+| A step of the draft | 73.3 ms | 71.0 ms |
+| Generated after a short prompt | 34.39 (30.62, 39.10) | 34.73 (31.11, 39.01) |
+| A step of the draft | 59.2 ms | 58.5 ms |
+| Fingerprints, short and long | `37f9babf3536`, `d20cf6dbd10d` | the same |
+
+One setting changed at a time, the long text:
+
+| | Read, tokens/s | | A step of the draft | Fingerprint |
+|---|---|---|---|---|
+| as above | 1076.5 | | 71.0 ms | `d20cf6dbd10d` |
+| `GGML_AMX_STREAM=1` | 1131.2 | +5.1% | 71.0 ms | the same |
+| `UBATCH=4096` | 1132.0 | +5.2% | 70.0 ms | `4cf3f4e48a2b` |
+| `GGML_AMX_SHARED_BF16=1` | 1097.4 | +1.9% | 70.3 ms | `9d738c63c252` |
+| `GGML_AMX_WINDOW=1` | 1095.1 | +1.7% | 70.3 ms | `08ac86328f52` |
+
+The tokens generated per second of the last three passes (30.77, 30.18 and 32.30) are those of other texts, of which the drafter guesses more or less: the steps take the same time. Whether the answers are as good was not compared. The settings were not tried together.
+
+**Passages that the model writes a second time** (`PASSAGES=15`), five scripts written again with a name changed, 600 tokens of each:
+
+| | without | `PASSAGES=15` |
+|---|---|---|
+| Tokens/s (lowest, highest try) | 54.63 (53.72, 56.18) | 87.14 (81.40, 89.59) |
+| Tokens per step, time of a step | 4.41, 80.7 ms | 13.10, 150.5 ms |
+| Proposed tokens that were kept | 95% | 96% |
+| After a short question, where nothing repeats | 34.73 | 34.56 |
+
+The first of the five texts has the same fingerprint both ways (`3698181e7a97`), and so has the answer to the short question.
+
+| Per batch of 2048 tokens, ms | `rhel8-b5497` | `rhel8-b5504` | `GGML_AMX_STREAM=1` |
+|---|---|---|---|
+| Experts, up and gate, then down | 467 + 267 | 473 + 263 | 446 + 219 |
+| Attention, with the rotations around it | 238 | 235 | 244 |
+| Indexer | 256 | 115 | 114 |
+| `attn_q_b` | 163 | 114 | 71 |
+| `attn_output_a`, `attn_output_b` | 108, 107 | 103, 110 | 110, 112 |
+| Shared expert, up and gate, then down | 101 + 31 | 101 + 28 | 102 + 29 |
+| Hyper-connections | 104 | 105 | 105 |
+| Scores of the experts | 51 | 24 | 24 |
+| The whole batch | 2,114 | 1,885 | 1,794 |
+| Between two batches, on one thread: inputs, checkpoint | 13.3, 16.9 | 2.2, 4.3 | 2.2, 4.2 |
+
+- **The indexer takes less than half of the time**: 141 of the 229 ms. By `llama-amx-bench`, 14% less with one pass over the keys instead of one for every 13 tokens, and 5% less with the heads as the rows of the tiles; the rest does not show on its own.
+- **`attn_q_b` 49 ms, the scores of the experts 27 ms, and 24 ms less between two batches** make the rest.
+- **Asking ahead for the inputs of the experts does nothing** (`GGML_AMX_TOKENS_AHEAD`): 1.47 µs per token of an expert to put them side by side instead of 1.41, and on its own the bf16 kernel is 1.4% faster without it.
+- **Results past the caches help where a matrix has many rows, and cost a little elsewhere**: 114 ms less for the experts and `attn_q_b`, some 18 ms more for the attention, `attn_output_a` and `attn_output_b`, which read or write what is needed again right away.
+- **The shared expert in bf16** takes 67 ms instead of 101, and **layers 0 and 1 through AMX** save 30 ms.
+- **A batch of 4096 tokens** takes 3,582 ms, 1,791 for 2048: the weights of the experts are read once for twice the tokens. A request that is stopped, or another one that comes in, waits for the batch at hand, 3.6 s instead of 1.9.
+- **A draft after the long text**: its attention takes 152 µs a layer and thread instead of 194, its indexer 4.8 ms per step instead of 6.5, the graph of the model 58.3 ms instead of 60.6.
+
+**The memory.** `llama-amx-bench` now places its threads on the two sockets: 469 GB/s, each thread reading one place on its own node, 70% of the 666 of the 16 modules. Asking further ahead gives 472 at best, and several places at a time are slower. While a draft is computed the experts are read at 396 to 404 GB/s and the output matrix at 442. With all the weights at 469 GB/s, a step of 71.0 ms would be some 7 ms shorter: that is what is left there, at most.
+
+In the other parts of `llama-amx-bench` the line that follows `without AMX` is up to 20% slower than the lines with the same or nearly the same settings, although each way runs once before it is timed. It is the first line of each part, which the others are compared to: for a small difference, compare with the line `tokens not asked for ahead` instead.
+
 ## Where the time goes
 
 ```
