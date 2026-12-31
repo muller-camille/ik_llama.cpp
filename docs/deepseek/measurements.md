@@ -581,7 +581,16 @@ One setting changed at a time, the long text:
 | `GGML_AMX_SHARED_BF16=1` | 1097.4 | +1.9% | 70.3 ms | `9d738c63c252` |
 | `GGML_AMX_WINDOW=1` | 1095.1 | +1.7% | 70.3 ms | `08ac86328f52` |
 
-The tokens generated per second of the last three passes (30.77, 30.18 and 32.30) are those of other texts, of which the drafter guesses more or less: the steps take the same time. Whether the answers are as good was not compared. The settings were not tried together.
+The tokens generated per second of the last three passes (30.77, 30.18 and 32.30) are those of other texts, of which the drafter guesses more or less: the steps take the same time. Whether the answers are as good was not compared.
+
+**All of them together**, in a second run the same day, with `PASSAGES=15` as well (nothing repeats in these texts, and it proposed nothing):
+
+| `GGML_AMX_STREAM=1`, `GGML_AMX_SHARED_BF16=1`, `GGML_AMX_WINDOW=1` | Read, tokens/s | Time to read it | Generated after it (lowest, highest try) | A step of the draft | Fingerprint |
+|---|---|---|---|---|---|
+| batches of 2048 tokens | 1145.9 | 278 s | 30.04 (26.67, 31.69) | 72.6 ms | `c8e2fb9716df` |
+| `UBATCH=4096` | 1221.4 | 261 s | 32.51 (30.70, 34.94) | 69.6 ms | `463057ecdc29` |
+
+After the short prompt 34.65 tokens/s, 58.6 ms a step, `37f9babf3536` as before. The gains of the four settings multiplied would be 1172 and 1233 tokens/s: with batches of 4096 tokens they nearly add up, with 2048 they do not. The threads need as long for their own work as in the passes with one setting (their phases are within 2%), but they wait for each other longer: they are busy 86% of the attention, `attn_output_a` and `attn_output_b` in both passes, and 80% of the shared expert, instead of 89 to 94% before. Whether something else ran on the machine or this comes with the settings, the figures do not say. In `attn_q_b` and `ffn_down_shexp`, where a thread that is done takes tokens from the others, they are busy 93 to 96%.
 
 **Passages that the model writes a second time** (`PASSAGES=15`), five scripts written again with a name changed, 600 tokens of each:
 

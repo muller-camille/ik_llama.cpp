@@ -15,7 +15,7 @@ The same as a table:
 |---|---|---|
 | Generating, without a draft | 9.4 tokens/s | 22.9 tokens/s |
 | Generating with the DSpark draft | 25.6 tokens/s | 29.6 tokens/s (27.2 to 33.6 with the subject) |
-| Reading a prompt | 236 tokens/s | 361 tokens/s, and 452 with `GGML_AMX_ATTN=1` (see below); a text of 318,961 tokens at 1131 tokens/s with `rhel8-b5504` and the switches of [its measurement](docs/deepseek/measurements.md#rhel8-b5504-a-prompt-read-13-faster-19-with-the-results-past-the-caches) |
+| Reading a prompt | 236 tokens/s | 361 tokens/s, and 452 with `GGML_AMX_ATTN=1` (see below); a text of 318,961 tokens at 1131 to 1221 tokens/s with `rhel8-b5504` and the switches of [its measurement](docs/deepseek/measurements.md#rhel8-b5504-a-prompt-read-13-faster-19-with-the-results-past-the-caches) |
 | Starting the server again, a conversation of 10,547 tokens | read again from its first token, 29 s (computed from the reading speed) | back from a RAM disk in 0.5 s |
 | A request larger than the context | refused, then read all the same for 6 to 7 minutes | refused at once |
 | Agents and tools | a model could not write a Metabase query | tool calls, DeepSeek's API and DeepSeek Harness work |
