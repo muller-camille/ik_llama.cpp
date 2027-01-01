@@ -237,7 +237,19 @@ fi
 mkdir -p /mnt/ramdisk/model
 # le cache de prompts du serveur, s'il est demandé sur son RAM disk (le serveur crée le dossier lui-même)
 case $CACHE_DIR in
-    /mnt/dscache|/mnt/dscache/*) monter /mnt/dscache "size=$CACHE_DISK,mpol=interleave,mode=0700,uid=$(id -u),gid=$(id -g)" ;;
+    /mnt/dscache|/mnt/dscache/*)
+        # huge=within_size : de grandes pages pour les conversations, qui s'écrivent et se relisent alors plus vite, et
+        # pas pour les petits fichiers, qui prendraient 2 Mio chacun
+        monter /mnt/dscache "size=$CACHE_DISK,huge=within_size,mpol=interleave,mode=0700,uid=$(id -u),gid=$(id -g)"
+        # monté par une version d'avant : l'option s'ajoute sans rien démonter, pour les fichiers écrits ensuite
+        if ! grep -q '^[^ ]* /mnt/dscache tmpfs [^ ]*huge=' /proc/mounts; then
+            if sudo mount -o remount,huge=within_size /mnt/dscache; then
+                echo "/mnt/dscache : de grandes pages pour les conversations écrites à partir de maintenant"
+            else
+                echo "/mnt/dscache reste sans grandes pages : les conversations s'y écrivent moins vite."
+            fi
+        fi
+        ;;
 esac
 
 # Les fichiers découpés pour COPIES=shard n'ont pas les experts : ils ne servent qu'à --numa-shard, et rsync les

@@ -5,6 +5,9 @@
 // One file per conversation, p-<model>-<number>.ikpc:
 //   a header, the description of the prompt (text, the caller's), the state of the sequence, its context
 //   checkpoints, an end mark.
+// Several threads copy the state and the checkpoints (n_threads). When a conversation is taken back its checkpoints stay
+// in the file, where they are read if one is restored: the room of the file is given back once it is removed and no
+// checkpoint lies in it any more.
 // A file is written under another name and gets its name once it is complete, never in the place of another
 // file; the room for it is reserved before anything is written, so a full RAM disk makes the write fail at its
 // start and nothing else. One server at a time uses a directory (a lock file), and it takes only files that
@@ -15,6 +18,7 @@
 #pragma once
 
 #include "server-bytes.h"
+#include "../../src/llama-copy.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -22,6 +26,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -53,7 +58,7 @@ struct server_prompt_store {
         int32_t pos_min, pos_max;
         int64_t n_tokens;
         bool    prompt_end;
-        server_bytes data;
+        server_ckpt_bytes data;
         bool    lcp_root = false;
     };
     // a conversation in the directory
@@ -75,6 +80,8 @@ struct server_prompt_store {
     // (An earlier version of the server made the fingerprint of more than the model.)
     std::vector<uint64_t> also_read;
     uint64_t    next_seq    = 1;
+    int         n_threads    = 1;    // at most, for the copies of a conversation (llama_copy_threads)
+    bool        ckpt_in_file = true; // the checkpoints that are read back stay in the file; false: a copy in memory
     std::string error;           // why the last call failed
     bool        no_room = false; // the last write failed for lack of room in the directory
 
@@ -236,18 +243,9 @@ struct server_prompt_store {
             fail("no room for " + std::to_string(h.total_size >> 20) + " MiB in " + dir);
         }
         ok = ok && put(fd, &h, sizeof(h), 0) && put(fd, meta.data(), meta.size(), sizeof(h));
-        if (ok && state_size > 0) ok = put_state(fd, h.state_off, state_size, fill, tmp);
-        uint64_t at = h.state_off + state_size;
-        for (size_t i = 0; ok && i < ckpts.size(); ++i) {
-            ckpt_record r;
-            memset(&r, 0, sizeof(r));
-            r.pos_min = ckpts[i].pos_min; r.pos_max = ckpts[i].pos_max; r.n_tokens = ckpts[i].n_tokens;
-            r.size = ckpts[i].size; r.prompt_end = ckpts[i].prompt_end ? 1 : 0; r.lcp_root = ckpts[i].lcp_root ? 1 : 0;
-            ok = put(fd, &r, sizeof(r), at) && put(fd, ckpts[i].data, ckpts[i].size, at + sizeof(r));
-            at += sizeof(r) + ckpts[i].size;
-        }
+        ok = ok && put_state(fd, h.state_off, state_size, fill, ckpts, tmp);
         const uint32_t end = k_end;
-        ok = ok && put(fd, &end, sizeof(end), at);
+        ok = ok && put(fd, &end, sizeof(end), h.total_size - sizeof(end));
         struct stat st;
         const int64_t written_ns = fstat(fd, &st) == 0 ? ns_of(st) : 0;
         ok = (::close(fd) == 0) && ok;
@@ -283,20 +281,40 @@ struct server_prompt_store {
         begin();
         const int fd = ::open(e.path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) return fail("cannot open " + e.path);
-        uint64_t at = e.state_off + e.state_size;
+        const uint64_t begin_at = e.state_off + e.state_size;
+        const uint64_t end_at   = begin_at + e.n_ckpt*sizeof(ckpt_record) + e.ckpt_size;
+        // where the checkpoints lie, for as long as one of them is kept; without it each one is copied
+        std::shared_ptr<const void> file;
+        const uint8_t * base = nullptr; // of begin_at
+        if (ckpt_in_file && e.ckpt_size > 0) {
+            const uint64_t from = begin_at/page_size()*page_size();
+            const size_t   size = (size_t) (end_at - from);
+            void * p = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, (off_t) from);
+            if (p != MAP_FAILED) {
+                file = std::shared_ptr<const void>(p, [size] (const void * q) { munmap((void *) q, size); });
+                base = (const uint8_t *) p + (begin_at - from);
+            }
+        }
+        uint64_t at = begin_at;
         bool ok = true;
         for (uint64_t i = 0; ok && i < e.n_ckpt; ++i) {
             ckpt_record r;
-            ok = get(fd, &r, sizeof(r), at);
+            ok = at + sizeof(r) <= end_at && get(fd, &r, sizeof(r), at);
             if (!ok) break;
             ckpt_out c;
             c.pos_min = r.pos_min; c.pos_max = r.pos_max; c.n_tokens = r.n_tokens; c.prompt_end = r.prompt_end != 0;
             c.lcp_root = r.lcp_root != 0;
+            at += sizeof(r);
             // a size that the file cannot hold: not a file of ours any more
-            if (r.size > e.ckpt_size) { ok = false; break; }
-            c.data.resize(r.size);
-            ok = get(fd, c.data.data(), r.size, at + sizeof(r));
-            at += sizeof(r) + r.size;
+            if (r.size > end_at - at) { ok = false; break; }
+            if (file) {
+                c.data = server_ckpt_bytes(file, base + (at - begin_at), (size_t) r.size);
+            } else {
+                server_bytes data((size_t) r.size);
+                ok = get(fd, data.data(), r.size, at);
+                c.data = std::move(data);
+            }
+            at += r.size;
             out.push_back(std::move(c));
         }
         if (!ok) fail("cannot read the checkpoints of " + e.path);
@@ -343,33 +361,65 @@ private:
         const size_t n = strlen(suffix);
         return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
     }
-    // room for the whole file, taken now
+    // Room for the whole file, taken now. Its size first: a tmpfs mounted with huge=within_size gives large pages only inside
+    // the size that a file has.
     static bool reserve(int fd, uint64_t size) {
+        if (ftruncate(fd, (off_t)size) != 0) return false;
 #if defined(__linux__)
         int r;
         do { r = posix_fallocate(fd, 0, (off_t)size); } while (r == EINTR);
         errno = r;
         return r == 0;
 #else
-        return ftruncate(fd, (off_t)size) == 0;
+        return true;
 #endif
     }
-    // The state, from the caller to the file. Where the room was really taken (Linux) it is written through a
-    // mapping, without a copy: writing into a mapped file that has no room left would kill the process, which
-    // cannot happen then. Elsewhere it goes through a buffer.
-    bool put_state(int fd, uint64_t at, uint64_t size, const std::function<bool(uint8_t *)> & fill, const std::string & name) {
+    static ckpt_record record_of(const ckpt_in & c) {
+        ckpt_record r;
+        memset(&r, 0, sizeof(r));
+        r.pos_min = c.pos_min; r.pos_max = c.pos_max; r.n_tokens = c.n_tokens;
+        r.size = c.size; r.prompt_end = c.prompt_end ? 1 : 0; r.lcp_root = c.lcp_root ? 1 : 0;
+        return r;
+    }
+    // The state, from the caller to the file, and the checkpoints after it. Where the room was really taken (Linux) they are
+    // written through a mapping, by several threads at once: writing into a mapped file that has no room left would kill
+    // the process, which cannot happen then. Elsewhere the state goes through a buffer.
+    bool put_state(int fd, uint64_t at, uint64_t state_size, const std::function<bool(uint8_t *)> & fill, const std::vector<ckpt_in> & ckpts,
+                   const std::string & name) {
+        uint64_t size = state_size;
+        for (const auto & c : ckpts) size += sizeof(ckpt_record) + c.size;
+        if (size == 0) return true;
 #if defined(__linux__)
         void * p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)at);
         if (p == MAP_FAILED) return fail("cannot map " + name);
-        const bool ok = fill((uint8_t *)p);
+        const bool ok = state_size == 0 || fill((uint8_t *)p);
+        if (ok) {
+            uint8_t * to = (uint8_t *)p + state_size;
+            std::vector<llama_copy> copies;
+            for (const auto & c : ckpts) {
+                const ckpt_record r = record_of(c);
+                memcpy(to, &r, sizeof(r));
+                to += sizeof(r);
+                copies.push_back({ to, c.data, c.size });
+                to += c.size;
+            }
+            llama_copy_all(copies, llama_copy_threads(size - state_size, n_threads));
+        }
         munmap(p, size);
         errno = 0;
         return ok || fail("the state could not be copied");
 #else
         std::vector<uint8_t> buf;
-        try { buf.resize(size); } catch (const std::exception &) { errno = ENOMEM; return fail("no memory for " + name); }
-        if (!fill(buf.data())) { errno = 0; return fail("the state could not be copied"); }
-        return put(fd, buf.data(), size, at) || fail("cannot write " + name);
+        try { buf.resize(state_size); } catch (const std::exception &) { errno = ENOMEM; return fail("no memory for " + name); }
+        if (state_size > 0 && !fill(buf.data())) { errno = 0; return fail("the state could not be copied"); }
+        bool ok = put(fd, buf.data(), state_size, at);
+        at += state_size;
+        for (const auto & c : ckpts) {
+            const ckpt_record r = record_of(c);
+            ok = ok && put(fd, &r, sizeof(r), at) && put(fd, c.data, c.size, at + sizeof(r));
+            at += sizeof(r) + c.size;
+        }
+        return ok || fail("cannot write " + name);
 #endif
     }
     static bool put(int fd, const void * data, uint64_t size, uint64_t at) {

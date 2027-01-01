@@ -402,7 +402,7 @@ struct server_prompt_checkpoint {
     // more than llama_replay_keep() tokens (server-replay.h). Read from data, which says it too.
     bool needs_replay = false;
 
-    server_bytes data;
+    server_ckpt_bytes data;
 
     // disk-spill location when data was offloaded (empty = resident / no spill)
     std::string spill_path;
@@ -566,8 +566,9 @@ struct server_prompt_cache {
 
     // The prompt of slot id_slot goes to a file. fill gets the place of the state_size bytes of the state and says
     // whether it put them there; pos_max is the last position of that state. When the directory has no room, the
-    // older states of this conversation go first, then the oldest prompts, until the file fits.
-    bool save_to_store(const server_prompt & prompt, size_t state_size, const std::function<bool(uint8_t *)> & fill,
+    // older states of this conversation go first, then the oldest prompts, until the file fits. The checkpoints of the
+    // prompt then lie in the new file.
+    bool save_to_store(server_prompt & prompt, size_t state_size, const std::function<bool(uint8_t *)> & fill,
                        int id_slot, llama_pos pos_max);
 
     // removes a prompt, with its file

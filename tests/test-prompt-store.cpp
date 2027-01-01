@@ -6,6 +6,7 @@
 
 #include "../examples/server/server-prompt-store.h"
 
+#include <cstddef>
 #include <cstdlib>
 #include <random>
 #include <string>
@@ -47,8 +48,8 @@ static conversation make(size_t state_size, int n_ckpt) {
         server_prompt_store::ckpt_out k;
         k.pos_min = (int32_t)(rng()%1000); k.pos_max = k.pos_min + (int32_t)(rng()%100000);
         k.n_tokens = (int64_t)rng()*7; k.prompt_end = i == n_ckpt - 2; k.lcp_root = i == 1;
-        const std::vector<uint8_t> b = bytes(i == 1 ? 0 : 1 + rng()%70000);
-        k.data.assign(b.begin(), b.end());
+        const std::vector<uint8_t> b = bytes(i == 1 ? 0 : i == 3 ? ((size_t) 5 << 20) + rng()%5000 : 1 + rng()%70000);
+        k.data = server_bytes(b.begin(), b.end());
         c.ckpts.push_back(std::move(k));
     }
     return c;
@@ -61,6 +62,10 @@ static bool write(server_prompt_store & store, conversation & c, bool fill_ok = 
         if (fill_ok) memcpy(dst, c.state.data(), c.state.size());
         return fill_ok;
     }, in, c.entry);
+}
+
+static bool same_bytes(const server_ckpt_bytes & a, const server_ckpt_bytes & b) {
+    return a.size() == b.size() && a.empty() == (a.size() == 0) && (a.empty() || memcmp(a.data(), b.data(), a.size()) == 0);
 }
 
 // what the store gives for an entry is what the conversation was made of
@@ -77,10 +82,21 @@ static bool same(server_prompt_store & store, const server_prompt_store::entry &
     size_t total = 0;
     for (size_t i = 0; i < got.size(); ++i) {
         const auto & a = got[i]; const auto & b = c.ckpts[i];
-        if (a.pos_min != b.pos_min || a.pos_max != b.pos_max || a.n_tokens != b.n_tokens || a.prompt_end != b.prompt_end || a.lcp_root != b.lcp_root || a.data != b.data) return false;
+        if (a.pos_min != b.pos_min || a.pos_max != b.pos_max || a.n_tokens != b.n_tokens || a.prompt_end != b.prompt_end || a.lcp_root != b.lcp_root || !same_bytes(a.data, b.data) ||
+            a.data.in_file() != (store.ckpt_in_file && e.ckpt_size > 0)) return false;
         total += a.data.size();
     }
     return total == e.ckpt_size;
+}
+
+static std::vector<uint8_t> whole_file(const std::string & path) {
+    std::vector<uint8_t> res;
+    if (FILE * f = fopen(path.c_str(), "rb")) {
+        uint8_t buf[65536];
+        for (size_t n; (n = fread(buf, 1, sizeof(buf), f)) > 0;) res.insert(res.end(), buf, buf + n);
+        fclose(f);
+    }
+    return res;
 }
 
 static size_t count_files(const std::string & dir) {
@@ -123,6 +139,66 @@ int main() {
         ok = true;
         for (auto & c : all) ok = stat(c.entry.path.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600 && ok;
         check(ok, "the files are for their owner only");
+
+        // several threads, or checkpoints that are copied into memory: the same files and the same bytes
+        for (const int n_threads : { 2, 7, 16 }) for (const bool in_file : { true, false }) {
+            store.n_threads    = n_threads;
+            store.ckpt_in_file = in_file;
+            ok = true;
+            for (auto & c : all) {
+                conversation again = make(0, 0);
+                again.meta = c.meta; again.state = c.state;
+                for (const auto & k : c.ckpts) again.ckpts.push_back(k);
+                ok = write(store, again) && same(store, again.entry, c) && ok;
+                std::vector<uint8_t> a = whole_file(c.entry.path), b = whole_file(again.entry.path);
+                ok = ok && a.size() == b.size() && a.size() > 24 && memcmp(a.data() + 24, b.data() + 24, a.size() - 24) == 0; // but for its number
+                store.remove(again.entry);
+            }
+            check(ok, in_file ? "several threads write the same file, and the checkpoints are read in it" : "the same with the checkpoints copied into memory");
+        }
+        store.ckpt_in_file = true;
+        {
+            // checkpoints that lie in a file outlive it, go from hand to hand, and are written to the next one
+            conversation c = make(100000, 6);
+            std::vector<server_prompt_store::ckpt_out> got;
+            ok = write(store, c) && store.read_checkpoints(c.entry, got) && got.size() == 6;
+            store.remove(c.entry);
+            check(ok && access(c.entry.path.c_str(), F_OK) != 0, "a conversation is taken back and its file removed");
+            for (size_t i = 0; ok && i < got.size(); ++i) ok = got[i].data.in_file() && same_bytes(got[i].data, c.ckpts[i].data);
+            check(ok, "its checkpoints are still there");
+            server_ckpt_bytes one = got[3].data, other = std::move(got[3].data);
+            ok = got[3].data.empty() && !got[3].data.in_file() && same_bytes(one, c.ckpts[3].data) && same_bytes(other, one);
+            ok = ok && other.take().empty() && other.empty() && !other.in_file();
+            check(ok, "one is copied, moved and given up, and what it was moved from is empty");
+            got[3].data = one;
+            conversation next = make(0, 0);
+            next.meta = c.meta; next.state = c.state; next.ckpts = got;
+            ok = write(store, next) && same(store, next.entry, c);
+            got.clear(); next.ckpts.clear(); one = server_ckpt_bytes();
+            check(ok && same(store, next.entry, c), "they are written to another file from there, and read in it");
+            store.remove(next.entry);
+            // a file whose last checkpoint says that it is larger than the file: none of them is given
+            for (const bool in_file : { true, false }) {
+                store.ckpt_in_file = in_file;
+                conversation bad = make(5000, 3);
+                ok = write(store, bad) && same(store, bad.entry, bad);
+                const uint64_t last = bad.entry.state_off + bad.entry.state_size + bad.entry.n_ckpt*sizeof(server_prompt_store::ckpt_record) +
+                    bad.entry.ckpt_size - bad.ckpts.back().data.size() - sizeof(server_prompt_store::ckpt_record);
+                const uint64_t size = bad.ckpts.back().data.size() + 5;
+                FILE * f = fopen(bad.entry.path.c_str(), "r+b");
+                ok = ok && f && fseek(f, (long) (last + offsetof(server_prompt_store::ckpt_record, size)), SEEK_SET) == 0 && fwrite(&size, sizeof(size), 1, f) == 1;
+                if (f) fclose(f);
+                check(ok && !store.read_checkpoints(bad.entry, got) && got.empty() && !store.error.empty(),
+                    in_file ? "a checkpoint larger than what is left of its file is refused" : "the same where they are copied into memory");
+                store.remove(bad.entry);
+            }
+            store.ckpt_in_file = true;
+            // the memory of one that is in memory goes to another
+            server_ckpt_bytes owned = server_bytes(1000, 7);
+            const uint8_t * p = owned.data();
+            const server_bytes spare = owned.take();
+            check(spare.size() == 1000 && spare.data() == p && owned.empty(), "the memory of a checkpoint can be used again");
+        }
 
         // one server at a time
         server_prompt_store second;
