@@ -1,6 +1,6 @@
 since: rhel8-b5517
 
-Three changes with the same texts as before, not measured yet.
+Faster in three places with the same texts as before, not measured yet, and two scripts to find better settings.
 
 **Less waiting when the server goes from one long conversation to another and back.** For a conversation of 602,392 tokens, under 1 s is expected for both instead of some 3.5.
 
@@ -10,4 +10,9 @@ Three changes with the same texts as before, not measured yet.
 
 **Generation with the draft**, some 1% faster by the profile of `rhel8-b5504`: two matrices of each layer are computed together, and the small steps around them are made on the way (`GGML_DRAFT_JOIN=1` goes back).
 
-**Reading**, less than 1% faster: the queries of the attention are asked for in advance (`GGML_AMX_QUERIES_AHEAD=0` goes back) and laid out with fewer instructions, and the two matrices above are computed together in a batch too.
+**Reading**, some 1 to 2% faster: most of the queries of the attention are written in 16 bits instead of 32 (`GGML_AMX_QUERIES_BF16=0` goes back), asked for in advance (`GGML_AMX_QUERIES_AHEAD=0` goes back) and laid out with fewer instructions, and the two matrices above are computed together in a batch too. Batches of 8192 tokens (`UBATCH=8192`) choose their experts in one step like the smaller ones.
+
+**To find better settings**
+
+- **`./passages.sh`** counts, on the conversations that the server keeps in `CACHE_DIR`, how often the model wrote a passage again and what fewer tokens to be found would have given (`PASSAGES_MIN`, 12 as before). The model does not run and no text is printed.
+- **`sudo ./prefetch.sh essai`** measures the model without each of the prefetchers of the processor, and puts them back.
