@@ -149,8 +149,12 @@ static void test_ways(std::mt19937 & rng) {
     pick.pick(0, flat.data(), V, 8);
     check(pick.expected(0) > 0.9f, "what is expected there is not what was seen");
     // at another temperature nothing is known, and at 0 it is as if it was not there
-    pick.begin(0.3f, 0, 1.0f, 0.0f);
-    check(pick.pick(0, flat.data(), V, 8) == 8, "what was learnt at one temperature is used at another one");
+    bool same = true;
+    for (int n = 0; n < 50; ++n) {
+        pick.begin(0.3f, 0, 1.0f, 0.0f);
+        same = pick.pick(0, flat.data(), V, 8) == 8 && same;
+    }
+    check(same, "what was learnt at one temperature is used at another one");
     const int64_t before = pick.checked();
     pick.begin(0.0f, 40, 0.95f, 0.05f);
     check(!pick.on() && pick.pick(0, flat.data(), V, 8) == 8 && pick.accept(0, a, 4, rng) == 4 && pick.checked() == before, "it does something at temperature 0");
