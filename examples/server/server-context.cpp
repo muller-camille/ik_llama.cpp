@@ -628,6 +628,18 @@ void server_context::init() {
         const bool template_supports_thinking = params_base.use_jinja && common_chat_templates_support_enable_thinking(chat_templates.get());
         const bool enable_thinking = params_base.enable_reasoning != 0 && template_supports_thinking;
 
+        std::shared_ptr<server_late_tools> late_tools;
+        if (params_base.late_tools) {
+            if (!params_base.use_jinja || params_base.force_pure_content_parser || !common_chat_templates_support_late_tools(chat_templates.get())) {
+                LLAMA_LOG_WARN("--late-tools is not used: the chat template of this model does not write tools in the middle of a conversation\n");
+            } else {
+                const std::string dir = prompt_cache && prompt_cache->store ? prompt_cache->store->dir : std::string();
+                late_tools = std::make_shared<server_late_tools>(dir);
+                LLAMA_LOG_INFO("late tools: the tools that a client adds to a conversation are declared where they are added (%zu conversation(s) known%s%s)\n",
+                    late_tools->size(), dir.empty() ? "" : " from ", dir.c_str());
+            }
+        }
+
         chat_params = {
             /* use_jinja             */ params_base.use_jinja,
             /* prefill_assistant     */ params_base.prefill_assistant,
@@ -640,7 +652,8 @@ void server_context::init() {
             /* parallel_tool_calls  */ params_base.parallel_tool_calls,
             /* reasoning_budget      */ params_base.reasoning_budget,
             /* reasoning_budget_msg  */ params_base.reasoning_budget_message,
-            /* force_pure_content    */ params_base.force_pure_content_parser
+            /* force_pure_content    */ params_base.force_pure_content_parser,
+            /* late_tools            */ std::move(late_tools),
            // /* media_path            */ params_base.media_path,
         };
     }

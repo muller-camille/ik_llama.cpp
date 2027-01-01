@@ -54,6 +54,7 @@ namespace autoparser {
 struct generation_params {
     json                                  messages;
     json                                  tools;
+    std::optional<common_chat_tools_layout> tools_layout; // where the prompt declares them, see chat.h
     common_chat_tool_choice               tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
     json                                  json_schema;
     bool                                  parallel_tool_calls = true;

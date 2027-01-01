@@ -20,6 +20,7 @@ set(TARGET_SRCS
     server-queue.h
     server-common.cpp
     server-common.h
+    server-late-tools.h
     server-decision.cpp
     server-decision.h
     server-context.cpp

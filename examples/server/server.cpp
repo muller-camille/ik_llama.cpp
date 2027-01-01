@@ -1668,7 +1668,8 @@ int main(int argc, char ** argv) {
         json body_parsed = oaicompat_chat_params_parse(
             body,
             ctx_server.chat_params,
-            files);
+            files,
+            /* will_read = */ false);
         json prompt = body_parsed.at("prompt");
         llama_tokens tokens = tokenize_mixed(llama_get_vocab(ctx_server.ctx), prompt, true, true);
         res_ok(res, { {"input_tokens", static_cast<int>(tokens.size())} });
@@ -1680,7 +1681,7 @@ int main(int argc, char ** argv) {
         log_prompt(ctx_server.params_base, json::parse(req.body));
         auto body = json::parse(req.body);
         std::vector<raw_buffer> files; // dummy, unused
-        json data = oaicompat_chat_params_parse(body,ctx_server.chat_params, files);
+        json data = oaicompat_chat_params_parse(body, ctx_server.chat_params, files, /* will_read = */ false);
         res_ok(res, { { "prompt", std::move(data.at("prompt")) } });
     };
 

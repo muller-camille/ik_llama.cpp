@@ -13,6 +13,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -148,6 +149,18 @@ struct common_chat_tool {
     bool        strict = false; // the caller holds the arguments to the schema ("strict": true)
 };
 
+// Where a prompt declares its tools, when it does not declare all of them at its beginning: a client that adds a tool
+// in the middle of a conversation would otherwise change the first lines of the prompt, and all of it would have to be
+// read again.
+struct common_chat_tools_layout {
+    struct later_list {
+        size_t                        at = 0; // declared in a system message of its own, before messages[at]
+        std::vector<common_chat_tool> tools;
+    };
+    std::vector<common_chat_tool> first; // at the beginning, as usual
+    std::vector<later_list>       later; // in the order of their places
+};
+
 enum common_chat_tool_choice {
     COMMON_CHAT_TOOL_CHOICE_AUTO,
     COMMON_CHAT_TOOL_CHOICE_REQUIRED,
@@ -175,6 +188,9 @@ struct common_chat_templates_inputs {
     bool                                  use_jinja             = true;
     // Parameters below only supported when use_jinja is true
     std::vector<common_chat_tool>         tools;
+    // where the prompt declares them, for a template that can (common_chat_templates_support_late_tools()): `tools` is
+    // still all of them, which is what the model may call
+    std::optional<common_chat_tools_layout> tools_layout;
     common_chat_tool_choice               tool_choice         = COMMON_CHAT_TOOL_CHOICE_AUTO;
     bool                                  parallel_tool_calls = false;
     common_reasoning_format               reasoning_format    = COMMON_REASONING_FORMAT_NONE; // TODO: refactor this to "bool enable_thinking"
@@ -269,6 +285,9 @@ void common_chat_reasoning_kwargs_parse_oaicompat(const nlohmann::ordered_json &
                                                   std::map<std::string, std::string> & chat_template_kwargs);
 
 bool common_chat_templates_support_enable_thinking(const common_chat_templates * chat_templates);
+
+// Whether the template writes the tools of common_chat_tools_layout::later where they are added. Found out by using it.
+bool common_chat_templates_support_late_tools(const common_chat_templates * chat_templates);
 
 // Parses a JSON array of messages in OpenAI's chat completion API format.
 std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const nlohmann::ordered_json & messages);
