@@ -2340,6 +2340,10 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
 
     auto q = build_rope(n_head, qr, layer.wq_b, nullptr, "q", n_tokens, inp_pos);
 
+    if (q->view_src && q->view_src->op == GGML_OP_MUL_MAT && !cparams.k_cache_hadamard && !cache_only) {
+        q->view_src->flags |= GGML_TENSOR_FLAG_READ_ONCE;   // by the one attention of this layer, rotated
+    }
+
     auto kv = build_rope(1, cur_kv, layer.wkv_latent, layer.attn_kv_norm, "kv", n_tokens_kv, inp_pos_kv, kv_product);
     if (kv_product && n_tokens <= 16 && q->view_src && q->view_src->op == GGML_OP_MUL_MAT && !q->view_src->src[2]) {
         // the rows that go into the cache keep their memory until attn_q_b is done, before their norm and after it: they are written

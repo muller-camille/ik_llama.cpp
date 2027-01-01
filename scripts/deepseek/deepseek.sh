@@ -40,6 +40,9 @@
 #            calculés ensemble, et leurs arrondis changent. Un nombre plus petit : pas plus de tokens que cela. Sert
 #            aussi sans drafter. Mesuré avec rhel8-b5504 sur des fichiers récrits avec un nom changé : 87 tokens/s au lieu
 #            de 55, et la même vitesse qu'avant là où rien ne se répète.
+#   PASSAGES_MIN  12 par défaut : combien de tokens de suite doivent se retrouver dans la conversation pour que PASSAGES
+#            propose la suite. Moins, et un passage est proposé plus souvent et plus tôt, mais se trompe plus souvent.
+#            ./passages.sh dit, d'après vos conversations, ce que chaque valeur aurait donné.
 #   MMPROJ   fichier de l'encodeur d'images dans NFS, vide par défaut : le modèle ne lit alors que du
 #            texte, et le serveur refuse une image (« image input is not supported »). DeepSeek-V4.1-Flash
 #            lit les images avec son encodeur, un fichier à part du dépôt du modèle : mmproj-F16.gguf
@@ -168,6 +171,7 @@ if [ -z "${DRAFT+x}" ]; then
 fi
 SPEC=${SPEC:-dspark:n_max=4}
 PASSAGES=${PASSAGES:-0}
+PASSAGES_MIN=${PASSAGES_MIN:-12}
 MMPROJ=${MMPROJ:-}
 API_KEY=${API_KEY:-}
 HOST=${HOST:-127.0.0.1}
@@ -202,6 +206,7 @@ fi
 [[ $RESERVE =~ ^[0-9]+$ ]] || { echo "RESERVE est un nombre de Gio."; exit 1; }
 [[ $CACHE_RAM =~ ^[0-9]+$ ]] || { echo "CACHE_RAM est un nombre de Mio."; exit 1; }
 [[ $PASSAGES =~ ^[0-9]+$ ]] || { echo "PASSAGES est un nombre de tokens, 15 au plus, ou 0."; exit 1; }
+[[ $PASSAGES_MIN =~ ^[0-9]+$ ]] && [ "$PASSAGES_MIN" -ge 2 ] && [ "$PASSAGES_MIN" -le 64 ] || { echo "PASSAGES_MIN est un nombre de tokens, de 2 à 64."; exit 1; }
 case $PARALLEL_TOOLS in 0|1) ;; *) echo "PARALLEL_TOOLS vaut 0 ou 1."; exit 1 ;; esac
 case $LATE_TOOLS in 0|1) ;; *) echo "LATE_TOOLS vaut 0 ou 1."; exit 1 ;; esac
 case $HOST in
@@ -390,7 +395,7 @@ ARGS=(-m "/mnt/ds0/$M-00001-of-00009.gguf"
 [ -z "$TB" ]      || ARGS+=(-tb "$TB")
 [ -z "$API_KEY" ] || ARGS+=(--api-key "$API_KEY")
 # les passages déjà écrits d'abord, puis le drafter : le serveur les essaie dans cet ordre
-[ "$PASSAGES" = 0 ] || ARGS+=(--spec-type "copy:n_max=$PASSAGES")
+[ "$PASSAGES" = 0 ] || ARGS+=(--spec-type "copy:n_max=$PASSAGES,ngram_size_n=$PASSAGES_MIN")
 [ -z "$DRAFT" ]   || ARGS+=(-md "/mnt/ds0/$DRAFT" --spec-type "$SPEC")
 [ -z "$MMPROJ" ]  || ARGS+=(--mmproj "/mnt/ds0/$MMPROJ")
 [ -z "$CACHE_DIR" ] || ARGS+=(-cram-dir "$CACHE_DIR")

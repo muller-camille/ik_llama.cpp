@@ -176,6 +176,7 @@
 #              PASSAGES=15 propose les passages déjà écrits dans la conversation quand le modèle les récrit (voir
 #              deepseek.sh). Cette passe se fait deux fois : après la question courte, où rien ne se répète, et quand
 #              le modèle récrit un fichier avec un nom changé (COPIE), chaque fois à côté de sa passe de référence.
+#              PASSAGES_MIN=8, avec PASSAGES=15 dans l'environnement : combien de tokens doivent se retrouver (12 par défaut)
 #              (VARS="GGML_INDEXER_512=0" n'en essaie qu'un ; VARS= ne mesure que les nombres de threads)
 #   MESSAGES   longueurs, en tokens, des messages d'une conversation longue (voir plus haut) ; vide par défaut
 #   N_MESSAGES messages de chaque longueur, 4 par défaut. Le chronométrage laisse de côté le premier de chacune
@@ -305,6 +306,7 @@ CTX=${CTX:-131072}
 UBATCH=${UBATCH:-2048}
 SPEC=${SPEC:-dspark:n_max=4}
 PASSAGES=${PASSAGES:-0}
+PASSAGES_MIN=${PASSAGES_MIN:-12}
 API_KEY=mesure         # clé du serveur que ce script lance pour lui seul, sur 127.0.0.1
 PORT=${PORT_MESURE:-8080}
 ESSAIS=${ESSAIS:-5}
@@ -312,7 +314,7 @@ LECTURES=${LECTURES:-3}
 N_PREDICT=${N_PREDICT:-200}
 N_COPIE=${N_COPIE:-600}
 case " $VARS " in
-    *" PASSAGES="*) COPIE=${COPIE:-1} ;;
+    *" PASSAGES="*|*" PASSAGES_MIN="*) COPIE=${COPIE:-1} ;;
     *)              COPIE=${COPIE:-0} ;;
 esac
 OUT=$PWD/profil-resultat.txt
@@ -462,7 +464,7 @@ CONTEXTES="0"
 # contextes_de <réglage> : où ce réglage se mesure
 contextes_de() {
     case $1 in
-        PASSAGES=*) echo "0 -1" ;;
+        PASSAGES=*|PASSAGES_MIN=*) echo "0 -1" ;;
         *)          echo "${CONTEXTES##* }" ;;
     esac
 }
@@ -655,11 +657,12 @@ passe() {
         SPEC=*) spec=${var#SPEC=} ;;
     esac
     # les passages déjà écrits, proposés avant le drafter : PASSAGES, ou un PASSAGES=<n> parmi les réglages
-    local passages=$PASSAGES
+    local passages=$PASSAGES passages_min=$PASSAGES_MIN
     case $var in
-        PASSAGES=*) passages=${var#PASSAGES=} ;;
+        PASSAGES=*)     passages=${var#PASSAGES=} ;;
+        PASSAGES_MIN=*) passages_min=${var#PASSAGES_MIN=} ;;
     esac
-    [ "$passages" = 0 ] || args+=(--spec-type "copy:n_max=$passages")
+    [ "$passages" = 0 ] || args+=(--spec-type "copy:n_max=$passages,ngram_size_n=$passages_min")
     [ -z "$draft" ]  || args+=(-md "$draft" --spec-type "$spec")
     # la taille des lots du prompt, une option du serveur : celle de UBATCH, ou d'un UBATCH=<n> parmi les réglages
     v=$UBATCH

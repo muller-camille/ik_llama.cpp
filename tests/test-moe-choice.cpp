@@ -53,7 +53,7 @@ int main() {
                 if (!ggml_gallocr_alloc_graph(galloc, gf)) { printf("FAILED: no memory\n"); return 1; }
                 ggml_moe_choice_enable(way != 0);
                 ggml_draft_join_enable(way == 3 ? 2 : 1);
-                const int joined = ggml_graph_n_moe_choices(gf, nth), want = way % 2 == 1 && rows <= 128*nth ? n_layers : 0;
+                const int joined = ggml_graph_n_moe_choices(gf, nth), want = way % 2 == 1 && rows <= 256*nth ? n_layers : 0;
                 if (joined != want && n_fail++ < 10) printf("FAILED: %d choices in one node, not %d: %d of %d, %d tokens, %d threads, way %d\n", joined, want, k, n, rows, nth, way);
                 const int scaled = ggml_graph_n_moe_scaled(gf, nth);
                 if (scaled != (way == 3 ? want : 0) && n_fail++ < 10) printf("FAILED: %d choices scale the weights, %d of %d, %d tokens, %d threads, way %d\n", scaled, k, n, rows, nth, way);

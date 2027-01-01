@@ -236,6 +236,10 @@ bool queries_ahead() {
     return set >= 0 ? set != 0 : env_on;
 }
 
+// See iqk_amx_queries16() and iqk_amx_result_pieces() in iqk_amx.h
+std::atomic<int> g_queries16{-1};
+thread_local int t_piece = 0, t_plain = 0;
+
 // The first lines of up to 8 rows, before they are read side by side
 inline void ask_for_rows(const char * const * rows, int n, int lines) {
     for (int l = 0; l < lines; ++l) for (int t = 0; t < n; ++t) _mm_prefetch(rows[t] + 64*(size_t)l, _MM_HINT_T0);
@@ -805,6 +809,7 @@ struct PlannedProduct {
     int  depth;          // the blocks of 32 columns taken for all the rows before the next ones, so that the tokens stay in the L1 cache
     bool past_caches;    // the results written past the caches (GGML_AMX_STREAM)
 
+    const int piece = t_piece, plain = t_plain;   // the first `plain` values of each `piece` as bf16 (iqk_amx_result_pieces)
     int      ahead    = tiles_ahead();
     bool     prof     = iqk_amx_phases_on();
     uint64_t ticks[3] = {}, last = prof ? __rdtsc() : 0;
@@ -821,6 +826,7 @@ struct PlannedProduct {
         last = t;
     }
     void room(long rows) {
+        GGML_ASSERT(piece == 0 || (plan.kc >= ne00 && piece%32 == 0 && plain%32 == 0));
         const int nb_max = (int)(plan.kc/32);
         auto & buf = buffers();
         w      = grow(buf.w, (size_t)rows*plan.kc*2);
@@ -864,12 +870,21 @@ struct PlannedProduct {
                     for (int i = 0; i < nt; ++i) memcpy(ac + 32*i, c + (size_t)i*stride_C, nx*sizeof(float));
                 }
                 const bool streamed = past_caches && final && whole && k0 + plan.kc >= ne00;
-                float * to = final && whole && !streamed ? c : ac;
+                const int  at     = piece > 0 ? (int)((xb + 32*u)%piece) : 0;
+                const bool halved = final && piece > 0 && at < plain;
+                float * to = final && whole && !streamed && !halved ? c : ac;
                 // after the last rows come the next blocks of columns of the first ones, or these again for the next tokens
                 const char * next = u + 1 < nu ? w1 + (size_t)nb*1024 : final ? w : w + (size_t)1024*(b0 + n1);
                 product_packed(packed + (size_t)2048*b0, w0, w1, n1, from, from == c ? stride_C : 32, to, to == c ? stride_C : 32, ahead, next);
                 ask.some();
-                if (streamed) {
+                if (halved) {
+                    if (streamed) t_streamed += 2048;
+                    for (int i = 0; i < nt; ++i) {
+                        const __m512i h = (__m512i)_mm512_cvtne2ps_pbh(_mm512_load_ps(ac + 32*i + 16), _mm512_load_ps(ac + 32*i));
+                        __m512i * half = (__m512i *)((uint16_t *)(c + (size_t)i*stride_C - at) + at);
+                        if (streamed) _mm512_stream_si512(half, h); else _mm512_storeu_si512(half, h);
+                    }
+                } else if (streamed) {
                     t_streamed += 4096;
                     for (int i = 0; i < 32; ++i) {
                         _mm512_stream_ps(c + (size_t)i*stride_C, _mm512_load_ps(ac + 32*i));
@@ -1472,26 +1487,31 @@ inline void attn_turn16(const char * in, size_t stride, char * out) {
 }
 
 // The query rows as tiles: for 16 query rows and each block of 32 values, tile row k is the values 2k and 2k + 1
-// of the 16 rows. qb: the rows as bf16, D values each, their number a multiple of 16. By shuffles: with one gather per tile row
+// of the 16 rows. qb: the rows as bf16, stride bytes apart, their number a multiple of 16; blocks [c0, c1) of them. By shuffles: with one gather per tile row
 // the queries were 11% of the attention of a batch (rhel8-b5504).
 __attribute__((noinline))
-void attn_query_tiles(const uint16_t * qb, int D, int nqb, char * qt) {
+void attn_query_tiles(const char * qb, size_t stride, int D, int nqb, int c0, int c1, char * qt) {
     const int nb = D/32;
-    for (int b = 0; b < nqb; ++b) for (int c = 0; c < nb; ++c) {
-        attn_turn16((const char *)(qb + (size_t)16*b*D + 32*c), (size_t)2*D, qt + ((size_t)b*nb + c)*1024);
+    for (int b = 0; b < nqb; ++b) for (int c = c0; c < c1; ++c) {
+        attn_turn16(qb + (size_t)16*b*stride + 64*c, stride, qt + ((size_t)b*nb + c)*1024);
     }
 }
 
 // The queries of the next token: what the product before the attention wrote, 128 kB a token, lies in memory. All the threads together
 // read and write some 120 GB/s in this node, of the 450 that there are, so they are asked for while the thread computes.
 struct AttnNextQueries {
-    const char * at = nullptr;
-    long left = 0;              // lines
+    const char * row = nullptr;
+    long stride = 0;
+    int  left = 0;              // query rows
+    int  line = 0, lines = 0;   // the next line of the row at hand, of so many
+    int  gap = 0, after = 0;    // where a part of the row is bf16 (iqk_amx_result_pieces): after line `gap` - 1 comes line `after`
     static constexpr int per_step = 4;
     inline void some() {
-        const int n = left < per_step ? (int)left : per_step;
-        for (int i = 0; i < n; ++i) _mm_prefetch(at + 64*i, _MM_HINT_T1);
-        at += 64*n; left -= n;
+        for (int i = 0; i < per_step && left > 0; ++i) {
+            _mm_prefetch(row + 64*(size_t)line, _MM_HINT_T1);
+            if (++line == gap) line = after;
+            if (line >= lines) { line = 0; row += stride; --left; }
+        }
     }
 };
 
@@ -1671,7 +1691,8 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
     const int n32  = (n + 31) & ~31;
     const bool keep = attn_reuse();
     const int  tiles = tiles_ahead();
-    const bool ask_queries = queries_ahead() && stride_q == D*(long)sizeof(float);   // those of a token in one piece
+    const bool ask_queries = queries_ahead();
+    const int  plain = rows_fn ? rows_fn->plain : 0;   // the values of a query row that are bf16 already
 
     // the buffers of this thread, all in one piece
     const auto   whole     = [] (size_t bytes) { return (bytes + 63) & ~(size_t)63; };
@@ -1793,9 +1814,16 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
             continue;
         }
 
-        for (int j = 0; j < nq; ++j) to_bf16((const float *)(qh + (size_t)j*stride_q), qb + (size_t)j*D, D);
+        // what is bf16 already goes into the tiles from where it is, unless the last tile lacks rows
+        const bool from_there = nq16 == nq;
+        for (int j = 0; j < nq; ++j) {
+            const char * row = qh + (size_t)j*stride_q;
+            if (plain > 0 && !from_there) memcpy(qb + (size_t)j*D, row, 2*(size_t)plain);
+            to_bf16((const float *)row + plain, qb + (size_t)j*D + plain, D - plain);
+        }
         if (nq16 > nq) memset(qb + (size_t)nq*D, 0, (size_t)(nq16 - nq)*D*2);
-        attn_query_tiles(qb, D, nqb, qt);
+        if (plain > 0 && from_there) attn_query_tiles(qh, (size_t)stride_q, D, nqb, 0, plain/32, qt);
+        attn_query_tiles((const char *)qb, (size_t)2*D, D, nqb, from_there ? plain/32 : 0, nb, qt);
         lap(1);
 
         for (int b = 0; b < nqb; ++b) {
@@ -1804,8 +1832,12 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
         }
         AttnNextQueries queries;
         if (ask_queries && t + 1 < n_tok) {
-            queries.at   = (const char *)q + (size_t)(t + 1)*token_q;
-            queries.left = (long)nq*D*(long)sizeof(float)/64;
+            queries.row    = (const char *)q + (size_t)(t + 1)*token_q;
+            queries.stride = stride_q;
+            queries.left   = nq;
+            queries.lines  = D/16;
+            queries.gap    = plain/32;   // of none: a line that is never reached
+            queries.after  = plain/16;
         }
         for (int kb = 0; kb < nkb; ++kb) {
             float * s = st + (size_t)32*kb*nq16;
@@ -3138,6 +3170,21 @@ int iqk_amx_results16(void) {
     return set >= 0 ? set != 0 : env_on;
 }
 
+void iqk_amx_queries16_enable(int on) {
+    g_queries16.store(on, std::memory_order_relaxed);
+}
+
+int iqk_amx_queries16(int typeA, long Nx, long Ny, long ne00, int nth) {
+    static const bool env_on = [] { const char * env = getenv("GGML_AMX_QUERIES_BF16"); return !(env && env[0] == '0'); }();
+    const int set = g_queries16.load(std::memory_order_relaxed);
+    return (set >= 0 ? set != 0 : env_on) && iqk_amx_wanted(typeA, Nx, Ny, ne00) && mul_mode() > 0 && mul_plan(Nx, Ny, ne00, nth, nodes_of(nth)).kc >= ne00;
+}
+
+void iqk_amx_result_pieces(int piece, int plain) {
+    t_piece = piece;
+    t_plain = plain;
+}
+
 char * iqk_amx_buffer(size_t size) {
     return grow(buffers().w, size);
 }
@@ -3305,6 +3352,9 @@ void   iqk_amx_stream_end(void) {}
 long long iqk_amx_streamed(void) { return 0; }
 int    iqk_amx_results16(void) { return 0; }
 void   iqk_amx_results16_enable(int) {}
+int    iqk_amx_queries16(int, long, long, long, int) { return 0; }
+void   iqk_amx_queries16_enable(int) {}
+void   iqk_amx_result_pieces(int, int) {}
 char * iqk_amx_buffer(size_t) { return nullptr; }
 void   iqk_amx_buffers_pages(long * bytes, long * large) { *bytes = *large = 0; }
 void   iqk_amx_tiles_begin(void) {}

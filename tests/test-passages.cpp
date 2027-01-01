@@ -4,10 +4,12 @@
 //    their end and change in the middle;
 //  - a file written again with changes: the copy goes on after each of them;
 //  - the cache of the drafter holds the rows of the window after any sequence of steps, with and without drafts;
-//  - the server takes the options of deepseek.sh: the passages, then the drafter.
+//  - the server takes the options of deepseek.sh: the passages, then the drafter;
+//  - what llama-passages counts when a conversation is written again (examples/passages), from the file that the server writes of it.
 
 #include "common.h"
 #include "passages.h"
+#include "../examples/passages/passages-replay.h"
 #include "../src/llama-spec-features-dflash.h"
 
 #include <algorithm>
@@ -269,14 +271,97 @@ static void test_options() {
     check(both.speculative.get_max_stage_n_max() == 15 && both.speculative.uses_target_features() && both.speculative.has_composite_stage_chain(),
         "not what the server goes by");
     check(parse({ "--spec-type", "copy:n_max=15" }, alone) && common_speculative_validate_chain(alone.speculative, &error), "the passages alone are refused");
+    gpt_params fewer;
+    check(parse({ "-md", "drafter.gguf", "--spec-type", "copy:n_max=15,ngram_size_n=8", "--spec-type", "dspark:n_max=4" }, fewer) &&
+        fewer.speculative.get_resolved_stages().size() == 2 && fewer.speculative.get_resolved_stages()[0].ngram_size_n == 8, "PASSAGES_MIN is refused");
     // these two are refused when they are read, with a line that says why
     check(!parse({ "--spec-type", "copy:n_max=15", "--spec-type", "dspark:n_max=4" }, no_file), "a drafter without its file is accepted");
     check(!parse({ "-md", "drafter.gguf", "--spec-type", "dspark:n_max=4", "--spec-type", "copy:n_max=15" }, other_way),
         "the drafter before the passages is accepted");
 }
 
+// A conversation of questions and answers. Each answer is a text of its own, then a passage of the question, then its own again.
+static void test_replay() {
+    const llama_token A = 70001, E = 70002, U = 70003;
+    const int n_rounds = 12, n_own = 90, n_copy = 200;
+    std::vector<llama_token> tokens;
+    std::set<size_t> first, last;
+    int64_t written = 0;
+    for (int r = 0; r < n_rounds; ++r) {
+        tokens.push_back(U);
+        std::vector<llama_token> text(400);
+        for (auto & t : text) t = rnd(1, 60000);
+        tokens.insert(tokens.end(), text.begin(), text.end());
+        tokens.push_back(A);
+        first.insert(tokens.size());
+        for (int i = 0; i < n_own; ++i) tokens.push_back(rnd(1, 60000));
+        tokens.insert(tokens.end(), text.begin() + 50, text.begin() + 50 + n_copy);
+        for (int i = 0; i < n_own; ++i) tokens.push_back(rnd(1, 60000));
+        last.insert(tokens.size());
+        tokens.push_back(E);
+        written += 2*n_own + n_copy + 1;
+    }
+    // the last answer goes on
+    tokens.push_back(U); tokens.push_back(A);
+    first.insert(tokens.size());
+    for (int i = 0; i < 30; ++i) tokens.push_back(rnd(1, 60000));
+    last.insert(tokens.size() - 1);
+    written += 30;
+
+    std::set<uint64_t> seen;
+    const auto answers = passages_find_answers(tokens, A, E, seen);
+    std::set<size_t> f, l;
+    for (const auto & a : answers.list) { f.insert(a.first); l.insert(a.last); }
+    check(f == first && l == last && answers.written == written, "the answers are not found where they are");
+    check(passages_find_answers(tokens, A, E, seen).list.empty(), "a conversation is counted twice");
+    auto longer = tokens;
+    longer.push_back(E); longer.push_back(U); longer.push_back(5); longer.push_back(A); longer.push_back(6); longer.push_back(7); longer.push_back(E);
+    const auto rest = passages_find_answers(longer, A, E, seen);
+    check(rest.list.size() == 2 && rest.list[1].last - rest.list[1].first == 2, "what a longer one has more of is not counted alone");
+
+    int64_t before = 0;
+    for (const int match_min : { 24, 12, 8, 4 }) {
+        passages_count c;
+        passages_replay(tokens, answers, E, 15, 2.33, { match_min, 0 }, c);
+        // of each passage all but the tokens that have to be found, and what a step of the drafter goes beyond them; nothing of the rest
+        const int64_t of_passages = (int64_t) n_rounds*n_copy;
+        check(c.kept + c.steps >= of_passages - (int64_t) n_rounds*(match_min + 4) && c.kept + c.steps <= of_passages + n_rounds, "not the passages are proposed, or not only they");
+        check(c.verified == c.proposed + c.steps && c.kept <= c.proposed && c.proposed - c.kept <= 15*n_rounds, "counts that do not agree");
+        check(c.kept > before, "fewer tokens to be found do not give more of them");
+        check(c.with_steps == 0, "the drafter is asked where it should not be");
+        before = c.kept;
+    }
+    passages_count alone, with;
+    passages_replay(tokens, answers, E, 15, 2.33, { 48, 0 }, alone);
+    passages_replay(tokens, answers, E, 15, 2.33, { 48, 4 }, with);
+    check(with.with_steps > 0 && with.with_kept <= with.with_extra, "nothing is proposed with the drafter");
+    check(with.kept + with.steps + with.with_kept + 5*with.with_steps > alone.kept + alone.steps, "the drafter's word does not help");
+    // half of the tokens of a passage changed: a step is not worth what it costs
+    passages_count good, bad;
+    good.steps = bad.steps = 100; good.proposed = bad.proposed = 700; good.verified = bad.verified = 800; good.kept = 700; bad.kept = 100;
+    check(passages_time::saved(good, passages_time::ms_fast) > 0 && passages_time::saved(bad, 31.7) < 0, "the time is not worked out right");
+
+#if SERVER_PROMPT_STORE_POSIX
+    char dir[] = "/tmp/test-passages-XXXXXX";
+    if (mkdtemp(dir)) {
+        server_prompt_store store;
+        server_prompt_store::entry e;
+        nlohmann::json meta;
+        meta["tokens"] = { { "has_mtmd", false }, { "map_idx_to_media", nlohmann::json::array() }, { "tokens", tokens } };
+        check(store.open(dir, 1) && store.write(meta.dump(), 5000, [] (uint8_t * p) { memset(p, 1, 5000); return true; }, {}, e), "no file");
+        std::vector<llama_token> got;
+        check(passages_tokens_of_file(e.path, got) && got == tokens, "other tokens than those of the file");
+        check(!passages_tokens_of_file(std::string(dir) + "/.lock", got), "an empty file is taken for a conversation");
+        store.remove(e);
+        unlink((std::string(dir) + "/.lock").c_str());
+        rmdir(dir);
+    }
+#endif
+}
+
 int main() {
     test_options();
+    test_replay();
     test_search();
     test_copy();
     test_window();

@@ -1,5 +1,6 @@
 // The results of the attention of a batch of DeepSeek-V4, and the copy of what the next matrix gives, written as bf16 for the matrix
 // products that read them, or as floats that these round: the products are the same bit for bit (ggml_results16_reader in ggml.c).
+// And its queries, written as bf16 but for what is to be rotated by the product before it, or as floats (ggml_queries16_of).
 // Random numbers, no model. Does nothing where there is no AMX.
 
 #include "ggml.h"
@@ -33,7 +34,7 @@ int main() {
         printf("no AMX-BF16 here: nothing to test\n");
         return 0;
     }
-    int n_cases = 0, n_fail = 0, n_16 = 0;
+    int n_cases = 0, n_fail = 0, n_16 = 0, n_queries = 0;
     std::vector<uint8_t> work;
     const auto fail = [&] (const char * what, const shape & s, int nth) {
         if (n_fail++ < 10) printf("FAILED: %s, %d heads of %d, %d tokens, %d threads\n", what, s.H, s.D, s.T, nth);
@@ -44,8 +45,10 @@ int main() {
         ggml_init_params ip = { (size_t) 512 << 20, nullptr, false };
         ggml_context * ctx = ggml_init(ip);
         std::normal_distribution<float> g(0, 1);
-        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, s.D, s.H, s.T), * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, s.T);
-        for (int64_t i = 0; i < ggml_nelements(x); ++i) ((float *) x->data)[i] = g(rng);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, s.T), * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, s.T);
+        for (int64_t i = 0; i < ggml_nelements(x); ++i) ((float *) x->data)[i] = 0.07f*g(rng);
+        ggml_tensor * wq = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0_R8, 128, (int64_t) s.D*s.H);
+        fill_q8(wq);
         for (int t = 0; t < s.T; ++t) ((int32_t *) pos->data)[t] = 1000 + 3*t;
         ggml_tensor * k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, s.D, 1, s.n_rows);
         for (int64_t i = 0; i < ggml_nelements(k); ++i) ((ggml_fp16_t *) k->data)[i] = ggml_fp32_to_fp16(g(rng));
@@ -67,10 +70,11 @@ int main() {
         fill_q8(wa);
         fill_q8(wb);
         // 0: floats; 1: both as bf16; 2: the switch off; 3: a graph that does not say who reads them; 4: only the copy; 5: the first one is
-        // read from outside as well
+        // read from outside as well; 6: both, and the queries; 7: the queries alone; 8: the queries are read from outside as well;
+        // 9: all of it, written past the caches
         for (int nth : { 1, 2, 3, 8, 32 }) {
             std::vector<float> ref;
-            for (int way = 0; way < 6; ++way) {
+            for (int way = 0; way < 10; ++way) {
                 ggml_init_params ip2 = { (size_t) 4 << 20, nullptr, true };
                 ggml_context * c = ggml_init(ip2);
                 ggml_cgraph * gf = ggml_new_graph(c);
@@ -80,7 +84,10 @@ int main() {
                     if (back) t->op = GGML_OP_ROPE_BACK;
                     return t;
                 };
-                ggml_tensor * q = rope(ggml_scale(c, x, 0.7f), false);
+                ggml_tensor * qb = ggml_mul_mat(c, wq, x);
+                if (way >= 6) qb->flags |= GGML_TENSOR_FLAG_READ_ONCE;
+                if (way == 8) ggml_set_output(qb);
+                ggml_tensor * q = rope(ggml_reshape_3d(c, qb, s.D, s.H, s.T), false);
                 ggml_tensor * y = ggml_flash_attn_ext(c, ggml_permute(c, q, 0, 2, 1, 3), ggml_permute(c, k, 0, 2, 1, 3), ggml_permute(c, k, 0, 2, 1, 3), mask, 0.05f, 0.0f, 0.0f);
                 y->src[5] = idx;
                 y = rope(ggml_reshape_3d(c, y, s.D, s.H, s.T), true);
@@ -95,24 +102,32 @@ int main() {
                 ggml_build_forward_expand(gf, out);
                 ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
                 if (!ggml_gallocr_alloc_graph(galloc, gf)) fail("no memory", s, nth);
-                iqk_amx_results16_enable(way != 0 && way != 2);
-                const int got = ggml_graph_n_results16(gf), want = !batch ? 0 : way == 1 ? 2 : way == 4 || way == 5 ? 1 : 0;
+                iqk_amx_results16_enable(way != 0 && way != 2 && way != 7);
+                iqk_amx_queries16_enable(way != 1);
+                iqk_amx_stream(way == 9 ? 3 : -1);
+                const int got = ggml_graph_n_results16(gf), want = !batch ? 0 : way == 1 || way == 6 || way >= 8 ? 2 : way == 4 || way == 5 ? 1 : 0;
+                const int queries = ggml_graph_n_queries16(gf, nth), want_queries = batch && (way == 6 || way == 7 || way == 9);
+                if (queries != want_queries && !(s.D < 512 && queries == 0)) fail("the queries are not written as expected", s, nth);
+                n_queries += queries;
                 // heads of 64 values: the attention itself may go another way
                 if (got != want && !(s.D < 512 && got == want - 1)) fail("other nodes than expected write bf16", s, nth);
                 n_16 += got;
                 ggml_cplan plan = ggml_graph_plan(gf, nth);
                 if (work.size() < plan.work_size + 64) work.resize(plan.work_size + 64);
                 plan.work_data = work.data();
-                ggml_graph_compute(gf, &plan);
-                std::vector<float> all((const float *) a->data, (const float *) a->data + ggml_nelements(a));
-                all.insert(all.end(), (const float *) out->data, (const float *) out->data + ggml_nelements(out));
-                if (way == 0) ref = all;
-                if (all.size() != ref.size() || memcmp(all.data(), ref.data(), all.size()*sizeof(float)) != 0) {
-                    char what[40];
-                    snprintf(what, sizeof(what), "other results, way %d", way);
-                    fail(what, s, nth);
+                // with so many tokens the threads take rows of attn_q_b from each other, each time others: several times
+                for (int i = 0; i < (want_queries && s.T == 256 && nth > 1 ? 12 : 1); ++i) {
+                    ggml_graph_compute(gf, &plan);
+                    std::vector<float> all((const float *) a->data, (const float *) a->data + ggml_nelements(a));
+                    all.insert(all.end(), (const float *) out->data, (const float *) out->data + ggml_nelements(out));
+                    if (way == 0) ref = all;
+                    if (all.size() != ref.size() || memcmp(all.data(), ref.data(), all.size()*sizeof(float)) != 0) {
+                        char what[40];
+                        snprintf(what, sizeof(what), "other results, way %d", way);
+                        fail(what, s, nth);
+                    }
+                    ++n_cases;
                 }
-                ++n_cases;
                 ggml_gallocr_free(galloc);
                 ggml_free(c);
             }
@@ -121,6 +136,8 @@ int main() {
     }
     iqk_amx_attn_enable(-1);
     iqk_amx_results16_enable(-1);
-    printf("%d graphs, %d results written as bf16, %d failed\n", n_cases, n_16, n_fail);
-    return n_fail || n_16 == 0 ? 1 : 0;
+    iqk_amx_queries16_enable(-1);
+    iqk_amx_stream(-1);
+    printf("%d graphs, %d results and %d times the queries written as bf16, %d failed\n", n_cases, n_16, n_queries, n_fail);
+    return n_fail || n_16 == 0 || n_queries == 0 ? 1 : 0;
 }

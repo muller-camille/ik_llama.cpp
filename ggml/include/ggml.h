@@ -808,7 +808,8 @@ extern "C" {
         GGML_TENSOR_FLAG_F32_VALUES  = 32, // ...is a BF16 matrix that stands for an F32 one with the same values: ggml_mul_mat()
                                            // multiplies it with F32 activations in F32, for the same result bit for bit
         GGML_TENSOR_FLAG_READ_ONCE   = 64, // ...is read by one node only, the matrix product that is the next node computed: where
-                                           // that takes BF16 activations it can be written as such (ggml_results16_reader)
+                                           // that takes BF16 activations it can be written as such (ggml_results16_reader); or the
+                                           // attention, with the rotation before it that is the next node (ggml_queries16_of)
         GGML_TENSOR_FLAG_MOE_CHOICE  = 128, // ...is sqrt(softplus()) of the scores of the experts: what is made from it up to the weights of
                                            // the chosen ones is read by these nodes alone (ggml_moe_choice_find)
         GGML_TENSOR_FLAG_MOE_SCORES  = 256, // ...is these scores, a product with the matrix of the gate, and nothing else reads them: those of
@@ -1394,6 +1395,8 @@ extern "C" {
     GGML_API int  ggml_graph_n_draft_joined(const struct ggml_cgraph * cgraph, int n_threads);
     // how many nodes of the graph write their result as bf16 for the product that reads it (GGML_TENSOR_FLAG_READ_ONCE)
     GGML_API int ggml_graph_n_results16(const struct ggml_cgraph * cgraph);
+    // how many products of the graph write the queries of an attention as bf16, but for what is to be rotated
+    GGML_API int ggml_graph_n_queries16(const struct ggml_cgraph * cgraph, int n_threads);
     // how many times it chooses experts in one node; and, for the tests: 1 = so, 0 = node by node, -1 = as GGML_MOE_CHOICE says
     GGML_API int  ggml_graph_n_moe_choices(const struct ggml_cgraph * cgraph, int n_threads);
     GGML_API void ggml_moe_choice_enable(int on);
