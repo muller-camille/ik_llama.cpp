@@ -97,6 +97,9 @@ ggml_tensor * llm_build_context::build_dspark_logits(
                 (size_t) i * base_logits->nb[1]);
         ggml_tensor * biased_row = ggml_add(ctx0, base_row, markov_bias);
         ggml_tensor * token = ggml_argmax(ctx0, biased_row);
+        if (i < llm.lctx.dflash.k_max_pickers && llm.lctx.dflash.pickers[(size_t) i].fn) {
+            token = llama_draft_pick(ctx0, token, biased_row, &llm.lctx.dflash.pickers[(size_t) i]);
+        }
 
         chained = chained == nullptr ? biased_row : ggml_concat(ctx0, chained, biased_row, 1);
         draft_tokens = draft_tokens == nullptr ? token : ggml_concat(ctx0, draft_tokens, token, 0);

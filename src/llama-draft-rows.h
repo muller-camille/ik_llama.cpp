@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "llama.h"
 
 #include <cstdint>
 #include <cstring>
@@ -19,6 +20,28 @@ static void llama_draft_rows_compute(struct ggml_tensor * dst, const struct ggml
         const float value = (*(const llama_draft_row_fn *) fn)(row, (int32_t) n, row[((const int32_t *) tokens->data)[r]]);
         memcpy((char *) dst->data + r*sizeof(float), &value, sizeof(value));
     }
+}
+
+// What a drafter proposes at a place where it is not its most likely token: fn is asked, by one thread, with the logits of this place.
+// The next token of a DSpark drafter depends on this one, so it is asked within the graph. See llama_set_dflash_pick_fn().
+struct llama_draft_picker {
+    llama_token (*fn)(void * data, int32_t place, const float * logits, int32_t n_vocab, llama_token most_likely);
+    void * data;
+    int32_t place;
+};
+
+static void llama_draft_pick_compute(struct ggml_tensor * dst, const struct ggml_tensor * token, const struct ggml_tensor * logits, int ith, int nth, void * picker) {
+    if (ith != 0) return;
+    (void) nth;
+    const auto * p = (const llama_draft_picker *) picker;
+    *(int32_t *) dst->data = p->fn(p->data, p->place, (const float *) logits->data, (int32_t) logits->ne[0], *(const int32_t *) token->data);
+}
+
+// token: the most likely one of the row of logits. picker has to stay where it is as long as the graph is used.
+static inline struct ggml_tensor * llama_draft_pick(struct ggml_context * ctx, struct ggml_tensor * token, struct ggml_tensor * logits, llama_draft_picker * picker) {
+    if (token->type != GGML_TYPE_I32 || logits->type != GGML_TYPE_F32 || !ggml_is_contiguous(logits) || ggml_nelements(token) != 1 ||
+        ggml_nelements(logits) != logits->ne[0]) return token;
+    return ggml_map_custom2(ctx, token, logits, llama_draft_pick_compute, 1, picker);
 }
 
 // tokens: the place of the largest value of each row of logits (ggml_argmax). fn has to stay where it is as long as the graph is

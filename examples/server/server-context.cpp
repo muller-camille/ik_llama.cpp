@@ -3976,8 +3976,10 @@ void server_context::add_sampled_tokens() {
                 slot.sampled,
                 draft_base_pos,
                 slot.id,
-                &slot.sparams);
+                &slot.sparams,
+                common_sampler_draws_freely(slot.ctx_sampling));
             llama_tokens & draft = draft_result.tokens;
+            slot.draft_pick = draft_result.pick;
             auto & proposal_dists = draft_result.proposal_dists;
             slot.spec_target_only = draft_result.target_only;
 
@@ -5082,7 +5084,9 @@ void server_context::speculative_decoding_accept() {
 
         int64_t t_prof = ggml_profile_since(nullptr, 0);
         try {
-            ids = slot.draft_proposal_dists.empty()
+            ids = slot.draft_pick != nullptr
+                ? common_sampler_sample_and_accept_n(slot.ctx_sampling, ctx, slot.i_batch_dft, slot.drafted, *slot.draft_pick, ban_set_ptr)
+                : slot.draft_proposal_dists.empty()
                 ? common_sampler_sample_and_accept_n(slot.ctx_sampling, ctx, slot.i_batch_dft, slot.drafted, false, ban_set_ptr)
                 : common_sampler_sample_and_accept_n(slot.ctx_sampling, ctx, slot.i_batch_dft, slot.drafted, slot.draft_proposal_dists, false, ban_set_ptr);
         } catch (const std::exception & e) {

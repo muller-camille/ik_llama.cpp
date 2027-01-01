@@ -1334,6 +1334,10 @@ extern "C" {
     // For a DSpark drafter whose logits are wanted: a function of each row of them, given its largest value, that the threads compute
     // with the graph, a row each. NULL: none.
     LLAMA_API void llama_set_dflash_row_fn(struct llama_context * ctx, float (*fn)(const float * logits, int32_t n_vocab, float max));
+    // For a DSpark drafter: which token it proposes at each place of a draft, asked from fn(data, place, ...) while the graph is computed,
+    // by one thread and place after place, for the next one depends on it. To be set before the first draft. NULL: the most likely one.
+    LLAMA_API void llama_set_dflash_pick_fn(struct llama_context * ctx,
+            llama_token (*fn)(void * data, int32_t place, const float * logits, int32_t n_vocab, llama_token most_likely), void * data);
     // its value for output i of the last batch, false if it was not computed
     LLAMA_API bool llama_get_dflash_row_ith(struct llama_context * ctx, int32_t i, float * value);
 

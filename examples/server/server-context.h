@@ -142,6 +142,7 @@ struct server_slot {
     llama_token sampled; // in speculative mode, this is the last accepted token
     llama_tokens drafted;
     std::vector<common_speculative_token_dist> draft_proposal_dists;
+    class common_draft_pick * draft_pick = nullptr;   // of the drafter of this slot, who picked the tokens in `drafted`; or null
     bool spec_target_only = false;
 
     json json_schema;

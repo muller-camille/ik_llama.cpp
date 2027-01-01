@@ -405,6 +405,17 @@ std::vector<llama_token> llama_sampling_sample_and_accept_n(struct common_sample
 
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const std::vector<llama_token> & draft, bool grammar_first = false, positional_ban_set * positional_ban = nullptr);
 
+// The tokens of a draft that was picked by `pick` (draft-pick.h): each place is written as the model's own probabilities say
+std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs,
+        const std::vector<llama_token> & draft, class common_draft_pick & pick, positional_ban_set * positional_ban = nullptr);
+
+// Whether the next token is drawn from probabilities that common_draft_pick can know: above temperature 0, and not held to a grammar now
+bool common_sampler_draws_freely(const struct common_sampler * gsmpl);
+
+// The k largest of n logits and the next one, the largest first, without a table of all of them: for the samplers that begin with top_k.
+// False if two of them are equal, or not numbers: which one comes first is then up to the sort.
+bool common_top_logits(const float * logits, int n, int k, std::vector<llama_token_data> & out);
+
 std::vector<llama_token> common_sampler_sample_and_accept_n(
         struct common_sampler * gsmpl,
         struct llama_context * ctx,

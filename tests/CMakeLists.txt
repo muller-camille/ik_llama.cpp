@@ -215,6 +215,10 @@ llama_test(test-draft-rows)
 llama_build(test-draft-join.cpp)
 llama_test(test-draft-join)
 
+# the tokens of a draft above temperature 0: picked and kept so that the text has the probabilities of the model
+llama_build(test-draft-pick.cpp)
+llama_test(test-draft-pick)
+
 # passages of the conversation proposed a second time, and the drafter that catches up afterwards
 llama_build(test-passages.cpp)
 llama_test(test-passages)

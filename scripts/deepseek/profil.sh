@@ -182,6 +182,10 @@
 #   N_MESSAGES messages de chaque longueur, 4 par défaut. Le chronométrage laisse de côté le premier de chacune
 #   ESSAIS     requêtes par passe, 5 par défaut ; LECTURES, lectures d'un texte neuf parmi elles, 3 ;
 #              N_PREDICT, tokens produits par requête, 200
+#   TEMPERATURE  0 par défaut : le token le plus probable à chaque fois, et le même texte d'une passe à l'autre. Au-dessus,
+#              le modèle tire ses tokens au hasard, comme avec la plupart des programmes, et le drafter aussi là où plus de
+#              ses tokens sont gardés ainsi (LLAMA_DRAFT_PICK=0 : jamais). Les textes des passes ne sont alors pas les mêmes :
+#              il en faut plus (ESSAIS=10 N_PREDICT=600). La ligne « proposés au hasard » compare les deux sur le même texte
 #   COPIE      1 = une passe de référence de plus : le modèle récrit un de ces scripts, un nom changé partout, N_COPIE
 #              tokens par essai (600 par défaut). Elle se fait d'elle-même quand PASSAGES=... est dans VARS
 #   CONTEXTE   taille du texte long en tokens, 16000 par défaut ; CONTEXTE=0 saute les passes au texte long
@@ -312,6 +316,13 @@ PORT=${PORT_MESURE:-8080}
 ESSAIS=${ESSAIS:-5}
 LECTURES=${LECTURES:-3}
 N_PREDICT=${N_PREDICT:-200}
+TEMPERATURE=${TEMPERATURE:-0}
+[[ $TEMPERATURE =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "TEMPERATURE est un nombre, 0 par défaut."; exit 1; }
+N_TIRAGE=0
+# tirage <numéro> : la température d'une requête, et au-dessus de 0 un départ du hasard, le même d'une passe à l'autre
+tirage() {
+    if [[ $TEMPERATURE =~ ^0+(\.0+)?$ ]]; then printf '"temperature":0'; else printf '"temperature":%s,"seed":%d' "$TEMPERATURE" "$1"; fi
+}
 N_COPIE=${N_COPIE:-600}
 case " $VARS " in
     *" PASSAGES="*|*" PASSAGES_MIN="*) COPIE=${COPIE:-1} ;;
@@ -572,9 +583,11 @@ chiffre() {
 converser() {
     local dialogue=/tmp/profil-dialogue-$$.txt demande=/tmp/profil-invite-$$.json longueur j m=0 rep texte total lignes points
     local pn pm gn gm avant hors
+    N_TIRAGE=0
     # suite <tokens à produire> : envoie toute la conversation, met la réponse dans rep, à la suite de la conversation, et le temps dans total
     suite() {
-        { printf '{"prompt":"'; cat "$dialogue"; printf '","n_predict":%d,"temperature":0,"cache_prompt":true}' "$1"; } > "$demande"
+        N_TIRAGE=$((N_TIRAGE + 1))
+        { printf '{"prompt":"'; cat "$dialogue"; printf '","n_predict":%d,%s,"cache_prompt":true}' "$1" "$(tirage "$N_TIRAGE")"; } > "$demande"
         rep=$(curl -s -w '\nDUREE %{time_total}\n' "http://127.0.0.1:$PORT/completion" -H "Content-Type: application/json" \
                 -H "Authorization: Bearer $API_KEY" -d @"$demande" || true)
         total=$(echo "$rep" | sed -n 's/^DUREE //p' | tr ',' '.')
@@ -729,7 +742,7 @@ passe() {
             fi
             # after a long text, the title of the essay: without it the model goes on with the text
             [ "$contexte" -le 0 ] || printf '# %s\\n\\n' "${TITRES[$s]}"
-            printf '","n_predict":%d,"temperature":0,"cache_prompt":true}' "$([ "$contexte" -lt 0 ] && echo "$N_COPIE" || echo "$N_PREDICT")"
+            printf '","n_predict":%d,%s,"cache_prompt":true}' "$([ "$contexte" -lt 0 ] && echo "$N_COPIE" || echo "$N_PREDICT")" "$(tirage "$i")"
         } > "$invite"
         rep=$(curl -s "http://127.0.0.1:$PORT/completion" -H "Content-Type: application/json" -H "Authorization: Bearer $API_KEY" \
                 -d @"$invite" || true)
@@ -794,6 +807,10 @@ passe() {
     for v in ${proposeurs[@]+"${proposeurs[@]}"}; do
         grep "statistics $v:" "$LOG" | tail -1 >> "$OUT" || true
     done
+    if v=$(grep -o "statistics draft: .*" "$LOG" | tail -1) && [ -n "$v" ]; then
+        # "<n> proposed tokens checked above temperature 0: <a>% kept with the most likely one each time, <b>% as proposed"
+        dire "$(echo "$v" | sed -n 's/^statistics draft: \([0-9]*\)[^:]*: \([0-9.]*\)%[^,]*, \([0-9.]*\)%.*/proposés au hasard : \1 tokens vérifiés, \3 % gardés ; \2 % si le drafter proposait toujours le plus probable/p')"
+    fi
     if [ ${#proposeurs[@]} -gt 0 ]; then
         accepte=$(grep -o "draft acceptance rate = [0-9.]*" "$LOG" | tail -1 | awk '{ printf "%.0f%%", 100*$NF }' || true)
         accepte=${accepte:--}

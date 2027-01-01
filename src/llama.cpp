@@ -15264,6 +15264,14 @@ void llama_set_dflash_row_fn(struct llama_context * ctx, float (*fn)(const float
     }
 }
 
+void llama_set_dflash_pick_fn(struct llama_context * ctx,
+        llama_token (*fn)(void * data, int32_t place, const float * logits, int32_t n_vocab, llama_token most_likely), void * data) {
+    if (ctx != nullptr) {
+        int32_t place = 0;
+        for (auto & p : ctx->dflash.pickers) p = { fn, data, place++ };
+    }
+}
+
 bool llama_get_dflash_row_ith(struct llama_context * ctx, int32_t i, float * value) {
     llama_synchronize(ctx);
 

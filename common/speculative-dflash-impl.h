@@ -102,9 +102,12 @@ struct common_speculative_state_dflash : public common_speculative_state {
     bool is_dspark = false;
     bool is_dsv4_dspark = false;
     bool is_dflash2 = false;
+    bool can_pick = false;
     bool ready = false;
 
     std::vector<common_speculative_token_dist> proposal_dists;
+    common_draft_pick pick;     // what a DSpark drafter of DeepSeek-V4 proposes above temperature 0
+    bool pick_seeded = false;
     std::mt19937 selector_rng;
     uint32_t selector_seed = LLAMA_DEFAULT_SEED;
     bool selector_rng_initialized = false;
@@ -270,6 +273,12 @@ struct common_speculative_state_dflash : public common_speculative_state {
 
         llama_set_dflash_visible_cross_ctx(ctx_dft, this->cross_ctx);
         llama_set_dflash_dspark(ctx_dft, is_dspark);
+        // LLAMA_DRAFT_PICK=0: the most likely token at every temperature, kept when the model draws the same one, as up to rhel8-b5517
+        static const bool picks = [] { const char * env = std::getenv("LLAMA_DRAFT_PICK"); return !(env && std::strcmp(env, "0") == 0); }();
+        if (is_dsv4_dspark && picks) {
+            llama_set_dflash_pick_fn(ctx_dft, common_draft_pick::pick_fn, &pick);
+            can_pick = true;
+        }
         LOG_INF("%s: DFlash context ready (n_ctx=%d, block_size=%d, query_capacity=%d, active_width=%d, cross_ctx=%d, n_target_features=%d, n_target_layers=%d, host_ring=%.2f MiB)\n",
                 __func__, llama_n_ctx(ctx_dft), block_size, query_capacity, active_width, this->cross_ctx,
                 n_target_features, n_target_layers,
@@ -299,12 +308,26 @@ struct common_speculative_state_dflash : public common_speculative_state {
         llama_kv_cache_clear(ctx_dft);
         llama_reset_dflash_kv_cache_state(ctx_dft);
         proposal_dists.clear();
+        pick_seeded = false;
         selector_rng_initialized = false;
         rebuild_count = 0;
         rebuild_rows = 0;
         rebuild_decode_time_us = 0;
         generated_tokens = 0;
         target_window_ring_wraps = 0;
+    }
+
+    // Before a draft: how the model draws its tokens. Not freely, where a grammar holds them or something else has a say: the most likely one
+    void set_pick(const common_params_sampling * sampling, bool draws_freely) {
+        if (!can_pick || sampling == nullptr || !draws_freely) {
+            pick.begin(0.0f, 0, 1.0f, 0.0f);
+            return;
+        }
+        pick.begin(sampling->temp, sampling->top_k, sampling->top_p, sampling->min_p);
+        if (pick.on() && !pick_seeded) {
+            pick.seed(sampling->seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : sampling->seed ^ SELECTOR_SEED_XOR);
+            pick_seeded = true;
+        }
     }
 
     void draft(
@@ -477,9 +500,17 @@ struct common_speculative_state_dflash : public common_speculative_state {
         result.reserve((size_t) n_keep);
         const int64_t t_prof = ggml_profile_since(nullptr, 0);
         const bool want_prob = params.p_min > 0.0f;
+        const bool picked = pick.on() && pick.places() >= n_keep;
         for (int32_t i = 0; i < n_keep; ++i) {
             llama_token id = llama_get_dflash_draft_token_ith(ctx_dft, i);
             float prob = 1.0f;
+            if (picked && id != LLAMA_TOKEN_NULL) {
+                if (i > 0 && pick.expected(i) < params.p_min) {
+                    break;
+                }
+                result.push_back(id);
+                continue;
+            }
             const int32_t logits_idx = is_dspark ? i : i + 1;
             const bool known = id != LLAMA_TOKEN_NULL && want_prob && llama_get_dflash_row_ith(ctx_dft, logits_idx, &prob);
             if (id == LLAMA_TOKEN_NULL || (want_prob && !known)) {
