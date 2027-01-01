@@ -76,12 +76,13 @@ static void server_prompt_checkpoint_update(server_prompt_checkpoint & ckpt, lla
     const llama_state_seq_flags flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY |
         (llama_state_seq_prefix_in_place(ctx) ? LLAMA_STATE_SEQ_FLAGS_PREFIX_IN_PLACE : 0);
     const size_t checkpoint_size = llama_state_seq_get_size(ctx, id, flags);
-    ckpt.data = server_bytes_from(std::move(spare), checkpoint_size);
+    server_bytes data = server_bytes_from(std::move(spare), checkpoint_size);
 
-    const size_t n = llama_state_seq_get_data(ctx, ckpt.data.data(), ckpt.data.size(), id, flags);
+    const size_t n = llama_state_seq_get_data(ctx, data.data(), data.size(), id, flags);
     if (n != checkpoint_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", checkpoint_size, n);
     }
+    ckpt.data = std::move(data);
     ckpt.needs_replay = llama_state_seq_needs_replay(ckpt.data.data(), ckpt.data.size());
 }
 
@@ -661,7 +662,7 @@ void server_context::init() {
 }
 
 
-void server_slot::prompt_save(server_prompt_cache& prompt_cache) const {
+void server_slot::prompt_save(server_prompt_cache& prompt_cache) {
     assert(server_cached_prompt.data.size() == 0);
 
     const size_t cur_size = llama_state_seq_get_size(ctx, id, 0);
@@ -3104,8 +3105,9 @@ static size_t load_checkpoints_from_file(const std::string & filename, std::list
             size_t data_len;
             file.read(reinterpret_cast<char *>(&data_len), sizeof(data_len));
             if (data_len > 0) {
-                checkpoint.data.resize(data_len);
-                file.read(reinterpret_cast<char *>(checkpoint.data.data()), data_len * sizeof(uint8_t));
+                server_bytes data(data_len);
+                file.read(reinterpret_cast<char *>(data.data()), data_len * sizeof(uint8_t));
+                checkpoint.data = std::move(data);
                 checkpoint.needs_replay = llama_state_seq_needs_replay(checkpoint.data.data(), checkpoint.data.size());
             }
             checkpoints.push_back(checkpoint);
@@ -3974,8 +3976,10 @@ void server_context::add_sampled_tokens() {
                 slot.sampled,
                 draft_base_pos,
                 slot.id,
-                &slot.sparams);
+                &slot.sparams,
+                common_sampler_draws_freely(slot.ctx_sampling));
             llama_tokens & draft = draft_result.tokens;
+            slot.draft_pick = draft_result.pick;
             auto & proposal_dists = draft_result.proposal_dists;
             slot.spec_target_only = draft_result.target_only;
 
@@ -4502,7 +4506,7 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
             const auto & cur = *it;
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                 cur.pos_min, cur.pos_max, cur.n_tokens, (float)cur.data.size() / 1024 / 1024);
-            spare = std::move(it->data);
+            spare = it->data.take();
             drop_checkpoint_entry(slot.server_cached_prompt.checkpoints, it);
         }
 
@@ -5080,7 +5084,9 @@ void server_context::speculative_decoding_accept() {
 
         int64_t t_prof = ggml_profile_since(nullptr, 0);
         try {
-            ids = slot.draft_proposal_dists.empty()
+            ids = slot.draft_pick != nullptr
+                ? common_sampler_sample_and_accept_n(slot.ctx_sampling, ctx, slot.i_batch_dft, slot.drafted, *slot.draft_pick, ban_set_ptr)
+                : slot.draft_proposal_dists.empty()
                 ? common_sampler_sample_and_accept_n(slot.ctx_sampling, ctx, slot.i_batch_dft, slot.drafted, false, ban_set_ptr)
                 : common_sampler_sample_and_accept_n(slot.ctx_sampling, ctx, slot.i_batch_dft, slot.drafted, slot.draft_proposal_dists, false, ban_set_ptr);
         } catch (const std::exception & e) {

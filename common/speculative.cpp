@@ -8,6 +8,7 @@
 #include "ngram-cache.h"
 #include "ngram-map.h"
 #include "ngram-mod.h"
+#include "draft-pick.h"
 #include "passages.h"
 #include "sampling.h"
 #include "suffix-tree.h"
@@ -2008,12 +2009,16 @@ common_speculative_draft_result common_speculative_draft_ex(
         llama_token id_last,
         llama_pos draft_base_pos,
         llama_seq_id draft_seq_id,
-        const common_params_sampling * sampling) {
+        const common_params_sampling * sampling,
+        bool draws_freely) {
     common_speculative_draft_result result = {};
 
     if (spec != nullptr) {
         spec->draft_temperature = sampling != nullptr ? sampling->temp : 0.0f;
         spec->draft_seed = sampling != nullptr ? sampling->seed : LLAMA_DEFAULT_SEED;
+        if (auto * dflash_state = common_speculative_get_dflash_state(spec); dflash_state != nullptr) {
+            dflash_state->set_pick(sampling, draws_freely);
+        }
     }
 
     if (common_speculative_has_type(spec, COMMON_SPECULATIVE_TYPE_MTP)) {
@@ -2035,6 +2040,13 @@ common_speculative_draft_result common_speculative_draft_ex(
         ? spec->curr_impl->type
         : COMMON_SPECULATIVE_TYPE_NONE;
     result.target_only = spec != nullptr && spec->last_step_target_only;
+
+    if (spec != nullptr && spec->curr_impl != nullptr && spec->curr_impl->type == COMMON_SPECULATIVE_TYPE_DSPARK) {
+        auto * dflash_state = common_speculative_get_dflash_state(spec);
+        if (dflash_state != nullptr && dflash_state->pick.on()) {
+            result.pick = &dflash_state->pick;
+        }
+    }
 
     if (spec != nullptr && spec->curr_impl != nullptr &&
             spec->curr_impl->type == COMMON_SPECULATIVE_TYPE_DFLASH) {
@@ -2758,7 +2770,7 @@ bool common_speculative_checkpoint_restore(
     t_prof = ggml_profile_since("   of which: refused tokens out of the cells, state of the compressors", t_prof);
     if (restore_result == LLAMA_SPEC_CKPT_RESTORE_DIRECT) {
         if (ckpt.sampler != nullptr && sampler_dst != nullptr) {
-            common_sampler_clone(ckpt.sampler, sampler_dst);
+            common_sampler_go_back(ckpt.sampler, sampler_dst);
         }
         if (sampler_dst != nullptr) {
             for (llama_token id : ids) {
@@ -2788,7 +2800,7 @@ bool common_speculative_checkpoint_restore(
                 __func__, (int) seq_id, step, (int) (n_draft - (ids.size() - 1)));
     } else {
         if (ckpt.sampler != nullptr && sampler_dst != nullptr) {
-            common_sampler_clone(ckpt.sampler, sampler_dst);
+            common_sampler_go_back(ckpt.sampler, sampler_dst);
         }
 
         if (!ids.empty()) {
@@ -2950,6 +2962,9 @@ void common_speculative_print_stats(const common_speculative * spec, double slot
                 impl->n_acc_tokens,
                 str_perf.c_str());
 
+    }
+    if (const auto * dflash_state = common_speculative_get_dflash_state(spec); dflash_state != nullptr && dflash_state->pick.checked() > 0) {
+        LOG_INF("statistics draft: %s\n", dflash_state->pick.summary().c_str());
     }
 
     if (spec->tuner && spec->tuner->enabled && slot_tps > 0.0 && n_decoded > 0) {

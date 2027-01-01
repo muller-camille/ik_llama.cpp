@@ -5,11 +5,13 @@
 #include "llama-sampling.h"
 
 #include "llama-spec-features.h"
+#include "llama-draft-rows.h"
 
 struct llama_model;
 class llama_moe_cache;
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <vector>
 #include <map>
@@ -811,6 +813,10 @@ struct llama_context : public llama_graph_state {
         bool dspark = false;
         bool want_dspark_logits = false;
         float (*row_fn)(const float * logits, int32_t n_vocab, float max) = nullptr;   // llama_set_dflash_row_fn(), see llama-draft-rows.h
+
+        // llama_set_dflash_pick_fn(): one for each place of a draft, where the nodes of the graph find it
+        static constexpr int k_max_pickers = 32;
+        std::array<llama_draft_picker, k_max_pickers> pickers = {};
 
         std::vector<float> row_values;      // what it gave for the rows of the last batch
         std::vector<llama_token> draft_tokens;

@@ -250,6 +250,10 @@ passe() {
     dire "retours à un point de reprise : $RETOURS ; refusés ou échoués : $REFUS ; lots lus sans les couches 21 à 39 : $SANS_DECODEUR"
     dire "plus gros point de reprise : ${TAILLE_POINT:--} Mio ; plus gros fichier du cache : ${TAILLE_FICHIER:--} Mio"
     dire "$(grep -c "read .* checkpoints from the file" "$LOG" || true) conversation(s) reprise(s) d'un fichier"
+    # « written to <fichier> with 32 checkpoints, 594.257 MiB in 150.00 ms », « read 148.000 MiB and 32 checkpoints from the file in 40.00 ms »
+    ECRITE=$(grep -o "checkpoints, [0-9.]* MiB in [0-9.]* ms" "$LOG" | cut -d' ' -f2- | sort -g | tail -1 || true)
+    RELUE=$(grep -o "read [0-9.]* MiB and [0-9]* checkpoints from the file in [0-9.]* ms" "$LOG" | cut -d' ' -f2- | sort -g | tail -1 || true)
+    dire "la plus grosse, mise de côté : ${ECRITE:--} ; reprise : ${RELUE:--}"
     # « 32 whole checkpoints made small: 1500.000 MiB instead of 9000.000 MiB, in 3000.00 ms (0 stay whole) »
     RENDUS=$(grep -o "[0-9]* whole checkpoints made small: .*" "$LOG" | head -1 || true)
     [ -z "$RENDUS" ] || dire "points de reprise entiers rendus petits à la reprise du fichier : $RENDUS"

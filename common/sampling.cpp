@@ -3,6 +3,8 @@
 #include "llama-vocab.h"
 #include "common.h"
 #include "speculative.h"
+#include "draft-pick.h"
+#include "llama-grammar.h"
 #include "reasoning-budget.cpp"
 
 #include <limits>
@@ -253,6 +255,13 @@ common_sampler * common_sampler_copy(common_sampler * src) {
     common_sampler * result = new common_sampler(); // every pointer null, every number 0
     common_sampler_clone(src, result);
     return result;
+}
+
+void common_sampler_go_back(common_sampler * before, common_sampler * s) {
+    const auto rng = s->rng, speculative_rng = s->speculative_rng;
+    common_sampler_clone(before, s);
+    s->rng = rng;
+    s->speculative_rng = speculative_rng;
 }
 
 void common_sampler_clone(common_sampler * src, common_sampler * dst) {
@@ -541,15 +550,94 @@ int common_argmax(const float * x, int n) {
 #endif
 }
 
+// Whether a grammar holds the next token: not before the words that start it, for one that waits for a tool call
+static bool grammar_holds(const struct common_sampler * s) {
+    return s->grammar != nullptr && grammar_should_apply(const_cast<common_sampler *>(s)) && !s->grammar->awaiting_trigger;
+}
+
+// Whether the samplers find the logits as the model gave them
+static bool logits_are_plain(const struct common_sampler * s, const struct llama_context * ctx_cfg) {
+    const common_params_sampling & p = s->params;
+    return p.n_probs <= 0 && !grammar_holds(s) && ctx_cfg == nullptr &&
+        p.logit_bias.empty() && s->server_biases == nullptr && s->elb_states.size() <= (size_t) s->elb_idx &&
+        p.penalty_repeat == 1.0f && p.penalty_freq == 0.0f && p.penalty_present == 0.0f &&
+        common_reasoning_budget_get_state(s->rbudget) != REASONING_BUDGET_FORCING;
+}
+
+// How many of the largest logits are enough, because the first sampler that does anything keeps no more of them; 0: all are needed.
+// LLAMA_SAMPLE_TOP=0 in the environment: always, as up to rhel8-b5517.
+static int logits_enough(const struct common_sampler * s, const struct llama_context * ctx_cfg) {
+    static const bool enabled = [] { const char * env = getenv("LLAMA_SAMPLE_TOP"); return !(env && env[0] == '0'); }();
+    const common_params_sampling & p = s->params;
+    if (!enabled || !(p.temp > 0.0f) || p.mirostat != 0 || (p.adaptive_target >= 0.0f && s->adapt_p_ctx != nullptr) || !logits_are_plain(s, ctx_cfg)) return 0;
+    for (const auto type : p.samplers_sequence) {
+        switch (type) {
+            case llama_sampler_type::TOP_K: {
+                const int k = std::max(p.top_k, std::max(1, p.min_keep));
+                return p.top_k > 0 && k <= 1024 ? k : 0;
+            }
+            case llama_sampler_type::DRY:         if (p.dry_multiplier != 0.0f) return 0; break;
+            case llama_sampler_type::TFS_Z:       if (p.tfs_z < 1.0f) return 0; break;
+            case llama_sampler_type::TYPICAL_P:   if (p.typical_p < 1.0f) return 0; break;
+            case llama_sampler_type::TOP_P:       if (p.top_p < 1.0f) return 0; break;
+            case llama_sampler_type::MIN_P:       if (p.min_p > 0.0f) return 0; break;
+            case llama_sampler_type::XTC:         if (p.xtc_probability > 0.0f) return 0; break;
+            case llama_sampler_type::TOP_N_SIGMA: if (p.top_n_sigma > 0.0f) return 0; break;
+            default: return 0;
+        }
+    }
+    return 0;
+}
+
+bool common_top_logits(const float * logits, int n, int k, std::vector<llama_token_data> & out) {
+    constexpr int step = 64;
+    const int n_blocks = n/step;
+    if (k < 1 || n_blocks <= k + 1) return false;
+    // the largest of each block: the (k + 1)th of these is not above the (k + 1)th of all
+    thread_local std::vector<float> largest, order;
+    largest.resize(n_blocks + 1);
+    for (int b = 0; b <= n_blocks; ++b) {
+        const float * x = logits + (size_t) b*step;
+        const int m = b < n_blocks ? step : n - n_blocks*step;
+        float v = -INFINITY;
+#if defined(__AVX512F__)
+        if (m == step) {
+            const __m512 a = _mm512_max_ps(_mm512_loadu_ps(x), _mm512_loadu_ps(x + 16)), c = _mm512_max_ps(_mm512_loadu_ps(x + 32), _mm512_loadu_ps(x + 48));
+            v = _mm512_reduce_max_ps(_mm512_max_ps(a, c));
+        } else
+#endif
+        for (int j = 0; j < m; ++j) v = v < x[j] ? x[j] : v;
+        largest[b] = v;
+    }
+    order = largest;
+    std::nth_element(order.begin(), order.begin() + k, order.end(), std::greater<float>());
+    const float least = order[k];
+    if (!(least > -INFINITY)) return false;
+    out.clear();
+    for (int b = 0; b <= n_blocks; ++b) {
+        if (!(largest[b] >= least)) continue;
+        const int first = b*step, last = std::min(n, first + step);
+        for (int i = first; i < last; ++i) {
+            if (logits[i] >= least) out.push_back(llama_token_data{i, logits[i], 0.0f});
+        }
+    }
+    if ((int) out.size() <= k) return false;
+    std::partial_sort(out.begin(), out.begin() + k + 1, out.end(), [] (const llama_token_data & a, const llama_token_data & b) { return a.logit > b.logit; });
+    out.resize(k + 1);
+    for (int i = 0; i < k; ++i) if (!(out[i].logit > out[i + 1].logit)) return false;
+    return true;
+}
+
+bool common_sampler_draws_freely(const struct common_sampler * s) {
+    const common_params_sampling & p = s->params;
+    return p.temp > 0.0f && p.mirostat == 0 && !(p.adaptive_target >= 0.0f && s->adapt_p_ctx != nullptr) && !grammar_holds(s);
+}
+
 // The most likely token, when nothing changes the logits before the choice: the same one as from the table of all the
 // candidates, without filling 12 bytes for each token of the vocabulary. Whoever asks for the candidates afterwards finds
 // this one alone, so not when probabilities are wanted.
 static bool llama_sampling_is_plain_greedy(const struct common_sampler * s, const struct llama_context * ctx_cfg) {
-    const common_params_sampling & p = s->params;
-    return p.temp == 0.0f && p.n_probs <= 0 && s->grammar == nullptr && ctx_cfg == nullptr &&
-        p.logit_bias.empty() && s->server_biases == nullptr && s->elb_states.size() <= (size_t) s->elb_idx &&
-        p.penalty_repeat == 1.0f && p.penalty_freq == 0.0f && p.penalty_present == 0.0f &&
-        common_reasoning_budget_get_state(s->rbudget) != REASONING_BUDGET_FORCING;
+    return s->params.temp == 0.0f && logits_are_plain(s, ctx_cfg);
 }
 
 static llama_token llama_sampling_sample_impl(
@@ -575,6 +663,18 @@ static llama_token llama_sampling_sample_impl(
         ctx_sampling->cur_p   = { cur.data(), 1, false };
         ctx_sampling->n_valid = 0;
         return llama_sample_token_greedy(ctx_main, &ctx_sampling->cur_p); // counts the token
+    }
+
+    // the same token as from the table of all the logits, which is 1.5 MB for each token that is drawn or checked
+    if (const int enough = logits_enough(ctx_sampling, ctx_cfg)) {
+        auto & cur = ctx_sampling->cur;
+        if (common_top_logits(llama_get_logits_ith(ctx_main, idx), llama_n_vocab(llama_get_model(ctx_main)), enough, cur)) {
+            ctx_sampling->cur_p = { cur.data(), cur.size(), false };
+            sampler_queue(ctx_main, params, ctx_sampling, ctx_sampling->cur_p, std::max(1, params.min_keep));
+            const llama_token id = llama_sample_token_with_rng(ctx_main, &ctx_sampling->cur_p, ctx_sampling->rng);
+            ctx_sampling->n_valid = ctx_sampling->cur_p.size;
+            return id;
+        }
     }
 
     std::vector<float> original_logits;
@@ -896,6 +996,33 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     return result;
 
 }
+std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs,
+        const std::vector<llama_token> & draft, common_draft_pick & pick, positional_ban_set * positional_ban) {
+    GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+
+    std::vector<llama_token> result;
+    result.reserve(idxs.size());
+    const auto old_bias = gsmpl->params.logit_bias;
+    for (size_t i = 0; i <= draft.size(); ++i) {
+        update_logit_bias(gsmpl, positional_ban, i);
+        // a token drawn by the model, whatever the draft is: where a grammar holds it, it has to be the same one for the draft to go on
+        llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], false);
+        if (common_sampler_draws_freely(gsmpl)) {
+            if (i < draft.size()) id = pick.accept((int) i, gsmpl->cur_p, id, gsmpl->speculative_rng);
+            else                  pick.observe((int) i, gsmpl->cur_p);
+        }
+        common_sampler_accept(gsmpl, ctx, id, true);
+        if (positional_ban) {
+            gsmpl->params.logit_bias = old_bias;
+        }
+        result.push_back(id);
+        if (i < draft.size() && draft[i] != id) {
+            break;
+        }
+    }
+    return result;
+}
+
 std::vector<llama_token> common_sampler_sample_and_accept_n(
         struct common_sampler * gsmpl,
         struct llama_context * ctx,

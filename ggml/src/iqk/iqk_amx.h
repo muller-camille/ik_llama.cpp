@@ -67,6 +67,22 @@ IQK_API void iqk_amx_tokens_ahead(int lines);
 // Whether the 32 tokens that come next, and the sums that wait for them, are asked for while the tiles compute with the ones at hand,
 // in the matrix products and in the experts (GGML_AMX_LOTS_AHEAD, 1 if it says nothing; 0 = not, as up to rhel8-b5510). The same.
 IQK_API void iqk_amx_lots_ahead(int on);
+// Whether a thread asks for the queries of its next token while it computes the scores of the one at hand, in the attention of a batch
+// (GGML_AMX_QUERIES_AHEAD, 1 if it says nothing; 0 = not, as up to rhel8-b5517). The same.
+IQK_API void iqk_amx_queries_ahead(int on);
+
+// The queries of the attention of a batch. attn_q_b gives 512 values a head, of which the rotation changes the last 64; the attention
+// then rounds them all to bf16. The others can be written as bf16 right away, in the first half of their room, those that are to be
+// rotated as floats where they always were: 18 lines of a head written and read instead of 32. The same bit for bit.
+// GGML_AMX_QUERIES_BF16=0 in the environment: all of them as floats, as up to rhel8-b5517.
+// 1 if the product of a matrix of this type with Nx rows by Ny tokens can give its results so for nth threads: through the tiles,
+// with all the columns in one pass, for a sum that waits for the next pass is a float
+IQK_API int  iqk_amx_queries16(int typeA, long Nx, long Ny, long ne00, int nth);
+// for the tests: 1, 0, or -1 = as the environment says
+IQK_API void iqk_amx_queries16_enable(int on);
+// The calling thread is about to compute a part of such a result: pieces of `piece` values, the first `plain` of each as bf16, both
+// multiples of 32. 0, 0: of one in floats
+IQK_API void iqk_amx_result_pieces(int piece, int plain);
 
 // Results written past the caches. A store into a line that is in no cache reads it from the memory first; what a batch of 2048 tokens
 // gives, up to 268 MB for a matrix, is in none, and every byte of these lines is written. The large results of a batch are written
@@ -135,6 +151,8 @@ struct iqk_fa_rows {
     // For a few tokens, not through the tiles: 1, `after` is asked for if the threads go by the plan (iqk_flash_attn.cpp), which
     // leaves 2 here when it was done for every row.
     int few;
+    // the first `plain` values of a query row are bf16 already (iqk_amx_result_pieces), and `before` leaves them alone
+    int plain;
 };
 
 // Whether the attention of a batch, and the copies that ask for it, write their results as bf16 where only a product through the

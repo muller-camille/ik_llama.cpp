@@ -323,6 +323,10 @@ void llama_sampling_set_rng_seed(struct common_sampler * ctx, uint32_t seed);
 // Copy the sampler context
 void common_sampler_clone(common_sampler * src, common_sampler * dst);
 
+// s as it was `before`, a copy of it, but for its random numbers, which go on: the same ones a second time would draw the next tokens as
+// those that were drawn since (up to rhel8-b5517 they came again after each refused token of a draft, until one was kept whole)
+void common_sampler_go_back(common_sampler * before, common_sampler * s);
+
 // A sampler in the state of src: what common_sampler_init and common_sampler_clone give, without parsing the grammar of
 // the request and compiling its triggers only to put copies of those of src in their place
 common_sampler * common_sampler_copy(common_sampler * src);
@@ -404,6 +408,17 @@ float common_top_prob(const float * logits, int32_t n_vocab, float max);
 std::vector<llama_token> llama_sampling_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<llama_token> & draft);
 
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const std::vector<llama_token> & draft, bool grammar_first = false, positional_ban_set * positional_ban = nullptr);
+
+// The tokens of a draft that was picked by `pick` (draft-pick.h): each place is written as the model's own probabilities say
+std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs,
+        const std::vector<llama_token> & draft, class common_draft_pick & pick, positional_ban_set * positional_ban = nullptr);
+
+// Whether the next token is drawn from probabilities that common_draft_pick can know: above temperature 0, and not held to a grammar now
+bool common_sampler_draws_freely(const struct common_sampler * gsmpl);
+
+// The k largest of n logits and the next one, the largest first, without a table of all of them: for the samplers that begin with top_k.
+// False if two of them are equal, or not numbers: which one comes first is then up to the sort.
+bool common_top_logits(const float * logits, int n, int k, std::vector<llama_token_data> & out);
 
 std::vector<llama_token> common_sampler_sample_and_accept_n(
         struct common_sampler * gsmpl,

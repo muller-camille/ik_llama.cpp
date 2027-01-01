@@ -126,7 +126,7 @@ struct server_slot {
 
     server_prompt server_cached_prompt;
 
-    void prompt_save(server_prompt_cache& prompt_cache) const;
+    void prompt_save(server_prompt_cache& prompt_cache);
 
     void prompt_load(server_prompt_cache& prompt_cache, const server_tokens& tokens, float min_reusable_fraction, bool use_lcp = false);
 
@@ -142,6 +142,7 @@ struct server_slot {
     llama_token sampled; // in speculative mode, this is the last accepted token
     llama_tokens drafted;
     std::vector<common_speculative_token_dist> draft_proposal_dists;
+    class common_draft_pick * draft_pick = nullptr;   // of the drafter of this slot, who picked the tokens in `drafted`; or null
     bool spec_target_only = false;
 
     json json_schema;

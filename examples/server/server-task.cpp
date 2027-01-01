@@ -1150,6 +1150,25 @@ static void server_prompt_ckpts_take_small(llama_context * ctx, int32_t id_slot,
         n_small, mib_small, mib_whole, ms_small, n_whole);
 }
 
+// Checkpoints that lie in the file of a conversation: a copy of each in memory. Whether there were any.
+static bool server_ckpts_into_memory(std::list<server_prompt_checkpoint> & ckpts, int n_threads) {
+    std::vector<llama_copy> copies;
+    std::vector<std::pair<server_ckpt_bytes *, server_bytes>> moved;
+    size_t total = 0;
+    for (auto & c : ckpts) {
+        if (c.data.in_file()) {
+            moved.emplace_back(&c.data, server_bytes(c.data.size()));
+            copies.push_back({ moved.back().second.data(), c.data.data(), c.data.size() });
+            total += c.data.size();
+        }
+    }
+    llama_copy_all(copies, llama_copy_threads(total, n_threads));
+    for (auto & m : moved) {
+        *m.first = std::move(m.second);
+    }
+    return !moved.empty();
+}
+
 // lcp: the tokens before the last checkpoint of a cached prompt that a new prompt sharing n_shared tokens with it can
 // go back to (0: none)
 static size_t server_prompt_usable_ckpt(const server_prompt & p, size_t n_shared) {
@@ -1406,6 +1425,12 @@ bool server_prompt_cache::open_store(const std::string & dir, const std::string 
     auto found = s->scan(n_other, n_bad);
     store = std::move(s);
     store_settings = settings;
+    store->n_threads = (int) llama_n_threads_batch(ctx);
+    {
+        // LLAMA_CKPT_IN_FILE=0: the checkpoints of a conversation that is taken back are copied into memory, as before
+        const char * env = getenv("LLAMA_CKPT_IN_FILE");
+        store->ckpt_in_file = !(env && env[0] == '0');
+    }
     const uint32_t n_ctx = settings.n_ctx, n_ctx_slot = settings.n_ctx_slot();
     for (auto & e : found) {
         server_prompt cur;
@@ -1504,7 +1529,7 @@ bool server_prompt_cache::starts_alike(const server_prompt & cached, const serve
     return float(cached.tokens.get_common_prefix(ctx, prompt.tokens).first) / cached.tokens.size() >= 0.5f;
 }
 
-bool server_prompt_cache::save_to_store(const server_prompt & prompt, size_t state_size, const std::function<bool(uint8_t *)> & fill,
+bool server_prompt_cache::save_to_store(server_prompt & prompt, size_t state_size, const std::function<bool(uint8_t *)> & fill,
                                         int id_slot, llama_pos pos_max) {
     // As alloc() does: nothing to do if the prompt is in the cache already, and the cached prompts that it
     // contains are older states of it. Here they are removed once the new file is written, not before.
@@ -1537,11 +1562,15 @@ bool server_prompt_cache::save_to_store(const server_prompt & prompt, size_t sta
 
     // the checkpoints whose bytes are here; one that was put on a disk of its own stays with the slot
     std::vector<server_prompt_store::ckpt_in> ckpts;
-    for (const auto & c : prompt.checkpoints) {
-        if (!c.data.empty()) {
-            ckpts.push_back({ c.pos_min, c.pos_max, c.n_tokens, c.prompt_end, c.data.data(), c.data.size(), c.is_lcp_root });
+    const auto list_checkpoints = [&] {
+        ckpts.clear();
+        for (const auto & c : prompt.checkpoints) {
+            if (!c.data.empty()) {
+                ckpts.push_back({ c.pos_min, c.pos_max, c.n_tokens, c.prompt_end, c.data.data(), c.data.size(), c.is_lcp_root });
+            }
         }
-    }
+    };
+    list_checkpoints();
     json meta = prompt.to_json();
     meta["think"] = json{
         { "exclude", prompt.think_tokens.exclude },
@@ -1576,6 +1605,10 @@ bool server_prompt_cache::save_to_store(const server_prompt & prompt, size_t sta
             LLAMA_LOG_WARN(" - the prompt is not kept: %s\n", store->error.c_str());
             return false;
         }
+        // The checkpoints that lie in the file this conversation was taken from would hold its room: into memory first.
+        if (server_ckpts_into_memory(prompt.checkpoints, store->n_threads)) {
+            list_checkpoints();
+        }
         auto victim = older.empty() ? states.begin() : older.back();
         LLAMA_LOG_INFO(" - %s: removing %s prompt of %d tokens (%.3f MiB)\n", store->error.c_str(),
             older.empty() ? "the oldest" : "an older state of this", victim->n_tokens(), victim->size() / (1024.0 * 1024.0));
@@ -1597,6 +1630,16 @@ bool server_prompt_cache::save_to_store(const server_prompt & prompt, size_t sta
     cur.file_settings      = store_settings;
     for (const auto & c : ckpts) {
         cur.file_ckpt_n_tokens.push_back(c.n_tokens);
+    }
+    // The slot's checkpoints are in the new file now, and need neither memory nor the file they came from
+    std::vector<server_prompt_store::ckpt_out> in_file;
+    if (store->ckpt_in_file && !ckpts.empty() && store->read_checkpoints(cur.file, in_file) && in_file.size() == ckpts.size()) {
+        size_t i = 0;
+        for (auto & c : prompt.checkpoints) {
+            if (!c.data.empty()) {
+                c.data = std::move(in_file[i++].data);
+            }
+        }
     }
     LLAMA_LOG_INFO(" - written to %s with %zu checkpoints, %.3f MiB in %.2f ms\n", cur.file.path.c_str(), ckpts.size(),
         cur.size() / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0);

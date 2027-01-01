@@ -42,6 +42,7 @@ struct common_speculative_checkpoint {
 struct common_speculative_draft_result {
     llama_tokens tokens;
     std::vector<common_speculative_token_dist> proposal_dists; // Sparse proposal distributions populated by stochastic DFlash2
+    class common_draft_pick * pick = nullptr;                  // who picked the tokens above temperature 0, until the next draft; or null
     common_speculative_type type = COMMON_SPECULATIVE_TYPE_NONE;
     bool target_only = false;
 };
@@ -150,7 +151,8 @@ common_speculative_draft_result common_speculative_draft_ex(
                             llama_token   id_last,
                             llama_pos     draft_base_pos = -1,
                             llama_seq_id  draft_seq_id = 0,
-                            const common_params_sampling * sampling = nullptr);
+                            const common_params_sampling * sampling = nullptr,
+                            bool draws_freely = false); // see common_sampler_draws_freely()
 
 int common_speculative_get_configured_n_max(const common_speculative * spec);
 

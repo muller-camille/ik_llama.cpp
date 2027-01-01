@@ -2296,8 +2296,20 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
     ggml_tensor * qr = llm.llm_build_lora_mm(llm.lctx, ctx0, layer.wq_a, cur);
     cb(qr, "qr", il);
 
+    // attn_kv takes the same tokens: right after attn_q_a the engine computes both together, with the tokens prepared once and one wait
+    // for both. With the steps of the one between them, as they were, each was a node of its own.
+    ggml_tensor * kv_product = nullptr;
+    if (cur == cur_kv && !cache_only && ggml_draft_join_level() >= 2) {
+        kv_product = llm.llm_build_lora_mm(llm.lctx, ctx0, layer.wkv_latent, cur);
+        ggml_build_forward_expand(gf, qr);
+        ggml_build_forward_expand(gf, kv_product);
+    }
+
     qr = llm.llm_build_norm(ctx0, qr, hparams, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, cb, il);
     cb(qr, "qr_norm", il);
+    if (kv_product) {
+        ggml_build_forward_expand(gf, qr);
+    }
 
     const int64_t ratio = hparams.dsv4_compress_ratios[il];
     const bool use_compress_rope = ratio != 0;
@@ -2310,8 +2322,8 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
     const int32_t n_ctx_orig_l = use_compress_rope ? llm.n_ctx_orig : 0;
 
     auto build_rope = [&] (int nhead, ggml_tensor * qin, ggml_tensor * wq, ggml_tensor * norm, const std::string & tag,
-            int64_t n_tokens, ggml_tensor * inp_pos) {
-        auto q = llm.llm_build_lora_mm(llm.lctx, ctx0, wq, qin);
+            int64_t n_tokens, ggml_tensor * inp_pos, ggml_tensor * product = nullptr) {
+        auto q = product ? product : llm.llm_build_lora_mm(llm.lctx, ctx0, wq, qin);
         cb(q, (tag + "_b").c_str(), il);
         q = ggml_reshape_2d(ctx0, q, n_embd_head, nhead * n_tokens);
         if (tag == "kv") {
@@ -2328,7 +2340,17 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
 
     auto q = build_rope(n_head, qr, layer.wq_b, nullptr, "q", n_tokens, inp_pos);
 
-    auto kv = build_rope(1, cur_kv, layer.wkv_latent, layer.attn_kv_norm, "kv", n_tokens_kv, inp_pos_kv);
+    if (q->view_src && q->view_src->op == GGML_OP_MUL_MAT && !cparams.k_cache_hadamard && !cache_only) {
+        q->view_src->flags |= GGML_TENSOR_FLAG_READ_ONCE;   // by the one attention of this layer, rotated
+    }
+
+    auto kv = build_rope(1, cur_kv, layer.wkv_latent, layer.attn_kv_norm, "kv", n_tokens_kv, inp_pos_kv, kv_product);
+    if (kv_product && n_tokens <= 16 && q->view_src && q->view_src->op == GGML_OP_MUL_MAT && !q->view_src->src[2]) {
+        // the rows that go into the cache keep their memory until attn_q_b is done, before their norm and after it: they are written
+        // there meanwhile (ggml_late_plan)
+        q->view_src->src[2] = kv;
+        q->view_src->src[3] = kv_product;
+    }
 
     if (cparams.k_cache_hadamard) {
         if (int block_size = lctx.model.hadamard_size_k(il); block_size > 0) {

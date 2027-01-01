@@ -31,7 +31,7 @@ int main() {
         }
         for (int nth : { 1, 2, 3, 8, 32 }) {
             std::vector<char> ref;
-            for (int way = 0; way < 3; ++way) {   // node by node; in one; in one, but the graph does not say that nothing else reads the steps
+            for (int way = 0; way < 4; ++way) {   // node by node; in one; in one, but the graph does not say that nothing else reads the steps; in one with the scaling after it
                 ggml_init_params ip2 = { (size_t) 1 << 20, nullptr, true };
                 ggml_context * c = ggml_init(ip2);
                 ggml_cgraph * gf = ggml_new_graph(c);
@@ -43,6 +43,7 @@ int main() {
                     ggml_tensor * ids = ggml_top_k(c, ggml_add(c, probs, b[il]), k);
                     ggml_tensor * w = ggml_reshape_2d(c, ggml_get_rows(c, ggml_reshape_3d(c, probs, 1, n, rows), ids), k, rows);
                     w = ggml_div(c, w, ggml_sum_rows(c, w));
+                    w = ggml_scale(c, ggml_reshape_3d(c, w, 1, k, rows), 2.3f);
                     ggml_build_forward_expand(gf, w);
                     out.push_back(ggml_cont(c, ids));
                     out.push_back(ggml_scale(c, w, 2.0f));
@@ -51,8 +52,11 @@ int main() {
                 ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
                 if (!ggml_gallocr_alloc_graph(galloc, gf)) { printf("FAILED: no memory\n"); return 1; }
                 ggml_moe_choice_enable(way != 0);
-                const int joined = ggml_graph_n_moe_choices(gf, nth), want = way == 1 && rows <= 128*nth ? n_layers : 0;
+                ggml_draft_join_enable(way == 3 ? 2 : 1);
+                const int joined = ggml_graph_n_moe_choices(gf, nth), want = way % 2 == 1 && rows <= 256*nth ? n_layers : 0;
                 if (joined != want && n_fail++ < 10) printf("FAILED: %d choices in one node, not %d: %d of %d, %d tokens, %d threads, way %d\n", joined, want, k, n, rows, nth, way);
+                const int scaled = ggml_graph_n_moe_scaled(gf, nth);
+                if (scaled != (way == 3 ? want : 0) && n_fail++ < 10) printf("FAILED: %d choices scale the weights, %d of %d, %d tokens, %d threads, way %d\n", scaled, k, n, rows, nth, way);
                 n_joined += joined;
                 ggml_cplan plan = ggml_graph_plan(gf, nth);
                 if (work.size() < plan.work_size + 64) work.resize(plan.work_size + 64);
@@ -70,6 +74,7 @@ int main() {
         ggml_free(ctx);
     }
     ggml_moe_choice_enable(-1);
+    ggml_draft_join_enable(-1);
     // the estimate of the function, over all that a score can be
     float off = 0;
     std::vector<float> xs(1 << 20);

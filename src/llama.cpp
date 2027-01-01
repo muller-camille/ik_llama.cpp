@@ -13355,6 +13355,11 @@ struct llama_data_write {
 struct llama_data_read {
     virtual const uint8_t * read(size_t size) = 0;
     virtual void read_to(void * dst, size_t size) = 0;
+
+    // The next bytes, into a tensor. They may get there only once everything is read: nothing looks at them before.
+    virtual void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) {
+        ggml_backend_tensor_set(tensor, read(size), offset, size);
+    }
     virtual size_t get_size_read() = 0;
     virtual ~llama_data_read() = default;
 
@@ -13795,7 +13800,7 @@ struct llama_data_read {
                 if (kv_self.k_l[il]->extra) {
                     read_kv_cache_data_split(ctx, kv_self.k_l[il], read(k_rows * k_size_row), k_dst, k_size_row, k_rows, il);
                 } else {
-                    ggml_backend_tensor_set(kv_self.k_l[il], read(k_rows * k_size_row), k_dst * k_size_row, k_rows * k_size_row);
+                    read_tensor(kv_self.k_l[il], k_dst * k_size_row, k_rows * k_size_row);
                 }
             }
         }
@@ -13846,7 +13851,7 @@ struct llama_data_read {
                     if (kv_self.v_l[il]->extra) {
                         read_kv_cache_data_split(ctx, kv_self.v_l[il], read(v_rows * v_size_row), v_dst, v_size_row, v_rows, il);
                     } else {
-                        ggml_backend_tensor_set(kv_self.v_l[il], read(v_rows * v_size_row), v_dst * v_size_row, v_rows * v_size_row);
+                        read_tensor(kv_self.v_l[il], v_dst * v_size_row, v_rows * v_size_row);
                     }
                 }
             }
@@ -14239,9 +14244,9 @@ struct llama_data_read {
                         if (rrows == 0) {
                             return;
                         }
-                        ggml_backend_tensor_set(tensor, read((size_t) rrows * row_size), dst_offset, (size_t) rrows * row_size);
+                        read_tensor(tensor, dst_offset, (size_t) rrows * row_size);
                     } else {
-                        ggml_backend_tensor_set(tensor, read(ggml_nbytes(tensor)), 0, ggml_nbytes(tensor));
+                        read_tensor(tensor, 0, ggml_nbytes(tensor));
                     }
                 };
 
@@ -14550,7 +14555,26 @@ struct llama_data_read_buffer : llama_data_read {
     size_t buf_size = 0;
     size_t size_read = 0;
 
+    // more than 1: the rows of the caches are only noted, and finish() copies them with so many threads
+    int n_threads = 1;
+    std::vector<llama_copy> copies;
+
     llama_data_read_buffer(const uint8_t * p, size_t len) : ptr(p), buf_size(len) {}
+
+    void finish() {
+        llama_copy_all(copies, n_threads);
+        copies.clear();
+    }
+
+    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        const ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+        if (n_threads > 1 && buf && ggml_backend_buffer_is_host(buf)) {
+            GGML_ASSERT(tensor->data && offset + size <= ggml_nbytes(tensor));
+            copies.push_back({ (uint8_t *) tensor->data + offset, read(size), size });
+        } else {
+            ggml_backend_tensor_set(tensor, read(size), offset, size);
+        }
+    }
 
     const uint8_t * read(size_t size) override {
         const uint8_t * base_ptr = ptr;
@@ -14840,16 +14864,6 @@ bool llama_state_save_file(struct llama_context * ctx, const char * path_session
     }
 }
 
-// How many threads copy the state of a sequence into a checkpoint. A prompt that is read gets one after every batch: 50 to 60 ms
-// each on the 2-socket server when one thread made them. LLAMA_CKPT_THREADS=1 in the environment: one, as before.
-static int llama_state_copy_threads() {
-    static const int n = [] {
-        const char * env = getenv("LLAMA_CKPT_THREADS");
-        return env && env[0] ? std::max(1, std::min(atoi(env), 64)) : 8;
-    }();
-    return n;
-}
-
 static size_t llama_state_seq_get_data_internal(struct llama_context * ctx, llama_data_write & data_ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (!llama_state_io_supported(ctx, __func__, flags, seq_id)) {
         return 0;
@@ -14873,7 +14887,7 @@ size_t llama_state_seq_get_size(struct llama_context * ctx, llama_seq_id seq_id,
 
 size_t llama_state_seq_get_data(struct llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
     llama_data_write_buffer data_ctx(dst, size, ctx->model);
-    data_ctx.n_threads = std::min((int) ctx->cparams.n_threads_batch, llama_state_copy_threads());
+    data_ctx.n_threads = llama_copy_threads(size, (int) ctx->cparams.n_threads_batch);
     try {
         const size_t n = llama_state_seq_get_data_internal(ctx, data_ctx, seq_id, flags);
         data_ctx.finish();
@@ -14897,8 +14911,11 @@ static size_t llama_state_seq_set_data_internal(struct llama_context * ctx, llam
 
 size_t llama_state_seq_set_data(struct llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id dest_seq_id, llama_state_seq_flags flags) {
     llama_data_read_buffer data_ctx(src, size);
+    data_ctx.n_threads = llama_copy_threads(size, (int) ctx->cparams.n_threads_batch);
     try {
-        return llama_state_seq_set_data_internal(ctx, data_ctx, dest_seq_id, flags);
+        const size_t n = llama_state_seq_set_data_internal(ctx, data_ctx, dest_seq_id, flags);
+        data_ctx.finish();
+        return n;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading sequence state: %s\n", __func__, err.what());
         return 0;
@@ -15244,6 +15261,14 @@ void llama_set_dflash_want_logits(struct llama_context * ctx, bool want) {
 void llama_set_dflash_row_fn(struct llama_context * ctx, float (*fn)(const float * logits, int32_t n_vocab, float max)) {
     if (ctx != nullptr) {
         ctx->dflash.row_fn = fn;
+    }
+}
+
+void llama_set_dflash_pick_fn(struct llama_context * ctx,
+        llama_token (*fn)(void * data, int32_t place, const float * logits, int32_t n_vocab, llama_token most_likely), void * data) {
+    if (ctx != nullptr) {
+        int32_t place = 0;
+        for (auto & p : ctx->dflash.pickers) p = { fn, data, place++ };
     }
 }
 
