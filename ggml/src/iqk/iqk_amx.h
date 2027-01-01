@@ -67,6 +67,9 @@ IQK_API void iqk_amx_tokens_ahead(int lines);
 // Whether the 32 tokens that come next, and the sums that wait for them, are asked for while the tiles compute with the ones at hand,
 // in the matrix products and in the experts (GGML_AMX_LOTS_AHEAD, 1 if it says nothing; 0 = not, as up to rhel8-b5510). The same.
 IQK_API void iqk_amx_lots_ahead(int on);
+// Whether a thread asks for the queries of its next token while it computes the scores of the one at hand, in the attention of a batch
+// (GGML_AMX_QUERIES_AHEAD, 1 if it says nothing; 0 = not, as up to rhel8-b5517). The same.
+IQK_API void iqk_amx_queries_ahead(int on);
 
 // Results written past the caches. A store into a line that is in no cache reads it from the memory first; what a batch of 2048 tokens
 // gives, up to 268 MB for a matrix, is in none, and every byte of these lines is written. The large results of a batch are written

@@ -204,6 +204,7 @@ static void at_hand(bool large_pages, int ahead) {
     iqk_amx_mul_share_enable(1);
     iqk_amx_experts16_passes_enable(1);
     iqk_amx_lots_ahead(1);
+    iqk_amx_queries_ahead(1);
 }
 
 static void add_at_hand(std::vector<way> & ways, const std::function<void()> & usual, bool same = true, const std::string & what = "") {
@@ -275,6 +276,7 @@ static void usual_ways() {
     iqk_amx_mul_blocks(0, 0);
     iqk_amx_mul_share_enable(-1);
     iqk_amx_lots_ahead(-1);
+    iqk_amx_queries_ahead(-1);
 }
 
 static ggml_tensor * tensor(ggml_context * ctx, arena & mem, ggml_type type, int64_t n0, int64_t n1, int64_t n2 = 1) {
@@ -448,6 +450,8 @@ static void attention() {
     add_at_hand(ways, [] { iqk_amx_results16_enable(1); });
     ways.push_back({ "results as floats, as up to rhel8-b5495 (GGML_RESULTS_BF16=0)", [] { at_hand(true, 0); iqk_amx_results16_enable(0); } });
     ways.push_back({ "every thread its part and no more, as up to rhel8-b5504 (GGML_AMX_MUL_SHARE=0)", [] { at_hand(true, 0); iqk_amx_results16_enable(1); iqk_amx_mul_share_enable(0); } });
+    ways.push_back({ "the queries of the next token not asked for meanwhile (GGML_AMX_QUERIES_AHEAD=0)",
+        [] { at_hand(true, 0); iqk_amx_results16_enable(1); iqk_amx_queries_ahead(0); } });
     if (check && ggml_graph_n_results16(graphs[0]) != 2) {
         printf("    the results are not written as bf16\n");
         ++n_other_results;

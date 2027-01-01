@@ -3242,6 +3242,14 @@ struct ggml_context {
 
 #define GGML_NUMA_MAX_NODES 8
 
+// Serial nodes that thread 0 computes within the matrix product after them, see ggml_late_plan
+#define GGML_LATE_MAX  32
+#define GGML_LATE_WORK 8192     // bytes of work space of their own, at the end of that of the graph
+struct ggml_late {
+    int n;                      // those that are still to be computed
+    int node[GGML_LATE_MAX];
+};
+
 struct ggml_compute_state_shared {
     const struct ggml_cgraph * cgraph;
     const struct ggml_cplan * cplan;
@@ -3278,6 +3286,8 @@ struct ggml_compute_state_shared {
 
     // how far each thread is with the attention node at hand (struct iqk_fa_progress), NULL: they wait at the barrier
     void * progress;
+
+    struct ggml_late late;         // of thread 0 only
 
     // Written by thread 0 only and read by all the others: on a cache line of its own.
     char pad0[64];
@@ -11692,22 +11702,33 @@ struct ggml_tensor * ggml_engram_add(
 //  - the norm of what goes into the next sublayer, by slices too: its sum of squares is known (ggml_norm_sum_known);
 //  - the rotation of the results of the attention, by the thread that puts a result together (ggml_attn_joined);
 //  - the copy of the result of attn_output_a: the next product reads it where it is (ggml_cont_left_out).
-// The values are the same bit for bit. GGML_DRAFT_JOIN=0 in the environment: each step by itself, as up to rhel8-b5501.
+// From 2 on, the default, after rhel8-b5517:
+//  - the norm before attn_q_a and attn_kv, by the threads that prepare their input (ggml_norm_left_to_product);
+//  - the weights of the chosen experts scaled where they are found (ggml_moe_choice_find);
+//  - the norm, the rotation and the writing of the new rows of the cache, which the next product does not read, by thread 0 while the
+//    others have begun with that product (ggml_late_plan);
+//  - and the graph has attn_q_a and attn_kv one after the other, so that they are computed together (ggml_draft_join_level).
+// The values are the same bit for bit. GGML_DRAFT_JOIN=0 in the environment: each step by itself, as up to rhel8-b5501; 1: as up to
+// rhel8-b5517.
 static atomic_int ggml_draft_join_forced = -1;
 
 void ggml_draft_join_enable(int on) {
     atomic_store_explicit(&ggml_draft_join_forced, on, memory_order_relaxed);
 }
 
-static bool ggml_draft_join_enabled(void) {
-    static int enabled = -1;
+int ggml_draft_join_level(void) {
+    static int level = -1;
     const int forced = atomic_load_explicit(&ggml_draft_join_forced, memory_order_relaxed);
-    if (forced >= 0) return forced != 0;
-    if (enabled < 0) {
+    if (forced >= 0) return forced;
+    if (level < 0) {
         const char * env = getenv("GGML_DRAFT_JOIN");
-        enabled = !(env && strcmp(env, "0") == 0);
+        level = env && (env[0] == '0' || env[0] == '1') && env[1] == 0 ? env[0] - '0' : 2;
     }
-    return enabled;
+    return level;
+}
+
+static bool ggml_draft_join_enabled(void) {
+    return ggml_draft_join_level() > 0;
 }
 
 int64_t ggml_hc_proj_sum_offset(int64_t M, int64_t T) {
@@ -20171,13 +20192,20 @@ static void ggml_mul_mat_groups_share_run(const struct ggml_compute_params * par
 // share the values in runs of 512, 9 cache lines of blocks of 4 x 32 (Q8_2_X4), which do not depend on each other.
 #define GGML_PREPARE_VALUES 512
 
+// A norm that is made here, of the tokens that x is the norm of, see ggml_norm_left_to_product
+struct ggml_left_norm {
+    const struct ggml_tensor * node;    // x
+    const float * means;                // the mean square of each row
+    float eps;
+};
+
 // y16: NULL, or where the same values go as bf16, for the experts that take them so (iqk_moe_wants_bf16)
 // pieces: NULL, or the permuted tensor that x would be the copy of: the pieces of a row of x are where it says (ggml_cont_left_out)
 static void ggml_prepare_rows(ggml_from_float_t from_float, enum ggml_type to, const struct ggml_tensor * x, char * y, size_t row_size, int ith, int nth,
-        char * y16, size_t row_size16, const struct ggml_tensor * pieces) {
+        char * y16, size_t row_size16, const struct ggml_tensor * pieces, const struct ggml_left_norm * norm) {
     const int64_t n = x->ne[0], ne1 = x->ne[1], ne2 = x->ne[2], n_rows = ggml_nrows(x);
     const bool parts = to == GGML_TYPE_Q8_2_X4 && n_rows < nth && n >= 2*GGML_PREPARE_VALUES;
-    GGML_ASSERT(!pieces || parts);
+    GGML_ASSERT((!pieces && !norm) || parts);
     const int64_t per_row = parts ? n/GGML_PREPARE_VALUES : 1;       // the last part of a row has what is over, too
     const int64_t n_parts = n_rows*per_row;
     // whole rows: as many for every thread as the threads that take them up expect, see iqk_amx_token_order
@@ -20190,6 +20218,15 @@ static void ggml_prepare_rows(ggml_from_float_t from_float, enum ggml_type to, c
             (const float *)((const char *)pieces->data + i1*pieces->nb[2] + c/pieces->ne[0]*pieces->nb[1]) + c%pieces->ne[0] :
             (const float *)((const char *)x->data + i3*x->nb[3] + i2*x->nb[2] + i1*x->nb[1]) + c;
         const int64_t count = i + 1 < per_row ? GGML_PREPARE_VALUES : n - c;
+        if (norm) {
+            // as ggml_compute_forward_fused_rms_norm_f32
+            const struct ggml_tensor * a = norm->node->src[0];
+            const float * v = (const float *)((const char *)a->data + r*a->nb[1]) + c, * w = (const float *)norm->node->src[1]->data + c;
+            float * to_norm = (float *)((char *)norm->node->data + r*norm->node->nb[1]) + c;
+            const float mean = norm->means[r];
+            const float scale = 1.0f/sqrtf(mean + norm->eps);
+            for (int64_t j = 0; j < count; ++j) to_norm[j] = scale*w[j]*v[j];
+        }
         from_float(from, y + r*row_size + (c > 0 ? ggml_row_size(to, c) : 0), count);
 #if GGML_USE_IQK_MULMAT
         if (y16) iqk_amx_to_bf16(from, y16 + r*row_size16 + 2*c, count);
@@ -20199,6 +20236,40 @@ static void ggml_prepare_rows(ggml_from_float_t from_float, enum ggml_type to, c
     UNUSED(y16); UNUSED(row_size16);
 #endif
 }
+
+// The product that computes node i on the way, the norm of a few tokens whose sums of squares are known (ggml_norm_sum_known) and which it
+// reads, or NULL: each part of the norm is made by the thread that then turns it into what the kernels read, where the threads met in
+// between before. The result is written as before, for the others that read it. The same for all the threads.
+static int ggml_next_computed(const struct ggml_cgraph * cgraph, int i);
+static const struct ggml_tensor * ggml_norm_left_to_product(const struct ggml_cgraph * cgraph, int i, int nth) {
+#if GGML_USE_IQK_MULMAT
+    const struct ggml_tensor * x = cgraph->nodes[i];
+    if (x->op != GGML_OP_FUSED_RMS_NORM || ggml_draft_join_level() < 2 || !ggml_norm_sum_known(x, nth)) return NULL;
+    const int j = ggml_next_computed(cgraph, i);
+    if (j >= cgraph->n_nodes) return NULL;
+    const struct ggml_tensor * p = cgraph->nodes[j];
+    return p->op == GGML_OP_MUL_MAT && p->src[1] == x && p->type == GGML_TYPE_F32 && x->ne[1] < nth && x->ne[0] >= 2*GGML_PREPARE_VALUES &&
+        x->nb[1] >= x->ne[0]*sizeof(float) && ggml_mul_mat_vec_dot_type(p->src[0], x->ne[1], GGML_OP_MUL_MAT) == GGML_TYPE_Q8_2_X4 ? p : NULL;
+#else
+    UNUSED(cgraph); UNUSED(i); UNUSED(nth);
+    return NULL;
+#endif
+}
+
+// for the product that is node i: the norm right before it that it computes on the way; false if there is none
+static bool ggml_left_norm_of(const struct ggml_cgraph * cgraph, int i, int nth, struct ggml_left_norm * norm) {
+    if (!cgraph) return false;
+    int j = i - 1;
+    while (j >= 0 && (ggml_is_noop(cgraph->nodes[j]) || (cgraph->nodes[j]->op == GGML_OP_CONCAT && ggml_get_op_params_i32(cgraph->nodes[j], 1) == 1))) --j;
+    if (j < 0 || ggml_norm_left_to_product(cgraph, j, nth) != cgraph->nodes[i]) return false;
+    const struct ggml_tensor * x = cgraph->nodes[j], * proj = ggml_norm_sum_known(x, nth);
+    norm->node  = x;
+    norm->means = (const float *)proj->data + proj->src[0]->ne[1]*x->ne[1];
+    memcpy(&norm->eps, x->op_params, sizeof(float));
+    return true;
+}
+
+static void ggml_late_run(const struct ggml_compute_params * params);
 
 // The bytes of a row of the input x of the experts w, of n_rows rows each, as bf16 values: 0 where they do not take them so
 static size_t ggml_moe_bf16_row_size(const struct ggml_tensor * w, int64_t n_rows, const struct ggml_tensor * x) {
@@ -20482,7 +20553,9 @@ static int ggml_compute_forward_mul_mat(
         if (ready) {
         } else if (src1->type == GGML_TYPE_F32 && vec_dot_type == GGML_TYPE_Q8_2_X4) {
             done = true;
-            ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, NULL, 0, ggml_pieces_of(cgraph, node_n, nth));
+            struct ggml_left_norm norm;
+            const bool with_norm = ggml_left_norm_of(cgraph, node_n, nth, &norm);
+            ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, NULL, 0, ggml_pieces_of(cgraph, node_n, nth), with_norm ? &norm : NULL);
         } else {
             done = true;
             char * work_buffer = wdata;// + ne13*nbw3 + ith*ne10*sizeof(float);
@@ -20532,7 +20605,8 @@ static int ggml_compute_forward_mul_mat(
         int64_t t2 = ggml_time_us();
         if (ith == 0) printf("quantize(%s): %d us\n", dst->name, (int)(t2 - t1));
 #endif
-
+        // nobody waits for thread 0 from here on: it has small steps to make, and the others take rows of it
+        if (ith == 0) ggml_late_run(params);
     }
 
     const void * wdata    = src1->type == vec_dot_type || ready ? src1->data : wdata_q;
@@ -20928,7 +21002,7 @@ static void ggml_compute_forward_mul_mat_id_x(
         assert(params->wsize >= nbw1*ne11*ne12*ne13);
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
 
-        ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, wdata16, row_size16, NULL);
+        ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, wdata16, row_size16, NULL, NULL);
     }
 
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id)*ne12 + (i1)]
@@ -20986,7 +21060,7 @@ static void ggml_compute_forward_mul_mat_id_x(
         rows->row_size     = ggml_row_size(rows->vec_dot_type, x->ne[0]);
         rows->wdata        = (char *)(((uintptr_t)params->wdata + params->wsize - (ggml_mul_mat_id_after_size(dst) - 64)) & ~(uintptr_t)63);
         GGML_ASSERT(rows->wdata + rows->row_size*x->ne[1] <= (char *)params->wdata + params->wsize && ggml_nelements(x) <= ggml_nelements(dst->src[3]));
-        ggml_prepare_rows(type_traits[rows->vec_dot_type].from_float, rows->vec_dot_type, x, rows->wdata, rows->row_size, ith, nth, NULL, 0, NULL);
+        ggml_prepare_rows(type_traits[rows->vec_dot_type].from_float, rows->vec_dot_type, x, rows->wdata, rows->row_size, ith, nth, NULL, 0, NULL, NULL);
         rows->shares = params->shared->share && iqk_mul_mat_share_init(ggml_mul_mat_share_slots(params, 1), w->ne[1], x->ne[1], w->ne[0], w->type, w->nb[1],
                 rows->vec_dot_type, ith, nth);
     }
@@ -21453,7 +21527,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate_x(
         assert(params->wsize >= nbw1*ne11*ne12*ne13);
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
 
-        ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, wdata16, row_size16, NULL);
+        ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, wdata16, row_size16, NULL, NULL);
     }
 
 #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id)*ne12 + (i1)]
@@ -21792,7 +21866,7 @@ static void ggml_compute_forward_mul_mat_up_gate(
         return;
     }
 
-    ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, NULL, 0, NULL);
+    ggml_prepare_rows(from_float, vec_dot_type, src1, wdata, nbw1, ith, nth, NULL, 0, NULL, NULL);
 
     const struct ggml_up_gate_rows rows = ggml_up_gate_rows_open(params, dst, params->shared->share);
 
@@ -26589,7 +26663,8 @@ int ggml_graph_n_draft_joined(const struct ggml_cgraph * cgraph, int n_threads) 
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const struct ggml_attn_join a = ggml_attn_joined(cgraph, i);
         const struct ggml_sum_join  s = ggml_sums_joined(cgraph, i, n_threads);
-        n += (a.last > i && a.few) + 3*(s.last > i) + (ggml_norm_sum_known(cgraph->nodes[i], n_threads) != NULL) + ggml_cont_left_out(cgraph, i, n_threads);
+        n += (a.last > i && a.few) + 3*(s.last > i) + (ggml_norm_sum_known(cgraph->nodes[i], n_threads) != NULL) + ggml_cont_left_out(cgraph, i, n_threads) +
+            (ggml_norm_left_to_product(cgraph, i, n_threads) != NULL);
         i = MAX(i, MAX(s.last, a.last));
     }
     return n;
@@ -30502,7 +30577,8 @@ static void ggml_compute_forward_cross_entropy_loss_back(
 // reads it (GGML_TENSOR_FLAG_MOE_CHOICE, on the first node). The same experts and weights bit for bit. GGML_MOE_CHOICE=0 in the
 // environment: node by node, as before.
 struct ggml_moe_choice {
-    const struct ggml_tensor * scores, * bias, * sort, * weights;   // sort: the ids, k of them in a row are read; weights: the last node
+    const struct ggml_tensor * scores, * bias, * sort, * weights;   // sort: the ids, k of them in a row are read; weights: the last of the six
+    const struct ggml_tensor * scaled;  // the weights times a number, the node after them, or NULL
     int k, last;
     bool wait;      // the ids or the weights lie where the scores are read: they are written when all the threads have read theirs
 };
@@ -30545,7 +30621,18 @@ static bool ggml_moe_choice_find(const struct ggml_cgraph * cgraph, int i, int n
         bias->type != GGML_TYPE_F32 || ggml_nelements(bias) != n || !ggml_is_contiguous(bias) || ids->ne[0] != k || ids->ne[1] != rows || ids->nb[1] != sort->nb[1] ||
         get->ne[0] != 1 || div->type != GGML_TYPE_F32 || ggml_nelements(div) != k*rows || !ggml_is_contiguous(div) || sum->ne[0] != 1 || ggml_nelements(sum) != rows) return false;
     if (ggml_ranges_overlap(sort, div) || ggml_ranges_overlap(sort, bias) || ggml_ranges_overlap(div, bias)) return false;
-    *c = (struct ggml_moe_choice) { x, bias, sort, div, (int)k, i, ggml_ranges_overlap(sort, x) || ggml_ranges_overlap(div, x) };
+    *c = (struct ggml_moe_choice) { x, bias, sort, div, NULL, (int)k, i, ggml_ranges_overlap(sort, x) || ggml_ranges_overlap(div, x) };
+    const int e = ggml_next_computed(cgraph, i);
+    if (e < cgraph->n_nodes && ggml_draft_join_level() >= 2) {
+        const struct ggml_tensor * s = cgraph->nodes[e];
+        if (s->op == GGML_OP_SCALE && s->type == GGML_TYPE_F32 && s->src[0]->data == div->data && ggml_nelements(s) == k*rows && ggml_is_contiguous(s) &&
+            ggml_is_contiguous(s->src[0]) && ggml_get_op_params_f32(s, 0) != 0.0f && ggml_get_op_params_f32(s, 1) == 0.0f &&
+            (s->data == div->data || !ggml_ranges_overlap(s, div)) && !ggml_ranges_overlap(s, sort) && !ggml_ranges_overlap(s, bias)) {
+            c->scaled = s;
+            c->last   = e;
+            c->wait   = c->wait || ggml_ranges_overlap(s, x);
+        }
+    }
     return true;
 }
 
@@ -30655,6 +30742,10 @@ static void ggml_compute_forward_moe_choice(const struct ggml_compute_params * p
     for (int64_t t = first; t < last; ++t) {
         memcpy((char *)c->sort->data + t*c->sort->nb[1], id_of[t - first], k*sizeof(int32_t));
         memcpy((float *)c->weights->data + t*k, weight_of[t - first], k*sizeof(float));
+        if (c->scaled) {
+            const float s = ggml_get_op_params_f32(c->scaled, 0);
+            for (int j = 0; j < k; ++j) ((float *)c->scaled->data)[t*k + j] = weight_of[t - first][j]*s;
+        }
     }
 }
 
@@ -30756,6 +30847,13 @@ int ggml_graph_n_moe_choices(const struct ggml_cgraph * cgraph, int nth) {
     int n = 0;
     struct ggml_moe_choice c;
     for (int i = 0; i < cgraph->n_nodes; ++i) n += ggml_moe_choice_find(cgraph, i, nth, &c);
+    return n;
+}
+
+int ggml_graph_n_moe_scaled(const struct ggml_cgraph * cgraph, int nth) {
+    int n = 0;
+    struct ggml_moe_choice c;
+    for (int i = 0; i < cgraph->n_nodes; ++i) n += ggml_moe_choice_find(cgraph, i, nth, &c) && c.scaled;
     return n;
 }
 
@@ -33574,6 +33672,7 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
 
     if (work_size > 0) {
         work_size += CACHE_LINE_SIZE*(n_threads - 1);
+        if (n_threads > 1) work_size = GGML_PAD(work_size, 64) + GGML_LATE_WORK;
     }
 
     cplan.n_threads = MIN(max_tasks, n_threads);
@@ -34086,6 +34185,94 @@ static inline bool ggml_node_is_serial(const struct ggml_tensor * node, int nth)
     }
 }
 
+// Small steps that the next product does not read, for thread 0 while the others have begun with that product. In each layer of a draft the
+// new rows of the cache are normed, rotated and written: three serial nodes, some 10 us in which 31 threads waited for one (rhel8-b5504).
+// attn_q_b, which comes next, does not need them. Thread 0 prepares its part of the input, then makes these steps, and the others, who
+// take rows from each other, take some of its rows too. Everybody meets after the product, so whatever reads their results after it
+// finds them.
+static bool ggml_late_apart(const struct ggml_tensor * late, const struct ggml_tensor * t) {
+    if (ggml_overlap(late, t)) return false;
+    for (int k = 0; k < GGML_MAX_SRC; ++k) {
+        if (ggml_overlap(late, t->src[k]) || ggml_overlap(t, late->src[k])) return false;
+    }
+    return true;
+}
+
+// The same for a matrix product: src[2] and src[3], if it has them, are only there to keep their memory (the graph of DeepSeek-V4.1)
+static bool ggml_late_apart_from_product(const struct ggml_tensor * late, const struct ggml_tensor * product) {
+    if (ggml_overlap(late, product) || ggml_overlap(late, product->src[0]) || ggml_overlap(late, product->src[1])) return false;
+    for (int k = 0; k < GGML_MAX_SRC; ++k) {
+        if (ggml_overlap(product, late->src[k])) return false;
+    }
+    return true;
+}
+
+// i: the first of some serial nodes. Which of them are left to the product after them goes to *late; returns the node after them all.
+static int ggml_late_plan(const struct ggml_cgraph * cgraph, int i, int nth, bool share, struct ggml_late * late) {
+    late->n = 0;
+    int list[GGML_LATE_MAX], n = 0, p = i, left = -1;
+    for (; p < cgraph->n_nodes; p = ggml_next_computed(cgraph, p)) {
+        const struct ggml_tensor * t = cgraph->nodes[p];
+        if (ggml_norm_left_to_product(cgraph, p, nth)) { left = p; continue; }
+        if (!ggml_node_is_serial(t, nth)) break;
+        if (n == GGML_LATE_MAX) return p + 1;   // an unusual graph: the next ones are looked at anew
+        list[n++] = p;
+    }
+#if GGML_USE_IQK_MULMAT
+    if (p >= cgraph->n_nodes || !share || ggml_draft_join_level() < 2 || !ggml_share_rows_enabled()) return p;
+    const struct ggml_tensor * m = cgraph->nodes[p];
+    if (m->op != GGML_OP_MUL_MAT || m->type != GGML_TYPE_F32 || m->src[1]->type != GGML_TYPE_F32 || m->src[1]->ne[2] != 1 || m->src[1]->ne[3] != 1 ||
+        m->src[1]->ne[1] >= nth || ggml_mul_mat_vec_dot_type(m->src[0], m->src[1]->ne[1], GGML_OP_MUL_MAT) != GGML_TYPE_Q8_2_X4) return p;
+    int e = p;
+    while (ggml_mul_mat_goes_with(cgraph, e, m->src[1], GGML_TYPE_Q8_2_X4)) ++e;
+    bool is_late[GGML_LATE_MAX];
+    for (int k = n - 1; k >= 0; --k) {
+        const struct ggml_tensor * t = cgraph->nodes[list[k]];
+        bool ok = t->op == GGML_OP_FUSED_RMS_NORM || t->op == GGML_OP_RMS_NORM || t->op == GGML_OP_SET_ROWS ||
+            (t->op == GGML_OP_ROPE && (t->ne[0] + 16)*sizeof(float) <= GGML_LATE_WORK);
+        for (int j = p; ok && j <= e; ++j) ok = ggml_late_apart_from_product(t, cgraph->nodes[j]);
+        if (ok && left >= 0) ok = ggml_late_apart(t, cgraph->nodes[left]);
+        for (int j = k + 1; ok && j < n; ++j) ok = is_late[j] || ggml_late_apart(t, cgraph->nodes[list[j]]);
+        is_late[k] = ok;
+    }
+    for (int k = 0; k < n; ++k) if (is_late[k]) late->node[late->n++] = list[k];
+#else
+    UNUSED(share);
+#endif
+    return p;
+}
+
+static inline bool ggml_late_has(const struct ggml_late * late, int node) {
+    for (int k = 0; k < late->n; ++k) if (late->node[k] == node) return true;
+    return false;
+}
+
+static void ggml_late_run(const struct ggml_compute_params * params) {
+    struct ggml_late * late = &params->shared->late;
+    if (params->ith != 0 || params->nth != params->shared->n_threads || late->n == 0) return;
+    const struct ggml_cgraph * cgraph = params->shared->cgraph;
+    const struct ggml_cplan  * cplan  = params->shared->cplan;
+    GGML_ASSERT(cplan->work_size >= GGML_LATE_WORK);
+    struct ggml_compute_params alone = *params;
+    alone.nth   = 1;
+    alone.wsize = GGML_LATE_WORK;
+    alone.wdata = (char *)cplan->work_data + cplan->work_size - GGML_LATE_WORK;
+    for (int k = 0; k < late->n; ++k) ggml_compute_forward(&alone, cgraph->nodes[late->node[k]], cgraph, late->node[k]);
+    late->n = 0;
+}
+
+// for the tests: how many steps are made within a product
+int ggml_graph_n_late_steps(const struct ggml_cgraph * cgraph, int n_threads) {
+    int n = 0, planned = 0;
+    struct ggml_late late;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (i < planned || ggml_is_noop(cgraph->nodes[i]) || ggml_norm_left_to_product(cgraph, i, n_threads) || !ggml_node_is_serial(cgraph->nodes[i], n_threads)) continue;
+        planned = ggml_late_plan(cgraph, i, n_threads, true, &late);
+        n += late.n;
+    }
+    return n;
+}
+
 #ifdef GGML_READ_AHEAD
 // a matrix of the model: no node computes it, and --numa-shard does not cut it
 static inline bool ggml_ahead_is_weight(const struct ggml_tensor * w) {
@@ -34387,6 +34574,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     params_serial.nth = 1;
     // serial nodes were passed since the last barrier
     bool serial_pending = false;
+    int  late_planned = 0; // the serial nodes before this one are known to be computed in their place or later
     int  done = 0; // the nodes before this one are computed, as far as this thread knows
     ggml_ahead_begin(cgraph, state->ith, params.nth, state->shared->share != NULL);
 
@@ -34395,9 +34583,13 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         if (ggml_is_noop(node)) continue;
         if (node->op == GGML_OP_CONT && ggml_cont_left_out(cgraph, node_n, params.nth)) continue;
+        if (node->op == GGML_OP_FUSED_RMS_NORM && ggml_norm_left_to_product(cgraph, node_n, params.nth)) continue;
 
         if (serial_nodes && ggml_node_is_serial(node, params.nth)) {
-            if (state->ith == 0) {
+            if (state->ith == 0 && node_n >= late_planned) {
+                late_planned = ggml_late_plan(cgraph, node_n, params.nth, state->shared->share != NULL, &state->shared->late);
+            }
+            if (state->ith == 0 && !ggml_late_has(&state->shared->late, node_n)) {
                 ggml_compute_forward(&params_serial, node, cgraph, node_n);
                 if (prof_time) {
                     const int64_t t = ggml_prof_ns();
@@ -34440,6 +34632,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #endif
         params.node = (uint32_t)node_n + 1;
         node_n = ggml_compute_forward(&params, node, cgraph, node_n);
+        if (state->ith == 0) ggml_late_run(&params);   // where the node did not
 #if IK_PRINT_TIMING
         int64_t tim2 = ggml_time_us();
         t_eval += tim2 - tim1;
@@ -34544,6 +34737,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         /*.results16               =*/ NULL,
         /*.share                   =*/ NULL,
         /*.progress                =*/ NULL,
+        /*.late                    =*/ { 0 },
         /*.pad0                    =*/ { 0 },
         /*.serial_node             =*/ 0,
         /*.pad1                    =*/ { 0 },

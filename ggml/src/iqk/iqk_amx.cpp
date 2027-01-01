@@ -227,6 +227,15 @@ bool lots_ahead() {
     return set >= 0 ? set != 0 : env_on;
 }
 
+// See iqk_amx_queries_ahead() in iqk_amx.h
+std::atomic<int> g_queries_ahead{-1};
+
+bool queries_ahead() {
+    static const bool env_on = [] { const char * env = getenv("GGML_AMX_QUERIES_AHEAD"); return !(env && env[0] == '0'); }();
+    const int set = g_queries_ahead.load(std::memory_order_relaxed);
+    return set >= 0 ? set != 0 : env_on;
+}
+
 // The first lines of up to 8 rows, before they are read side by side
 inline void ask_for_rows(const char * const * rows, int n, int lines) {
     for (int l = 0; l < lines; ++l) for (int t = 0; t < n; ++t) _mm_prefetch(rows[t] + 64*(size_t)l, _MM_HINT_T0);
@@ -1437,25 +1446,60 @@ void attn_row_tiles(const char * const * rows, int nb, char * kt, char * vt) {
     }
 }
 
-// The query rows as tiles: for 16 query rows and each block of 32 values, tile row k is the values 2k and 2k + 1
-// of the 16 rows. qb: the rows as bf16, D values each, their number a multiple of 16.
-__attribute__((noinline))
-void attn_query_tiles(const uint16_t * qb, int D, int nqb, char * qt) {
-    const int nb = D/32;
-    const __m512i vi = _mm512_mullo_epi32(_mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
-                                          _mm512_set1_epi32(D/2));
-    for (int b = 0; b < nqb; ++b) {
-        const int * base = (const int *)(qb + (size_t)16*b*D);
-        for (int c = 0; c < nb; ++c) for (int k = 0; k < 16; ++k) {
-            _mm512_storeu_si512((__m512i *)(qt + (((size_t)b*nb + c)*16 + k)*64), _mm512_i32gather_epi32(vi, base + 16*c + k, 4));
-        }
+// 16 rows of 16 values of 32 bits, the other way round: out row k is value k of each row
+inline void attn_turn16(const char * in, size_t stride, char * out) {
+    __m512i r[16], a[16];
+    for (int i = 0; i < 16; ++i) r[i] = _mm512_loadu_si512((const __m512i *)(in + i*stride));
+    for (int i = 0; i < 8; ++i) {
+        a[2*i]     = _mm512_unpacklo_epi32(r[2*i], r[2*i + 1]);
+        a[2*i + 1] = _mm512_unpackhi_epi32(r[2*i], r[2*i + 1]);
+    }
+    for (int i = 0; i < 4; ++i) {
+        r[4*i]     = _mm512_unpacklo_epi64(a[4*i],     a[4*i + 2]);
+        r[4*i + 1] = _mm512_unpackhi_epi64(a[4*i],     a[4*i + 2]);
+        r[4*i + 2] = _mm512_unpacklo_epi64(a[4*i + 1], a[4*i + 3]);
+        r[4*i + 3] = _mm512_unpackhi_epi64(a[4*i + 1], a[4*i + 3]);
+    }
+    // r[4*i + k]: values k, 4 + k, 8 + k and 12 + k of rows 4*i to 4*i + 3, one 128-bit lane each
+    for (int k = 0; k < 4; ++k) {
+        const __m512i x = _mm512_shuffle_i32x4(r[k],     r[4 + k],  0x88), y = _mm512_shuffle_i32x4(r[k],     r[4 + k],  0xdd);
+        const __m512i z = _mm512_shuffle_i32x4(r[8 + k], r[12 + k], 0x88), w = _mm512_shuffle_i32x4(r[8 + k], r[12 + k], 0xdd);
+        _mm512_storeu_si512((__m512i *)(out + 64*k),        _mm512_shuffle_i32x4(x, z, 0x88));
+        _mm512_storeu_si512((__m512i *)(out + 64*(4 + k)),  _mm512_shuffle_i32x4(y, w, 0x88));
+        _mm512_storeu_si512((__m512i *)(out + 64*(8 + k)),  _mm512_shuffle_i32x4(x, z, 0xdd));
+        _mm512_storeu_si512((__m512i *)(out + 64*(12 + k)), _mm512_shuffle_i32x4(y, w, 0xdd));
     }
 }
 
-// The products of 32 rows with all the query rows: st[row*stride + query], stride in floats. Meanwhile the n_ahead rows
-// of the cache at ahead[] are asked for, one per step.
+// The query rows as tiles: for 16 query rows and each block of 32 values, tile row k is the values 2k and 2k + 1
+// of the 16 rows. qb: the rows as bf16, D values each, their number a multiple of 16. By shuffles: with one gather per tile row
+// the queries were 11% of the attention of a batch (rhel8-b5504).
 __attribute__((noinline))
-void attn_scores(const char * kt, const char * qt, int nb, int nqb, float * st, long stride, const uint16_t * const * ahead, int n_ahead, int tiles) {
+void attn_query_tiles(const uint16_t * qb, int D, int nqb, char * qt) {
+    const int nb = D/32;
+    for (int b = 0; b < nqb; ++b) for (int c = 0; c < nb; ++c) {
+        attn_turn16((const char *)(qb + (size_t)16*b*D + 32*c), (size_t)2*D, qt + ((size_t)b*nb + c)*1024);
+    }
+}
+
+// The queries of the next token: what the product before the attention wrote, 128 kB a token, lies in memory. All the threads together
+// read and write some 120 GB/s in this node, of the 450 that there are, so they are asked for while the thread computes.
+struct AttnNextQueries {
+    const char * at = nullptr;
+    long left = 0;              // lines
+    static constexpr int per_step = 4;
+    inline void some() {
+        const int n = left < per_step ? (int)left : per_step;
+        for (int i = 0; i < n; ++i) _mm_prefetch(at + 64*i, _MM_HINT_T1);
+        at += 64*n; left -= n;
+    }
+};
+
+// The products of 32 rows with all the query rows: st[row*stride + query], stride in floats. Meanwhile the n_ahead rows
+// of the cache at ahead[] are asked for, one per step, and after them some of the queries of the next token.
+__attribute__((noinline))
+void attn_scores(const char * kt, const char * qt, int nb, int nqb, float * st, long stride, const uint16_t * const * ahead, int n_ahead, int tiles,
+                 AttnNextQueries & queries) {
     const long sb = stride*(long)sizeof(float);
     for (int b = 0; b < nqb; b += 2) {
         const bool   two = b + 1 < nqb;
@@ -1469,6 +1513,8 @@ void attn_scores(const char * kt, const char * qt, int nb, int nqb, float * st, 
             if (n_ahead > 0) {
                 attn_ask_for(*ahead++, nb, false);
                 --n_ahead;
+            } else if (queries.left > 0) {
+                queries.some();
             }
             if (tiles > 0) {   // past the last blocks of these queries come those of the next ones
                 ask_for(q0 + (size_t)(c + tiles)*1024, 16);
@@ -1625,6 +1671,7 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
     const int n32  = (n + 31) & ~31;
     const bool keep = attn_reuse();
     const int  tiles = tiles_ahead();
+    const bool ask_queries = queries_ahead() && stride_q == D*(long)sizeof(float);   // those of a token in one piece
 
     // the buffers of this thread, all in one piece
     const auto   whole     = [] (size_t bytes) { return (bytes + 63) & ~(size_t)63; };
@@ -1755,6 +1802,11 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
             _mm512_storeu_ps(M + 16*b, _mm512_set1_ps(-INFINITY));
             _mm512_storeu_ps(S + 16*b, _mm512_setzero_ps());
         }
+        AttnNextQueries queries;
+        if (ask_queries && t + 1 < n_tok) {
+            queries.at   = (const char *)q + (size_t)(t + 1)*token_q;
+            queries.left = (long)nq*D*(long)sizeof(float)/64;
+        }
         for (int kb = 0; kb < nkb; ++kb) {
             float * s = st + (size_t)32*kb*nq16;
             const int nr = nk - 32*kb < 32 ? nk - 32*kb : 32;
@@ -1774,7 +1826,7 @@ void iqk_amx_flash_attn_tokens(int D, int nq, int n, int n_tok, const float * q,
             lap(2);
             attn_row_tiles(rows, nb, kt, vt + (size_t)kb*2*nb*1024);
             lap(3);
-            attn_scores(kt, qt, nb, nqb, s, nq16, now.missing + im, kb + 1 < nkb ? now.first[kb + 2] - im : 0, tiles);
+            attn_scores(kt, qt, nb, nqb, s, nq16, now.missing + im, kb + 1 < nkb ? now.first[kb + 2] - im : 0, tiles, queries);
             // the scores of the rows that are there, and the largest one of each query row
             for (int b = 0; b < nqb; ++b) {
                 __m512 vm = _mm512_loadu_ps(M + 16*b);
@@ -2915,6 +2967,10 @@ void iqk_amx_lots_ahead(int on) {
     g_lots_ahead.store(on, std::memory_order_relaxed);
 }
 
+void iqk_amx_queries_ahead(int on) {
+    g_queries_ahead.store(on, std::memory_order_relaxed);
+}
+
 void iqk_amx_tokens_ahead(int lines) {
     g_tokens_ahead = lines;
 }
@@ -3240,6 +3296,7 @@ void   iqk_amx_large_pages(int) {}
 void   iqk_amx_tiles_ahead(int) {}
 void   iqk_amx_tokens_ahead(int) {}
 void   iqk_amx_lots_ahead(int) {}
+void   iqk_amx_queries_ahead(int) {}
 void   iqk_amx_stream(int) {}
 void   iqk_amx_result_bytes(size_t) {}
 int    iqk_amx_streams(void) { return 0; }

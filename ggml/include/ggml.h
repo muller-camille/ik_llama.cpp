@@ -1380,6 +1380,10 @@ extern "C" {
     // The small steps of a few tokens that the threads do on the way (GGML_DRAFT_JOIN), for the tests: 1, 0, or -1 = as the
     // environment says; and how many nodes of a graph are not computed by themselves for that reason, norms by slices included
     GGML_API void ggml_draft_join_enable(int on);
+    // what GGML_DRAFT_JOIN says, or the call above: 0, 1 (as up to rhel8-b5517) or 2
+    GGML_API int  ggml_draft_join_level(void);
+    GGML_API int  ggml_graph_n_late_steps(const struct ggml_cgraph * cgraph, int n_threads);
+    GGML_API int  ggml_graph_n_moe_scaled(const struct ggml_cgraph * cgraph, int n_threads);   // choices of experts that scale the weights too
     // The shared expert of DeepSeek-V4 and the others, for a few tokens: their up and gate matrices together, then their down matrices,
     // where the graph has them one right after the other and src[3] of the MUL_MAT_ID is the input of the shared down matrix
     // (GGML_EXPERTS_JOIN=0 in the environment: one after the other). For the tests: 1, 0, or -1 = as the environment says.
