@@ -312,6 +312,40 @@ bool common_chat_templates_support_enable_thinking(const common_chat_templates *
     return params.supports_thinking;
 }
 
+bool common_chat_templates_support_late_tools(const common_chat_templates * chat_templates) {
+    const auto message = [] (const char * role, const char * content) {
+        common_chat_msg msg;
+        msg.role    = role;
+        msg.content = content;
+        return msg;
+    };
+    const auto tool = [] (const char * name) {
+        common_chat_tool res;
+        res.name       = name;
+        res.parameters = R"({"type":"object","properties":{}})";
+        return res;
+    };
+    common_chat_templates_inputs inputs;
+    inputs.messages = { message("system", "text_0"), message("user", "text_1"), message("assistant", "text_2"), message("user", "text_3") };
+    inputs.tools    = { tool("tool_first"), tool("tool_later") };
+    inputs.tools_layout.emplace();
+    inputs.tools_layout->first = { inputs.tools[0] };
+    inputs.tools_layout->later = { { 3, { inputs.tools[1] } } };
+    try {
+        const std::string prompt = common_chat_templates_apply(chat_templates, inputs).prompt;
+        size_t pos = 0;
+        for (const char * part : { "text_0", "tool_first", "text_1", "text_2", "tool_later", "text_3" }) {
+            pos = prompt.find(part, pos);
+            if (pos == std::string::npos || prompt.find(part, pos + 1) != std::string::npos) {
+                return false; // not after the one before, or twice
+            }
+        }
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
 std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messages) {
     std::vector<common_chat_msg> msgs;
 
@@ -1936,6 +1970,65 @@ static bool deepseek_tool_args_strict() {
     return strict;
 }
 
+// The tools as the model is shown them by DeepSeek's reference rendering (deepseek-recipe): name, description and
+// parameters, nothing else of what a request may say about a tool ("strict").
+static json deepseek_shown_tools(const json & tools) {
+    json shown_tools = json::array();
+    if (!tools.is_array()) {
+        return shown_tools;
+    }
+    for (const auto & tool : tools) {
+        if (!tool.is_object() || !tool.contains("function") || !tool.at("function").is_object()) {
+            shown_tools.push_back(tool);
+            continue;
+        }
+        const auto & function = tool.at("function");
+        json shown = json::object();
+        for (const char * key : { "name", "description", "parameters" }) {
+            if (function.contains(key)) {
+                shown[key] = function.at(key);
+            }
+        }
+        shown_tools.push_back({ { "type", "function" }, { "function", shown } });
+    }
+    return shown_tools;
+}
+
+// The messages with those that declare tools added later (common_chat_tools_layout), each in its place. They read as
+// DeepSeek's own service writes a tool that is loaded during a conversation (deepseek-recipe, dsv41.rs): a system message
+// with "### Updated Tool Schemas" and the schemas, without the instructions that came with the first list. The schemas are
+// taken from what the template writes for a first list, so that both look the same.
+static json deepseek_declare_late_tools(const common_chat_template & tmpl, const json & messages, const common_chat_tools_layout & layout) {
+    const auto schemas = [&] (const std::vector<common_chat_tool> & tools) {
+        static const std::string before = "### Available Tool Schemas\n\n";
+        static const std::string after  = "\n\nYou MUST strictly follow the above defined tool name";
+        autoparser::generation_params params;
+        params.messages = json::array({ { { "role", "user" }, { "content", "-" } } });
+        const std::string text  = common_chat_template_direct_apply_impl(tmpl, params, std::nullopt,
+            deepseek_shown_tools(common_chat_tools_to_json_oaicompat(tools)));
+        const size_t      begin = text.find(before);
+        const size_t      end   = text.rfind(after); // a line break inside a schema is written \n
+        if (begin == std::string::npos || end == std::string::npos || end < begin + before.size()) {
+            throw std::runtime_error("the chat template does not write its tools as DeepSeek-V4.1 does");
+        }
+        return text.substr(begin + before.size(), end - begin - before.size());
+    };
+    json   res  = json::array();
+    size_t next = 0;
+    for (size_t i = 0; i <= messages.size(); i++) {
+        for (; next < layout.later.size() && (layout.later[next].at <= i || i == messages.size()); next++) {
+            res.push_back({
+                { "role",    "system" },
+                { "content", "\n\n### Updated Tool Schemas\n\n" + schemas(layout.later[next].tools) },
+            });
+        }
+        if (i < messages.size()) {
+            res.push_back(messages[i]);
+        }
+    }
+    return res;
+}
+
 static common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_template &    tmpl,
                                                                  const autoparser::generation_params & inputs) {
     common_chat_params data;
@@ -1948,24 +2041,14 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
         adjusted_messages = deepseek_v4_sort_tool_results(inputs.messages);
     }
 
-    // The tools as the model is shown them by DeepSeek's reference rendering (deepseek-recipe): name, description
-    // and parameters, nothing else of what a request may say about a tool ("strict"), and no tools at all when
-    // the request says to call none.
+    // no tools at all when the request says to call none
     json prompt_tools = json::array();
-    if (inputs.tools.is_array() && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
-        for (const auto & tool : inputs.tools) {
-            if (!tool.is_object() || !tool.contains("function") || !tool.at("function").is_object()) {
-                prompt_tools.push_back(tool);
-                continue;
-            }
-            const auto & function = tool.at("function");
-            json shown = json::object();
-            for (const char * key : { "name", "description", "parameters" }) {
-                if (function.contains(key)) {
-                    shown[key] = function.at(key);
-                }
-            }
-            prompt_tools.push_back({ { "type", "function" }, { "function", shown } });
+    if (inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+        if (inputs.tools_layout && is_v41) {
+            prompt_tools      = deepseek_shown_tools(common_chat_tools_to_json_oaicompat(inputs.tools_layout->first));
+            adjusted_messages = deepseek_declare_late_tools(tmpl, adjusted_messages ? *adjusted_messages : inputs.messages, *inputs.tools_layout);
+        } else {
+            prompt_tools = deepseek_shown_tools(inputs.tools);
         }
     }
 
@@ -3123,6 +3206,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     const auto & src             = tmpl.source();
     const auto & caps            = tmpl.original_caps();
     params.messages              = render_message_to_json(inputs.messages, tmpl.original_caps());
+    params.tools_layout          = inputs.tools_layout;
     params.tool_choice           = inputs.tool_choice;
     params.reasoning_format      = inputs.reasoning_format;
     params.enable_thinking       = inputs.enable_thinking;

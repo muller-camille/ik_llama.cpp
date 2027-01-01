@@ -5,6 +5,7 @@
 #include "llama.h"
 #include <src/llama-impl.h>
 #include "chat.h"
+#include "server-late-tools.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #define JSON_ASSERT GGML_ASSERT
@@ -14,6 +15,7 @@
 #include <vector>
 #include <cinttypes>
 #include <deque>
+#include <memory>
 
 
 
@@ -293,13 +295,17 @@ struct server_chat_params {
     int  reasoning_budget = -1;
     std::string reasoning_budget_message;
     bool force_pure_content = false;
+    // --late-tools: where the prompt of each conversation declares its tools; null when it is off
+    std::shared_ptr<server_late_tools> late_tools;
 };
 
 // used by /chat/completions endpoint
+// will_read: the model is going to read the prompt; false for a request that only asks for the prompt or its length
 json oaicompat_chat_params_parse(
     json& body, /* openai api json semantics */
     const server_chat_params& opt,
-    std::vector<raw_buffer>& out_files);
+    std::vector<raw_buffer>& out_files,
+    bool will_read = true);
 
 
 //

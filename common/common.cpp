@@ -3119,6 +3119,10 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.parallel_tool_calls = true;
         return true;
     }
+    if (arg == "--late-tools") {
+        params.late_tools = true;
+        return true;
+    }
     if (arg == "-sps" || arg == "--slot-prompt-similarity") {
         CHECK_ARG
         params.slot_prompt_similarity = std::stof(argv[i]);
@@ -3577,6 +3581,8 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
                                                                         "only commonly used templates are accepted:\n"
                                                                         "https://github.com/ggerganov/llama.cpp/wiki/Templates-supported-by-llama_chat_apply_template" });
     options.push_back({ "main",        "-ptcall, --parallel-tool-calls",  "enable parallel tool calls\n" });
+    options.push_back({ "server",      "       --late-tools",             "declare the tools that a client adds during a conversation where they are added, and leave the list at the beginning of the\n"
+                                                                        "prompt as it was: the conversation is not read again. For templates that can (DeepSeek-V4.1); the model sees another prompt\n" });
     options.push_back({ "main",        "       --chat-template JINJA_TEMPLATE",
                                                                         "use jinja template for chat (default: disabled)\n" });
     options.push_back({ "main",        "       --chat-template-file file_with_JINJA_TEMPLATE",

@@ -558,6 +558,7 @@ struct gpt_params {
     bool enable_chat_template = true;
     bool force_pure_content_parser = false;
     bool parallel_tool_calls = false;
+    bool late_tools          = false; // tools added during a conversation are declared where they are added
     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
     int enable_reasoning = -1; // -1 = auto, 0 = disable, 1 = enable
     int reasoning_budget = -1;

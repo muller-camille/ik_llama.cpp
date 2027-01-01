@@ -248,6 +248,10 @@ llama_test(test-prompt-store)
 llama_build(test-server-progress.cpp)
 llama_test(test-server-progress)
 
+# the tools that a client adds during a conversation, declared where they are added (--late-tools): no model needed
+llama_build(test-late-tools.cpp)
+llama_test(test-late-tools WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+
 # the comparison of two token lists as text, which the server makes to choose a slot and a saved prompt: read from
 # the beginnings of the lists, it gives what it gives from the whole lists. No model needed
 llama_build(test-text-prefix.cpp)

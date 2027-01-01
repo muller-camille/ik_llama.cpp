@@ -622,7 +622,8 @@ json oaicompat_chat_params_parse(const json& body) {
 json oaicompat_chat_params_parse(
     json& body, /* openai api json semantics */
     const server_chat_params& opt,
-    std::vector<raw_buffer>& out_files)
+    std::vector<raw_buffer>& out_files,
+    bool will_read)
 {
     json llama_params;
 
@@ -843,6 +844,30 @@ json oaicompat_chat_params_parse(
         inputs.add_generation_prompt = true;
     }
     inputs.force_pure_content = opt.force_pure_content;
+
+    if (opt.late_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE && !inputs.force_pure_content) {
+        auto placed = opt.late_tools->place(inputs.messages, inputs.tools, will_read);
+        const auto names = [] (const std::vector<std::string> & list) {
+            std::string res;
+            for (size_t i = 0; i < list.size() && i < 8; ++i) {
+                res += (i > 0 ? ", " : "") + list[i];
+            }
+            return list.size() > 8 ? res + ", ..." : res;
+        };
+        if (will_read && !placed.gone.empty()) {
+            LLAMA_LOG_INFO("late tools: %zu tool(s) of this conversation are gone or changed (%s): what comes after their list is read again\n",
+                placed.gone.size(), names(placed.gone).c_str());
+        }
+        if (will_read && !placed.added.empty()) {
+            LLAMA_LOG_INFO("late tools: %zu tool(s) added to this conversation (%s), declared after message %zu of %zu: what comes before stays as it was read\n",
+                placed.added.size(), names(placed.added).c_str(), placed.at, inputs.messages.size());
+        }
+        const std::string error = opt.late_tools->take_error();
+        if (!error.empty()) {
+            LLAMA_LOG_WARN("late tools: %s: what is known of the conversations is lost when the server stops\n", error.c_str());
+        }
+        inputs.tools_layout = std::move(placed.layout);
+    }
 
     // Apply chat template to the list of messages
     auto chat_params = common_chat_templates_apply(opt.tmpls.get(), inputs);
