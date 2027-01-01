@@ -257,6 +257,13 @@ common_sampler * common_sampler_copy(common_sampler * src) {
     return result;
 }
 
+void common_sampler_go_back(common_sampler * before, common_sampler * s) {
+    const auto rng = s->rng, speculative_rng = s->speculative_rng;
+    common_sampler_clone(before, s);
+    s->rng = rng;
+    s->speculative_rng = speculative_rng;
+}
+
 void common_sampler_clone(common_sampler * src, common_sampler * dst) {
     dst->params = src->params;
     dst->mirostat_mu = src->mirostat_mu;

@@ -1,6 +1,7 @@
 // The tokens of a draft above temperature 0 (common/draft-pick.h), with made-up probabilities of a model and of a drafter, no model:
 //  - the text that is written with a draft has the probabilities of the model alone, whatever the drafter proposes, while it learns
 //    which way keeps more and where a draft is cut;
+//  - the same when the sampler goes back after each refused token, as in the server (common_sampler_go_back);
 //  - as many tokens are kept as it says, and never fewer than with the most likely token each time;
 //  - at temperature 0, and as long as nothing is known, the most likely token is proposed;
 //  - the largest logits found without a table of all of them are those that the samplers find (common_top_logits);
@@ -45,7 +46,7 @@ static std::vector<double> probabilities(const std::vector<llama_token_data> & c
     return p;
 }
 
-static void test_exact(const scene & s, int n_texts, std::mt19937 & rng) {
+static void test_exact(const scene & s, int n_texts, std::mt19937 & rng, bool goes_back = false) {
     std::normal_distribution<float> g(0, 1);
     // the logits after each token, of the model and of the drafter: the same but for `apart`
     std::vector<float> model(V*V), drafter(V*V);
@@ -57,8 +58,12 @@ static void test_exact(const scene & s, int n_texts, std::mt19937 & rng) {
     std::vector<std::vector<llama_token_data>> cands(V);
     std::vector<std::vector<double>> probs(V);
     for (int i = 0; i < V; ++i) { cands[i] = candidates_of(&model[i*V], s.c); probs[i] = probabilities(cands[i]); }
+    // the sampler of the server, which is as it was before the draft when a token is refused: only its random numbers are used here
+    common_sampler sampler{}, before_draft{};
+    sampler.rng.seed(rng());
+    sampler.speculative_rng.seed(rng());
     const auto draw = [&] (int after) {
-        double r = std::uniform_real_distribution<double>(0, 1)(rng);
+        double r = std::uniform_real_distribution<double>(0, 1)(goes_back ? sampler.rng : rng);
         for (size_t j = 0; j < probs[after].size(); ++j) if ((r -= probs[after][j]) < 0) return cands[after][j].id;
         return cands[after].back().id;
     };
@@ -78,15 +83,19 @@ static void test_exact(const scene & s, int n_texts, std::mt19937 & rng) {
                 before = draft[i] = pick.pick(i, row, V, (int) (std::max_element(row, row + V) - row));
             }
             for (int i = 1; i < n_draft; ++i) if (pick.expected(i) < s.p_min) n_draft = i;
+            if (goes_back) common_sampler_clone(&sampler, &before_draft);
+            bool refused = false;
             for (int i = 0; i <= n_draft; ++i) {
                 auto & c = cands[text.back()];
                 const llama_token_data_array a = { c.data(), c.size(), true };
                 int id = draw(text.back());
-                if (i < n_draft) { id = pick.accept(i, a, id, verifier); ++proposed; kept += id == draft[i]; }
+                if (i < n_draft) { id = pick.accept(i, a, id, goes_back ? sampler.speculative_rng : verifier); ++proposed; kept += id == draft[i]; }
                 else             pick.observe(i, a);
                 text.push_back(id);
-                if (i < n_draft && id != draft[i]) break;
+                refused = i < n_draft && id != draft[i];
+                if (refused) break;
             }
+            if (goes_back && refused) common_sampler_go_back(&before_draft, &sampler);
         }
         if (text[0] == 0) count[text[1]*V + text[2]] += 1;
     }
@@ -232,6 +241,7 @@ int main() {
             { "no limits, low temperature",     3.0f, 2.0f, 0.20f, { 0.4f,  0, 1.00f, 0.00f }, 0.7f } }) {
         test_exact(s, n, rng);
     }
+    test_exact({ "going back after a refused token", 1.5f, 1.5f, 0.50f, { 0.8f, 40, 0.95f, 0.05f }, 0.0f }, 400000, rng, true);
     printf("%d checks, %d failed\n", n_cases, n_fail);
     return n_fail ? 1 : 0;
 }

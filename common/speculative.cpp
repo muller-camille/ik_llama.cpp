@@ -2770,7 +2770,7 @@ bool common_speculative_checkpoint_restore(
     t_prof = ggml_profile_since("   of which: refused tokens out of the cells, state of the compressors", t_prof);
     if (restore_result == LLAMA_SPEC_CKPT_RESTORE_DIRECT) {
         if (ckpt.sampler != nullptr && sampler_dst != nullptr) {
-            common_sampler_clone(ckpt.sampler, sampler_dst);
+            common_sampler_go_back(ckpt.sampler, sampler_dst);
         }
         if (sampler_dst != nullptr) {
             for (llama_token id : ids) {
@@ -2800,7 +2800,7 @@ bool common_speculative_checkpoint_restore(
                 __func__, (int) seq_id, step, (int) (n_draft - (ids.size() - 1)));
     } else {
         if (ckpt.sampler != nullptr && sampler_dst != nullptr) {
-            common_sampler_clone(ckpt.sampler, sampler_dst);
+            common_sampler_go_back(ckpt.sampler, sampler_dst);
         }
 
         if (!ids.empty()) {

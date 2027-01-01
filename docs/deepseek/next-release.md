@@ -12,6 +12,8 @@ Faster in several places, not measured yet, and two scripts to find better setti
 
 **Generation above temperature 0**, as most programs ask for: more tokens of a draft are kept (`LLAMA_DRAFT_PICK=0` goes back). The drafter draws its tokens where that keeps more than proposing the most likely one; the text has the same probabilities as without a drafter. The log tells at the end of an answer what both ways keep (`statistics draft: ...`). And the next token is found without a table of the whole vocabulary, with tools in the request as well (`LLAMA_SAMPLE_TOP=0` goes back).
 
+**Corrected: the same random numbers again.** Above temperature 0, with a drafter, the server drew the tokens after a refused one with the random numbers it had just used, until a whole draft was kept. The text did not follow the probabilities of the model. Now each number is used once. Nothing was wrong at temperature 0.
+
 **Reading**, some 1 to 2% faster: most of the queries of the attention are written in 16 bits instead of 32 (`GGML_AMX_QUERIES_BF16=0` goes back), asked for in advance (`GGML_AMX_QUERIES_AHEAD=0` goes back) and laid out with fewer instructions, and the two matrices above are computed together in a batch too. Batches of 8192 tokens (`UBATCH=8192`) choose their experts in one step like the smaller ones.
 
 **To find better settings**

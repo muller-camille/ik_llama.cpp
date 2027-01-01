@@ -323,6 +323,10 @@ void llama_sampling_set_rng_seed(struct common_sampler * ctx, uint32_t seed);
 // Copy the sampler context
 void common_sampler_clone(common_sampler * src, common_sampler * dst);
 
+// s as it was `before`, a copy of it, but for its random numbers, which go on: the same ones a second time would draw the next tokens as
+// those that were drawn since (up to rhel8-b5517 they came again after each refused token of a draft, until one was kept whole)
+void common_sampler_go_back(common_sampler * before, common_sampler * s);
+
 // A sampler in the state of src: what common_sampler_init and common_sampler_clone give, without parsing the grammar of
 // the request and compiling its triggers only to put copies of those of src in their place
 common_sampler * common_sampler_copy(common_sampler * src);
