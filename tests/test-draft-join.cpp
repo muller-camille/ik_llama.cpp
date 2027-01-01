@@ -190,7 +190,7 @@ static void test_rows(int ne0, int T, const std::vector<int> & threads) {
     ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T), * cells = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
     ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, D, n_cells);
     for (int t = 0; t < T; ++t) { ((int32_t *) pos->data)[t] = 1000 + t; ((int32_t *) cells->data)[t] = (7*t + 3)%n_cells; }
-    std::vector<float> ref;
+    std::vector<float> ref, ref_norm;
     // 0: one by one, in the order that the graph had; 1: as up to rhel8-b5517; 2: all of it; 3: nothing keeps the memory of the new rows
     // for attn_q_b; 4: the norm is read again later; 5: attn_q_b reads what was written to the cache: that cannot be late
     for (int nth : threads) for (int way = 0; way < 6; ++way) {
@@ -220,7 +220,7 @@ static void test_rows(int ne0, int T, const std::vector<int> & threads) {
         ggml_tensor * turned = ggml_rope_ext_inplace(c, ggml_reshape_3d(c, product, D, H, T), pos, nullptr, 64, 0, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
         ggml_build_forward_expand(gf, turned);
         std::vector<ggml_tensor *> looked_at = { ggml_scale(c, turned, 1.0f), ggml_scale(c, ggml_cast(c, ggml_view_2d(c, cache, D, n_cells, cache->nb[1], 0), GGML_TYPE_F32), 1.0f) };
-        if (way == 4) looked_at.push_back(ggml_scale(c, cur, 1.0f));
+        if (way == 0 || way == 4) looked_at.push_back(ggml_scale(c, cur, 1.0f));
         for (ggml_tensor * t : looked_at) { ggml_set_output(t); ggml_build_forward_expand(gf, t); }
         ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
         if (!ggml_gallocr_alloc_graph(galloc, gf)) { printf("no memory\n"); exit(1); }
@@ -236,6 +236,14 @@ static void test_rows(int ne0, int T, const std::vector<int> & threads) {
         ggml_graph_compute_with_ctx(ctx, gf, nth);
         std::vector<float> values;
         for (size_t i = 0; i < 2; ++i) values.insert(values.end(), (const float *) looked_at[i]->data, (const float *) looked_at[i]->data + ggml_nelements(looked_at[i]));
+        if (looked_at.size() > 2) {
+            // the norm itself: what follows is rounded, and would hide a difference in the last bit
+            const float * y = (const float *) looked_at[2]->data;
+            if (way == 0) ref_norm.assign(y, y + ggml_nelements(looked_at[2]));
+            if (memcmp(ref_norm.data(), y, ref_norm.size()*sizeof(float)) != 0 && n_fail++ < 20) {
+                printf("FAILED: the norm, %d values, %d tokens, %d threads, way %d\n", ne0, T, nth, way);
+            }
+        }
         if (way == 0) ref = values;
         if (memcmp(ref.data(), values.data(), ref.size()*sizeof(float)) != 0 && n_fail++ < 20) {
             printf("FAILED: the rows, %d values, %d tokens, %d threads, way %d\n", ne0, T, nth, way);
